@@ -1,19 +1,21 @@
 use super::*;
+use crate::command::result::HostRequest;
+use crate::command::result::DocumentEdit;
 
 impl OpenCADStudio {
     pub(super) fn handle_extrude_entities(&mut self, result: CmdResult) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::ExtrudeEntities {
+        let CmdResult::Edit(DocumentEdit::ExtrudeEntities {
             handles,
             extent,
             mode,
             taper_angle,
             color: _,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
-        let delete_sources = self.delete_objects != 0;
+        let delete_sources = self.prefs.delete_objects != 0;
         if handles.is_empty()
             || handles
                 .iter()
@@ -28,7 +30,7 @@ impl OpenCADStudio {
         let path = match extent {
             ExtrudeExtent::Path(handle) => self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(handle)
                 .cloned()
                 .map(|entity| (handle, entity)),
@@ -47,7 +49,7 @@ impl OpenCADStudio {
         let mut consumed = Vec::new();
         let mut failed = 0usize;
         for handle in &handles {
-            let Some(entity) = self.tabs[i].scene.document.get_entity(*handle).cloned() else {
+            let Some(entity) = self.tabs[i].scene.session.document.get_entity(*handle).cloned() else {
                 failed += 1;
                 continue;
             };
@@ -118,7 +120,7 @@ impl OpenCADStudio {
                     None => self.add_surface_model(surface, body),
                 };
                 // An associative surface keeps reading its profile.
-                if sweep_model::surface_associativity() && path.is_none() && !created.is_null() {
+                if self.prefs.surface_associativity && path.is_none() && !created.is_null() {
                     use crate::scene::model::surface_sources::{
                         link_surface_sources, SurfaceSources,
                     };
@@ -127,7 +129,7 @@ impl OpenCADStudio {
                         _ => (direction.length(), Some(direction)),
                     };
                     link_surface_sources(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         created,
                         &SurfaceSources::Extrude {
                             profile: *handle,
@@ -173,7 +175,7 @@ impl OpenCADStudio {
             self.tabs[i].scene.erase_entities(&consumed);
         }
         if !created_handles.is_empty() {
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
             for handle in &created_handles {
                 self.tabs[i].scene.select_entity(*handle, true);
             }
@@ -240,7 +242,7 @@ impl OpenCADStudio {
         let mut self_intersections = 0usize;
         for handle in handles {
             let Some(document::EntityType::Surface(surface)) =
-                self.tabs[i].scene.document.get_entity(handle)
+                self.tabs[i].scene.session.document.get_entity(handle)
             else {
                 failed += 1;
                 continue;
@@ -252,7 +254,7 @@ impl OpenCADStudio {
             };
             let body = self.tabs[i]
                 .scene
-                .solid_models
+                .models.solid_models
                 .get(&handle)
                 .cloned()
                 .or_else(|| crate::scene::convert::solid3d_tess::surface_record(surface));
@@ -307,12 +309,12 @@ impl OpenCADStudio {
     }
 
     pub(super) fn handle_presspull_pick(&mut self, result: CmdResult) {
-        let CmdResult::PresspullPick {
+        let CmdResult::Request(HostRequest::PresspullPick {
             handle,
             point,
             offset,
             multiple: _,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -329,7 +331,7 @@ impl OpenCADStudio {
 
     pub(super) fn handle_revolve_entities(&mut self, result: CmdResult) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::RevolveEntities {
+        let CmdResult::Edit(DocumentEdit::RevolveEntities {
             handles,
             axis_start,
             axis_end,
@@ -338,7 +340,7 @@ impl OpenCADStudio {
             start_angle,
             mode,
             color: _,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -349,7 +351,7 @@ impl OpenCADStudio {
             self.restore_pre_cmd_tangent();
             return Some(Task::none());
         }
-        let delete_sources = self.delete_objects != 0;
+        let delete_sources = self.prefs.delete_objects != 0;
         use crate::command::ExtrudeMode;
         use crate::modules::insert::solid3d_cmds::{empty_revolved_surface, empty_solid3d};
         use crate::scene::model::sweep_model;
@@ -373,7 +375,7 @@ impl OpenCADStudio {
         let mut associative_sources = Vec::new();
         let mut consumed = Vec::new();
         for handle in &editable_handles {
-            let Some(entity) = self.tabs[i].scene.document.get_entity(*handle).cloned() else {
+            let Some(entity) = self.tabs[i].scene.session.document.get_entity(*handle).cloned() else {
                 failed += 1;
                 continue;
             };
@@ -394,12 +396,12 @@ impl OpenCADStudio {
                     body,
                 );
                 // An associative surface keeps reading its profile and axis.
-                if sweep_model::surface_associativity() && !created.is_null() {
+                if self.prefs.surface_associativity && !created.is_null() {
                     use crate::scene::model::surface_sources::{
                         link_surface_sources, SurfaceSources,
                     };
                     link_surface_sources(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         created,
                         &SurfaceSources::Revolve {
                             profile: *handle,
@@ -447,7 +449,7 @@ impl OpenCADStudio {
             self.tabs[i].scene.erase_entities(&consumed);
         }
         if !created_handles.is_empty() {
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
             for handle in &created_handles {
                 self.tabs[i].scene.select_entity(*handle, true);
             }
@@ -481,23 +483,23 @@ impl OpenCADStudio {
 
     pub(super) fn handle_sweep_entities(&mut self, result: CmdResult) {
         let i = self.active_tab;
-        let CmdResult::SweepEntities {
+        let CmdResult::Edit(DocumentEdit::SweepEntities {
             handles,
             path_handle,
             mode,
             options,
             color: _,
             expressions,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
         use crate::command::ExtrudeMode;
         use crate::modules::insert::solid3d_cmds::empty_solid3d;
         use crate::scene::model::sweep_model;
-        let delete_objects = self.delete_objects;
+        let delete_objects = self.prefs.delete_objects;
         let delete_profiles = delete_objects != 0;
-        let path = self.tabs[i].scene.document.get_entity(path_handle).cloned();
+        let path = self.tabs[i].scene.session.document.get_entity(path_handle).cloned();
         let mut profiles = Vec::new();
         let mut failed = 0usize;
         for handle in handles {
@@ -505,7 +507,7 @@ impl OpenCADStudio {
                 failed += 1;
                 continue;
             }
-            if let Some(entity) = self.tabs[i].scene.document.get_entity(handle).cloned() {
+            if let Some(entity) = self.tabs[i].scene.session.document.get_entity(handle).cloned() {
                 profiles.push((handle, entity));
             } else {
                 failed += 1;
@@ -576,7 +578,7 @@ impl OpenCADStudio {
                 }
             };
             // An associative surface keeps the profile and path it reads.
-            let associative = surface && sweep_model::surface_associativity();
+            let associative = surface && self.prefs.surface_associativity;
             let deletes_path =
                 !associative && crate::app::delobj_deletes_auxiliary(delete_objects, surface);
             if deletes_path && self.tabs[i].scene.is_layer_locked(path_handle) {
@@ -587,7 +589,7 @@ impl OpenCADStudio {
                 let created =
                     self.add_surface_model(sweep_model::swept_surface_entity(&record), body);
                 sweep_model::link_sweep_expressions(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     created,
                     &expressions,
                 );
@@ -602,7 +604,7 @@ impl OpenCADStudio {
                         ..picked
                     };
                     sweep_model::link_sweep_sources(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         created,
                         handle,
                         path_handle,
@@ -614,7 +616,7 @@ impl OpenCADStudio {
                 self.add_solid_model(
                     empty_solid3d(),
                     body,
-                    document::objects::SolidHistoryOperation::Sweep(record),
+                    document::objects::SolidHistoryOperation::Sweep(Box::new(record)),
                 )
             };
             if created.is_null() {
@@ -633,7 +635,7 @@ impl OpenCADStudio {
             consumed.sort_unstable_by_key(|handle| handle.value());
             consumed.dedup();
             self.tabs[i].scene.erase_entities(&consumed);
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
             for handle in &created_handles {
                 self.tabs[i].scene.select_entity(*handle, true);
             }
@@ -660,14 +662,14 @@ impl OpenCADStudio {
 
     pub(super) fn handle_loft_entities(&mut self, result: CmdResult) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::LoftEntities {
+        let CmdResult::Edit(DocumentEdit::LoftEntities {
             sections,
             guides,
             path,
             mode,
             options,
             color: _,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -684,7 +686,7 @@ impl OpenCADStudio {
             .collect::<Vec<_>>();
         sources.sort_unstable_by_key(|handle| handle.value());
         sources.dedup();
-        let delete_objects = self.delete_objects;
+        let delete_objects = self.prefs.delete_objects;
         let delete_sections = delete_objects != 0;
         let section_locked = delete_sections
             && sources
@@ -698,7 +700,7 @@ impl OpenCADStudio {
             .filter_map(|handle| {
                 self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(handle)
                     .cloned()
                     .map(|entity| (handle, entity))
@@ -744,7 +746,7 @@ impl OpenCADStudio {
                     if !handle.is_null() {
                         self.tabs[i].scene.create_solid_history(
                             handle,
-                            document::objects::SolidHistoryOperation::Loft(record),
+                            document::objects::SolidHistoryOperation::Loft(Box::new(record)),
                         );
                         // An associative surface keeps reading its cross
                         // sections (each section a single object).
@@ -756,12 +758,12 @@ impl OpenCADStudio {
                             })
                             .collect();
                         if let Some(single) = single.filter(|_| {
-                            crate::scene::model::sweep_model::surface_associativity()
+                            self.prefs.surface_associativity
                                 && guides.is_empty()
                                 && path.is_none()
                         }) {
                             crate::scene::model::surface_sources::link_surface_sources(
-                                &mut self.tabs[i].scene.document,
+                                &mut self.tabs[i].scene.session.document,
                                 handle,
                                 &crate::scene::model::surface_sources::SurfaceSources::Loft {
                                     sections: single,
@@ -775,13 +777,13 @@ impl OpenCADStudio {
                     self.add_solid_model(
                         empty_solid3d(),
                         body,
-                        document::objects::SolidHistoryOperation::Loft(record),
+                        document::objects::SolidHistoryOperation::Loft(Box::new(record)),
                     )
                 };
                 if created.is_null() {
                     // The creation helper already removed its provisional
                     // result. Discard its empty undo recording as well.
-                    self.tabs[i].scene.take_undo_recording();
+                    self.tabs[i].scene.session.take_undo_recording();
                     self.tabs[i].dirty = dirty_before;
                     self.command_line.push_error(crate::t!("LOFT could not create a complete display. The source sections were preserved.").as_ref());
                     return Some(Task::none());
@@ -798,7 +800,7 @@ impl OpenCADStudio {
                     consumed.sort_unstable_by_key(|handle| handle.value());
                     consumed.dedup();
                     self.tabs[i].scene.erase_entities(&consumed);
-                    self.tabs[i].scene.deselect_all();
+                    self.tabs[i].scene.session.deselect_all();
                     self.tabs[i].scene.select_entity(created, true);
                     self.tabs[i].dirty = true;
                     let message = if surface {
@@ -827,14 +829,14 @@ impl OpenCADStudio {
 
     pub(super) fn handle_solid_edge_blend(&mut self, result: CmdResult) -> Task<Message> {
         let i = self.active_tab;
-        let CmdResult::SolidEdgeBlend {
+        let CmdResult::Edit(DocumentEdit::SolidEdgeBlend {
             handle,
             edges,
             base_face,
             value,
             other_value,
             fillet,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };

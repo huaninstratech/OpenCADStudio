@@ -2,6 +2,7 @@ use super::*;
 use crate::app::ModalKind;
 use iced::{mouse, Event, Point, Rectangle, Vector};
 use iced_test::Simulator;
+use crate::ui::messages::SaveWarningMsg;
 
 fn with_ui_test(test: impl FnOnce() + Send + 'static) {
     let _guard = crate::headless_ui_lock();
@@ -18,7 +19,7 @@ fn warning(app: &OpenCADStudio) -> Element<'_, Message> {
         Space::new().width(Fill).height(Fill),
         "Save warning",
         app.modal_content().expect("conversion warning"),
-        Message::ConversionLossBack,
+        Message::SaveWarning(SaveWarningMsg::ConversionLossBack),
         Vector::ZERO,
         crate::ui::modal::ModalOptions::STANDARD,
     )
@@ -52,10 +53,10 @@ fn conversion_loss_short_list_keeps_compact_dialog_and_existing_actions() {
     with_ui_test(|| {
         let mut app = OpenCADStudio::new_for_test();
         app.active_modal = Some(ModalKind::ConversionLoss);
-        app.conversion_losses = vec!["First diagnostic".into()];
+        app.save_warnings.conversion_losses = vec!["First diagnostic".into(); 4];
         let mut ui =
             Simulator::with_size(iced::Settings::default(), (1024.0, 768.0), warning(&app));
-        let first = visible(&mut ui, "• First diagnostic");
+        let first = visible(&mut ui, "• First diagnostic (×4)");
         let save = visible(&mut ui, t!("Save anyway").as_ref());
         assert!(save.y - first.y < 100.0, "short list should stay compact");
         capture(&mut ui, "short");
@@ -64,10 +65,10 @@ fn conversion_loss_short_list_keeps_compact_dialog_and_existing_actions() {
         let messages: Vec<_> = ui.into_messages().collect();
         assert!(messages
             .iter()
-            .any(|message| matches!(message, Message::ConversionLossProceed)));
+            .any(|message| matches!(message, Message::SaveWarning(SaveWarningMsg::ConversionLossProceed))));
         assert!(messages
             .iter()
-            .any(|message| matches!(message, Message::ConversionLossBack)));
+            .any(|message| matches!(message, Message::SaveWarning(SaveWarningMsg::ConversionLossBack))));
     });
 }
 
@@ -76,13 +77,13 @@ fn conversion_loss_long_list_scrolls_without_moving_actions() {
     with_ui_test(|| {
         let mut app = OpenCADStudio::new_for_test();
         app.active_modal = Some(ModalKind::ConversionLoss);
-        app.conversion_losses = (1..=90).map(|i| format!("Diagnostic {i}")).collect();
+        app.save_warnings.conversion_losses = (1..=90).map(|i| format!("Diagnostic {i}")).collect();
         for (name, size, extra) in [
             ("many", (1024.0, 768.0), Vector::ZERO),
             ("small", (640.0, 480.0), Vector::ZERO),
             ("shrunk", (420.0, 300.0), Vector::new(300.0, 400.0)),
         ] {
-            app.modal_resize = extra;
+            app.modal_frame.modal_resize = extra;
             let mut ui = Simulator::with_size(iced::Settings::default(), size, warning(&app));
             let save = visible(&mut ui, t!("Save anyway").as_ref());
             let back = visible(&mut ui, t!("Back").as_ref());
@@ -111,7 +112,7 @@ fn conversion_loss_long_list_scrolls_without_moving_actions() {
                 .expect("back remains clickable");
             assert!(ui
                 .into_messages()
-                .any(|message| matches!(message, Message::ConversionLossBack)));
+                .any(|message| matches!(message, Message::SaveWarning(SaveWarningMsg::ConversionLossBack))));
         }
     });
 }
@@ -121,7 +122,7 @@ fn conversion_loss_wrapped_and_unbroken_messages_remain_readable() {
     with_ui_test(|| {
         let mut app = OpenCADStudio::new_for_test();
         app.active_modal = Some(ModalKind::ConversionLoss);
-        app.conversion_losses = vec![
+        app.save_warnings.conversion_losses = vec![
             "A long diagnostic with multiple words that must wrap inside the available dialog width. ".repeat(6),
             "UnbrokenDiagnostic".repeat(50),
             "Final diagnostic".into(),
@@ -130,12 +131,12 @@ fn conversion_loss_wrapped_and_unbroken_messages_remain_readable() {
         visible(&mut ui, t!("Save anyway").as_ref());
         visible(&mut ui, t!("Back").as_ref());
         let first = ui
-            .find(format!("• {}", app.conversion_losses[0]).as_str())
+            .find(format!("• {}", app.save_warnings.conversion_losses[0]).as_str())
             .expect("wrapped diagnostic");
         assert!(first.bounds().height > 30.0);
         assert!(first.bounds().x >= 0.0 && first.bounds().x + first.bounds().width <= 420.0);
         let unbroken = ui
-            .find(format!("• {}", app.conversion_losses[1]).as_str())
+            .find(format!("• {}", app.save_warnings.conversion_losses[1]).as_str())
             .expect("unbroken diagnostic");
         assert!(unbroken.bounds().height > 30.0);
         assert!(
@@ -195,7 +196,7 @@ mod drawing_properties_loss {
 
     fn app_with_properties() -> OpenCADStudio {
         let mut app = OpenCADStudio::new_for_test();
-        let info = &mut app.tabs[0].scene.document.summary_info;
+        let info = &mut app.tabs[0].scene.session.document.summary_info;
         info.custom_properties = vec![
             ("Project".into(), "Bridge".into()),
             ("Client".into(), "ACME, Inc.".into()),
@@ -226,7 +227,7 @@ mod drawing_properties_loss {
         let scratch = Scratch::new("stamped");
         let path = scratch.0.join("old.dwg");
         let mut app = OpenCADStudio::new_for_test();
-        app.tabs[0].scene.document.summary_info.last_saved_by = "someone".into();
+        app.tabs[0].scene.session.document.summary_info.last_saved_by = "someone".into();
         let _ = run(save_as(&mut app, &path, document::DxfVersion::AC1015));
         assert_ne!(app.active_modal, Some(ModalKind::ConversionLoss));
         assert!(path.exists(), "the save went ahead");
@@ -243,7 +244,7 @@ mod drawing_properties_loss {
         assert_eq!(app.active_modal, Some(ModalKind::ConversionLoss));
         assert!(!path.exists(), "nothing is written before the answer");
         assert_eq!(
-            app.conversion_losses,
+            app.save_warnings.conversion_losses,
             vec![crate::tr!(
                 "dwgprops-dialog",
                 "save-loss",
@@ -263,7 +264,7 @@ mod drawing_properties_loss {
         assert_eq!(app.active_modal, Some(ModalKind::ConversionLoss));
         assert!(!path.exists());
         assert_eq!(
-            app.conversion_losses,
+            app.save_warnings.conversion_losses,
             vec![crate::tr!(
                 "dwgprops-dialog",
                 "save-loss",
@@ -279,12 +280,12 @@ mod drawing_properties_loss {
         let scratch = Scratch::new("proceed");
         let path = scratch.0.join("old.dwg");
         let mut app = app_with_properties();
-        let before = app.tabs[0].scene.document.summary_info.clone();
+        let before = app.tabs[0].scene.session.document.summary_info.clone();
         let _ = save_as(&mut app, &path, document::DxfVersion::AC1015);
-        let _ = run(app.update(Message::ConversionLossProceed));
+        let _ = run(app.update(Message::SaveWarning(SaveWarningMsg::ConversionLossProceed)));
         assert_eq!(app.active_modal, None);
         assert!(path.exists(), "the held-back save is replayed");
-        assert_eq!(app.tabs[0].scene.document.summary_info, before);
+        assert_eq!(app.tabs[0].scene.session.document.summary_info, before);
     }
 
     // S5
@@ -294,13 +295,13 @@ mod drawing_properties_loss {
         let path = scratch.0.join("old.dwg");
         let mut app = app_with_properties();
         let _ = save_as(&mut app, &path, document::DxfVersion::AC1015);
-        let _ = app.update(Message::ConversionLossBack);
+        let _ = app.update(Message::SaveWarning(SaveWarningMsg::ConversionLossBack));
         assert_eq!(app.active_modal, None);
         assert!(!path.exists());
         assert!(
             app.tabs[0]
                 .scene
-                .document
+                .session.document
                 .summary_info
                 .custom_properties
                 .len()
@@ -327,7 +328,7 @@ mod drawing_properties_loss {
         let mut app = app_with_properties();
         let expected = app.tabs[0]
             .scene
-            .document
+            .session.document
             .summary_info
             .custom_properties
             .clone();
@@ -346,7 +347,7 @@ mod drawing_properties_loss {
         let mut app = app_with_properties();
         let expected = app.tabs[0]
             .scene
-            .document
+            .session.document
             .summary_info
             .custom_properties
             .clone();

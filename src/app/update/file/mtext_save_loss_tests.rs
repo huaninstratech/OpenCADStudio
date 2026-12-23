@@ -17,7 +17,7 @@ fn app() -> OpenCADStudio {
     text.rectangle_height = Some(30.);
     app.tabs[1]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::MText(Box::new(text)))
         .unwrap();
     app
@@ -45,11 +45,11 @@ fn an_older_dwg_target_asks_before_dropping_mtext_data() {
         Some(crate::app::ModalKind::ConversionLoss)
     );
     assert_eq!(
-        app.conversion_losses,
+        app.save_warnings.conversion_losses,
         vec![Columns.message(1), BoxHeight.message(1)]
     );
     assert_eq!(
-        app.pending_conversion_save
+        app.pending.pending_conversion_save
             .as_ref()
             .map(crate::app::PendingConversionSave::format_name)
             .as_deref(),
@@ -61,9 +61,9 @@ fn an_older_dwg_target_asks_before_dropping_mtext_data() {
 fn an_older_dxf_target_asks_before_dropping_mtext_columns() {
     let mut app = app();
     save(&mut app, "old.dxf", DxfVersion::AC1018);
-    assert_eq!(app.conversion_losses, vec![Columns.message(1)]);
+    assert_eq!(app.save_warnings.conversion_losses, vec![Columns.message(1)]);
     assert_eq!(
-        app.pending_conversion_save
+        app.pending.pending_conversion_save
             .as_ref()
             .map(crate::app::PendingConversionSave::format_name)
             .as_deref(),
@@ -74,10 +74,10 @@ fn an_older_dxf_target_asks_before_dropping_mtext_columns() {
 #[test]
 fn drawing_properties_and_mtext_losses_share_one_question() {
     let mut app = app();
-    app.tabs[1].scene.document.summary_info.title = "Title".into();
+    app.tabs[1].scene.session.document.summary_info.title = "Title".into();
     save(&mut app, "r2000.dwg", DxfVersion::AC1015);
     assert_eq!(
-        app.conversion_losses,
+        app.save_warnings.conversion_losses,
         vec![
             crate::tr!("dwgprops-dialog", "save-loss", format = "DWG", count = "1"),
             Columns.message(1),
@@ -99,6 +99,6 @@ fn dwg_and_dxf_2018_keep_it_all_and_never_ask() {
             Some(crate::app::ModalKind::ConversionLoss),
             "{name}"
         );
-        assert!(app.pending_conversion_save.is_none(), "{name}");
+        assert!(app.pending.pending_conversion_save.is_none(), "{name}");
     }
 }

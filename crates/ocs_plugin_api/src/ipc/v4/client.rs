@@ -1,7 +1,7 @@
 //! Plugin-side V4 IPC client and `HostApi` proxy.
 
 use std::any::Any;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
@@ -22,6 +22,7 @@ use crate::host::{
 use crate::ipc::protocol::{
     HostRequest, HostResponse, PluginRequest, PluginResponse, RunnerHandshake,
 };
+use crate::ipc::snapshot_patch::SnapshotCache;
 use crate::ipc::transport::{TransportError, recv, send};
 use crate::ipc::v4::protocol::{
     HostToPluginV4, NotificationEnvelope, PluginToHostV4, V4_PROTOCOL_VERSION,
@@ -46,12 +47,16 @@ const DROP_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// those messages; see the enqueue site in `reader_thread`.
 type NotificationQueue = VecDeque<(Option<u64>, HostNotification)>;
 
+/// Maximum number of unanswered pipelined `post` requests before falling back
+/// to a synchronous `request` round-trip for natural backpressure.
+const MAX_PIPELINED_POSTS: usize = 128;
+
 /// Shared state between the plugin main thread, the reader thread, and any
 /// cloned `V4PluginHostApi` proxies.
 struct Shared {
     writer: Mutex<Stream>,
     next_id: AtomicU64,
-    in_flight: Mutex<HashMap<u64, mpsc::Sender<PluginResponse>>>,
+    in_flight: Mutex<HashMap<u64, Option<mpsc::Sender<PluginResponse>>>>,
 }
 
 /// A frame the V4 reader thread delivers to the plugin runner loop.
@@ -193,6 +198,20 @@ impl V4Client {
             interactive,
         )
     }
+
+    /// Create a `HostApi` proxy whose requests name the drawing of tab
+    /// `tab_id` (API v65): the host serves them there, though another drawing
+    /// is in front. `None` names none: the requests are served in the
+    /// drawing in front.
+    pub fn plugin_host_api_for_tab(
+        &self,
+        tab_id: Option<u64>,
+        interactive: Rc<RefCell<HashMap<u64, Box<dyn InteractiveCommand>>>>,
+    ) -> V4PluginHostApi {
+        let proxy = self.plugin_host_api(0, interactive);
+        proxy.tab_id_cache.set(tab_id);
+        proxy
+    }
 }
 
 fn notify_queue_size() -> usize {
@@ -218,15 +237,19 @@ fn reader_thread(
         loop {
             match recv::<HostToPluginV4>(&mut reader) {
                 Ok(HostToPluginV4::Response { id, payload }) => {
-                    let tx = shared
+                    let slot = shared
                         .in_flight
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&id);
-                    if let Some(tx) = tx {
-                        let _ = tx.send(payload);
-                    } else {
-                        eprintln!("[plugin] V4 reader: unexpected response id={id}");
+                    match slot {
+                        Some(Some(tx)) => {
+                            let _ = tx.send(payload);
+                        }
+                        Some(None) => {}
+                        None => {
+                            eprintln!("[plugin] V4 reader: unexpected response id={id}");
+                        }
                     }
                 }
                 Ok(HostToPluginV4::Notification(envelope)) => {
@@ -296,7 +319,7 @@ pub struct V4PluginHostApi {
     shared: Arc<Shared>,
     notifications: Arc<Mutex<NotificationQueue>>,
     tab_index: usize,
-    document_cache: OnceCell<Document>,
+    document_cache: SnapshotCache,
     interactive: Rc<RefCell<HashMap<u64, Box<dyn InteractiveCommand>>>>,
     next_command_id: Cell<u64>,
     record_cache: RefCell<HashMap<(Handle, String), &'static ExtendedDataRecord>>,
@@ -316,7 +339,7 @@ impl V4PluginHostApi {
             shared,
             notifications,
             tab_index,
-            document_cache: OnceCell::new(),
+            document_cache: SnapshotCache::new(),
             interactive,
             next_command_id: Cell::new(1),
             record_cache: RefCell::new(HashMap::new()),
@@ -333,34 +356,27 @@ impl V4PluginHostApi {
         send_plugin_request(&self.shared, self.tab_id_cache.get(), req)
     }
 
-    /// Bring the cached snapshot up to date after this plugin's own edit
-    /// (see [`snapshot_patch`](crate::ipc::snapshot_patch)): re-read the
-    /// `refreshed` entities from the host and drop the `removed` ones. Without
-    /// a cache there is nothing to patch; any failure drops the cache so the
-    /// next read fetches the host's truth.
+    fn fetch_entities_batch(&self, handles: &[Handle]) -> Option<Vec<Option<EntityType>>> {
+        match self.request(PluginRequest::GetEntitiesBatch {
+            handles: handles.to_vec(),
+        }) {
+            Ok(PluginResponse::GetEntitiesBatchResult(Ok(list))) => Some(list),
+            _ => None,
+        }
+    }
+
+    fn flush_dirty_cache(&self) {
+        self.document_cache
+            .flush_dirty_with(|handles| self.fetch_entities_batch(handles));
+    }
+
+    /// Keep the cached snapshot up to date after this plugin's own edit
+    /// (see [`snapshot_patch`](crate::ipc::snapshot_patch)): drop `removed`
+    /// handles immediately in-place and defer `refreshed` handles until the
+    /// next snapshot read so burst writes coalesce into one `GetEntitiesBatch`.
     fn patch_cache(&mut self, refreshed: &[Handle], removed: &[Handle]) {
-        if self.document_cache.get().is_none() {
-            return;
-        }
-        let fresh = if refreshed.is_empty() {
-            Some(Vec::new())
-        } else {
-            match self.request(PluginRequest::GetEntitiesBatch {
-                handles: refreshed.to_vec(),
-            }) {
-                Ok(PluginResponse::GetEntitiesBatchResult(Ok(list))) => Some(list),
-                _ => None,
-            }
-        };
-        let patched = match (fresh, self.document_cache.get_mut()) {
-            (Some(fresh), Some(doc)) => {
-                crate::ipc::snapshot_patch::apply_refreshed(doc, refreshed, fresh, removed)
-            }
-            _ => false,
-        };
-        if !patched {
-            self.document_cache = OnceCell::new();
-        }
+        self.document_cache.apply_removed(removed);
+        self.document_cache.queue_refresh(refreshed);
     }
 
     /// Mirror a successful record write/removal in the cached snapshot.
@@ -370,12 +386,7 @@ impl V4PluginHostApi {
         app_name: &str,
         record: Option<ExtendedDataRecord>,
     ) {
-        let Some(doc) = self.document_cache.get_mut() else {
-            return;
-        };
-        if !crate::ipc::snapshot_patch::mirror_record(doc, handle, app_name, record) {
-            self.document_cache = OnceCell::new();
-        }
+        self.document_cache.mirror_record(handle, app_name, record);
     }
 
     fn fetch_document(&self) -> Document {
@@ -407,7 +418,7 @@ fn send_plugin_request(
         .in_flight
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(id, tx);
+        .insert(id, Some(tx));
     let send_result = {
         let mut writer = shared.writer.lock().unwrap_or_else(|e| e.into_inner());
         send(
@@ -438,17 +449,91 @@ fn send_plugin_request(
     }
 }
 
+/// Pipeline a fire-and-forget request onto the V4 stream without blocking for
+/// its response while keeping strict socket write order, falling back to a
+/// synchronous round-trip once `MAX_PIPELINED_POSTS` are already in flight.
+fn send_plugin_request_pipelined(
+    shared: &Arc<Shared>,
+    tab_id: Option<u64>,
+    req: PluginRequest,
+) -> Result<(), crate::ipc::transport::TransportError> {
+    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    let can_pipeline = {
+        let mut guard = shared.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_PIPELINED_POSTS {
+            false
+        } else {
+            guard.insert(id, None);
+            true
+        }
+    };
+    if !can_pipeline {
+        return send_plugin_request(shared, tab_id, req).map(|_| ());
+    }
+    let send_result = {
+        let mut writer = shared.writer.lock().unwrap_or_else(|e| e.into_inner());
+        send(
+            &mut writer,
+            &PluginToHostV4::Request {
+                id,
+                tab_id,
+                payload: req,
+            },
+        )
+    };
+    if let Err(error) = send_result {
+        shared
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Thread-safe wrapper around the V4 connection so worker threads can issue
-/// host requests for the originating document tab.
+/// host requests for the originating document tab — or, once this sender
+/// opened or switched to a drawing (`TableOperation::DrawingOpen`), for that
+/// drawing, as the plugin's own session does.
 struct V4PluginRequestSender {
     shared: Arc<Shared>,
-    tab_id: u64,
+    tab_id: AtomicU64,
 }
 
 impl PluginRequestSender for V4PluginRequestSender {
     fn request(&self, req: PluginRequest) -> Result<PluginResponse, PluginRequestError> {
-        send_plugin_request(&self.shared, Some(self.tab_id), req)
-            .map_err(|e| PluginRequestError(e.to_string()))
+        let opens = matches!(
+            &req,
+            PluginRequest::TableOperation {
+                operation: crate::host::TableOperation::DrawingOpen { .. }
+            }
+        );
+        // GetTabId names no drawing: unstamped, a host parking foreign-tab
+        // requests never parks it (#4511).
+        let tab_id = (!matches!(req, PluginRequest::GetTabId))
+            .then(|| self.tab_id.load(Ordering::Relaxed));
+        let response = send_plugin_request(&self.shared, tab_id, req)
+            .map_err(|e| PluginRequestError(e.to_string()))?;
+        if opens && matches!(response, PluginResponse::TableResult(Ok(_))) {
+            // The opened drawing is the active tab: an unstamped request is
+            // served there.
+            if let Ok(PluginResponse::TabId(id)) =
+                send_plugin_request(&self.shared, None, PluginRequest::GetTabId)
+            {
+                self.tab_id.store(id, Ordering::Relaxed);
+            }
+        }
+        Ok(response)
+    }
+
+    fn post(&self, req: PluginRequest) -> Result<(), PluginRequestError> {
+        send_plugin_request_pipelined(
+            &self.shared,
+            Some(self.tab_id.load(Ordering::Relaxed)),
+            req,
+        )
+        .map_err(|e| PluginRequestError(e.to_string()))
     }
 }
 
@@ -458,15 +543,20 @@ impl HostApi for V4PluginHostApi {
     }
 
     fn document(&self) -> &Document {
-        self.document_cache.get_or_init(|| self.fetch_document())
+        self.flush_dirty_cache();
+        self.document_cache
+            .get_or_init_ready(|| self.fetch_document())
     }
 
     fn document_mut(&mut self) -> &mut Document {
-        if self.document_cache.get().is_none() {
+        self.flush_dirty_cache();
+        if self.document_cache.ready_get().is_none() {
             let doc = self.fetch_document();
-            let _ = self.document_cache.set(doc);
+            let _ = self.document_cache.set_ready(doc);
         }
-        self.document_cache.get_mut().expect("document initialized")
+        self.document_cache
+            .ready_get_mut()
+            .expect("document initialized")
     }
 
     fn add_entity(&mut self, entity: EntityType) -> Handle {
@@ -475,7 +565,7 @@ impl HostApi for V4PluginHostApi {
             Ok(PluginResponse::Handle(h)) => {
                 // Patch the cached snapshot with the host's post-edit copy.
                 if h.is_null() || full_refresh {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 } else {
                     self.patch_cache(&[h], &[]);
                 }
@@ -500,7 +590,7 @@ impl HostApi for V4PluginHostApi {
             Ok(PluginResponse::Handles(handles)) => {
                 // Patch the cached snapshot with the host's post-edit copies.
                 if full_refresh {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 } else {
                     let added: Vec<Handle> =
                         handles.iter().copied().filter(|h| !h.is_null()).collect();
@@ -527,7 +617,7 @@ impl HostApi for V4PluginHostApi {
                 if b {
                     // Patch the cached snapshot with the host's post-edit copy.
                     if full_refresh {
-                        self.document_cache = OnceCell::new();
+                        self.document_cache.clear();
                     } else {
                         self.patch_cache(&[handle], &[]);
                     }
@@ -550,12 +640,10 @@ impl HostApi for V4PluginHostApi {
             Ok(PluginResponse::Bool(b)) => {
                 // A nested attribute is not in the cached entity store: the
                 // host removed it from its block reference.
-                let nested = self
-                    .document_cache
-                    .get()
-                    .is_some_and(|doc| doc.get_entity(handle).is_none());
+                let nested =
+                    self.document_cache.is_populated() && !self.document_cache.has_entity(handle);
                 if b && nested {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 } else if b {
                     self.patch_cache(&[], &[handle]);
                 }
@@ -581,9 +669,10 @@ impl HostApi for V4PluginHostApi {
         // cached snapshot carries (kept current after this plugin's edits):
         // answer from it when the entity is there. A scan over a large drawing
         // otherwise costs one round trip per entity.
+        self.flush_dirty_cache();
         if let Some(entity) = self
             .document_cache
-            .get()
+            .ready_get()
             .and_then(|doc| doc.get_entity(handle))
         {
             return entity.common().extended_data.get_record(app_name);
@@ -720,6 +809,18 @@ impl HostApi for V4PluginHostApi {
         }
     }
 
+    fn register_command_name(&mut self, name: &str) {
+        if let Err(e) = self.request(PluginRequest::RegisterCommandName(name.to_string())) {
+            eprintln!("[plugin] register_command_name failed: {e}");
+        }
+    }
+
+    fn unregister_command_name(&mut self, name: &str) {
+        if let Err(e) = self.request(PluginRequest::UnregisterCommandName(name.to_string())) {
+            eprintln!("[plugin] unregister_command_name failed: {e}");
+        }
+    }
+
     fn start_interactive(&mut self, command: Box<dyn InteractiveCommand>) {
         let id = self.next_command_id.get();
         self.next_command_id.set(id + 1);
@@ -800,7 +901,7 @@ impl HostApi for V4PluginHostApi {
     fn plugin_request_sender(&self) -> Option<Box<dyn PluginRequestSender>> {
         Some(Box::new(V4PluginRequestSender {
             shared: Arc::clone(&self.shared),
-            tab_id: self.tab_id(),
+            tab_id: AtomicU64::new(self.tab_id()),
         }))
     }
 
@@ -894,7 +995,7 @@ impl HostApi for V4PluginHostApi {
         }) {
             Ok(PluginResponse::SystemVariableResult(result)) => {
                 if result.is_ok() {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 }
                 result
             }
@@ -920,7 +1021,7 @@ impl HostApi for V4PluginHostApi {
             Ok(PluginResponse::EntityTransactionResult(result)) => {
                 if result.is_ok() {
                     if full_refresh {
-                        self.document_cache = OnceCell::new();
+                        self.document_cache.clear();
                     } else {
                         self.patch_cache(&handles, &[]);
                     }
@@ -954,7 +1055,7 @@ impl HostApi for V4PluginHostApi {
         match self.request(PluginRequest::SolidOperation { operation }) {
             Ok(PluginResponse::SolidResult(result)) => {
                 if result.is_ok() {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 }
                 result
             }
@@ -970,7 +1071,7 @@ impl HostApi for V4PluginHostApi {
     ) -> Result<crate::host::CommandOutcome, String> {
         match self.request(PluginRequest::RunCommand { request }) {
             Ok(PluginResponse::CommandResult(result)) => {
-                self.document_cache = OnceCell::new();
+                self.document_cache.clear();
                 result
             }
             Ok(PluginResponse::Error(error)) => Err(error),
@@ -983,10 +1084,16 @@ impl HostApi for V4PluginHostApi {
         &mut self,
         operation: crate::host::TableOperation,
     ) -> Result<Handle, String> {
+        let opens = matches!(operation, crate::host::TableOperation::DrawingOpen { .. });
         match self.request(PluginRequest::TableOperation { operation }) {
             Ok(PluginResponse::TableResult(result)) => {
                 if result.is_ok() {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
+                    // The session now acts on the opened drawing: later
+                    // requests carry its tab, not the one cached before.
+                    if opens {
+                        self.tab_id_cache.set(None);
+                    }
                 }
                 result
             }
@@ -1011,7 +1118,7 @@ impl HostApi for V4PluginHostApi {
         match self.request(PluginRequest::AddLayer(config)) {
             Ok(PluginResponse::OptHandle(h)) => {
                 if h.is_some() {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 }
                 h
             }
@@ -1030,7 +1137,7 @@ impl HostApi for V4PluginHostApi {
         match self.request(PluginRequest::ModifyLayer(config)) {
             Ok(PluginResponse::Bool(b)) => {
                 if b {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 }
                 b
             }
@@ -1047,7 +1154,10 @@ impl HostApi for V4PluginHostApi {
 
     fn execute_command(&mut self, cmd: &str) -> bool {
         match self.request(PluginRequest::ExecuteCommand(cmd.to_string())) {
-            Ok(PluginResponse::Bool(b)) => b,
+            Ok(PluginResponse::Bool(b)) => {
+                self.document_cache.clear();
+                b
+            }
             Ok(other) => {
                 eprintln!("[plugin] unexpected ExecuteCommand response: {other:?}");
                 false
@@ -1072,7 +1182,7 @@ impl HostApi for V4PluginHostApi {
         }) {
             Ok(PluginResponse::XRecordCreateResult(result)) => {
                 if result.is_ok() {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 }
                 result
             }
@@ -1111,7 +1221,7 @@ impl HostApi for V4PluginHostApi {
         }) {
             Ok(PluginResponse::XRecordUpdateResult(result)) => {
                 if result.is_ok() {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 }
                 result
             }
@@ -1155,7 +1265,7 @@ impl HostApi for V4PluginHostApi {
         }) {
             Ok(PluginResponse::SetReferenceOnlyResult(result)) => {
                 if result.is_ok() {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 }
                 result
             }
@@ -1196,6 +1306,37 @@ impl HostApi for V4PluginHostApi {
         // process's own manifest id, so a plugin cannot declare grips in
         // another plugin's name.
         match self.request(PluginRequest::SetPluginGrips { grips }) {
+            Ok(PluginResponse::SetPluginGripsResult(result)) => result,
+            Ok(PluginResponse::Error(error)) => Err(error),
+            Ok(other) => Err(format!("unexpected plugin-grips response: {other:?}")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn set_plugin_grips_ref(
+        &mut self,
+        _plugin_id: &str,
+        grips: Vec<crate::host::PluginGripDecl>,
+    ) -> Result<(), String> {
+        // The same law as above: the plugin id rides the transport, never
+        // the frame. The tail twin carries the reference anchors beside the
+        // untouched v11 grip payloads.
+        match self.request(PluginRequest::SetPluginGripsRef { grips }) {
+            Ok(PluginResponse::SetPluginGripsResult(result)) => result,
+            Ok(PluginResponse::Error(error)) => Err(error),
+            Ok(other) => Err(format!("unexpected plugin-grips response: {other:?}")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn set_plugin_grips_based(
+        &mut self,
+        _plugin_id: &str,
+        grips: Vec<crate::host::PluginGripBased>,
+    ) -> Result<(), String> {
+        // The plugin id rides the transport, never the frame, as for the v11
+        // and v52 batches.
+        match self.request(PluginRequest::SetPluginGripsBased { grips }) {
             Ok(PluginResponse::SetPluginGripsResult(result)) => result,
             Ok(PluginResponse::Error(error)) => Err(error),
             Ok(other) => Err(format!("unexpected plugin-grips response: {other:?}")),
@@ -1294,7 +1435,7 @@ impl HostApi for V4PluginHostApi {
         }) {
             Ok(PluginResponse::StageParametricChainResult(result)) => {
                 if result.is_ok() {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 }
                 result
             }
@@ -1351,7 +1492,7 @@ impl HostApi for V4PluginHostApi {
         }) {
             Ok(PluginResponse::StagePluginClassInstanceResult(result)) => {
                 if result.is_ok() {
-                    self.document_cache = OnceCell::new();
+                    self.document_cache.clear();
                 }
                 result
             }
@@ -1507,6 +1648,43 @@ impl HostApi for V4PluginHostApi {
         }
     }
 
+    fn update_panel_values_extended(
+        &mut self,
+        panel_id: &str,
+        values: crate::dialog::UpdatePanelValues,
+    ) -> bool {
+        match self.request(PluginRequest::UpdatePanelValues {
+            panel_id: panel_id.to_string(),
+            values,
+        }) {
+            Ok(PluginResponse::PanelUpdated(b)) => b,
+            Ok(other) => {
+                eprintln!("[plugin] unexpected UpdatePanelValues response: {other:?}");
+                false
+            }
+            Err(e) => {
+                eprintln!("[plugin] UpdatePanelValues request failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn refresh_table(&mut self, panel_id: &str) -> bool {
+        match self.request(PluginRequest::RefreshPanelTable {
+            panel_id: panel_id.to_string(),
+        }) {
+            Ok(PluginResponse::Bool(done)) => done,
+            Ok(other) => {
+                eprintln!("[plugin] unexpected RefreshPanelTable response: {other:?}");
+                false
+            }
+            Err(e) => {
+                eprintln!("[plugin] RefreshPanelTable request failed: {e}");
+                false
+            }
+        }
+    }
+
     fn toggle_panel(&mut self, panel_id: &str, show: Option<bool>) -> bool {
         match self.request(PluginRequest::TogglePanel {
             panel_id: panel_id.to_string(),
@@ -1534,6 +1712,83 @@ impl HostApi for V4PluginHostApi {
             Ok(PluginResponse::GeoLocationSet(result)) => result,
             Ok(PluginResponse::Error(error)) => Err(error),
             Ok(other) => Err(format!("unexpected SetGeoLocation response: {other:?}")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn set_ribbon_enabled(&mut self, tool_id: &str, enabled: bool) -> bool {
+        matches!(
+            self.request(PluginRequest::SetRibbonEnabled {
+                tool_id: tool_id.to_owned(),
+                enabled,
+            }),
+            Ok(PluginResponse::RibbonEnabledSet(true))
+        )
+    }
+
+    fn set_status_text(&mut self, slot: &str, text: Option<&str>) -> bool {
+        matches!(
+            self.request(PluginRequest::SetStatusText {
+                slot: slot.to_owned(),
+                text: text.map(str::to_owned),
+            }),
+            Ok(PluginResponse::StatusTextSet(true))
+        )
+    }
+
+    fn set_draw_order(
+        &mut self,
+        handles: &[document::Handle],
+        placement: crate::host::DrawOrderPlacement,
+    ) -> Result<(), String> {
+        match self.request(PluginRequest::SetDrawOrder {
+            handles: handles.to_vec(),
+            placement,
+        }) {
+            Ok(PluginResponse::SetDrawOrderResult(result)) => result,
+            Ok(PluginResponse::Error(error)) => Err(error),
+            Ok(other) => Err(format!("unexpected SetDrawOrder response: {other:?}")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn set_selection_properties(
+        &mut self,
+        tab_id: u64,
+        revision: u64,
+        sections: Vec<crate::host::PropertySection>,
+    ) -> bool {
+        match self.request(PluginRequest::SetSelectionProperties {
+            tab_id,
+            revision,
+            sections,
+        }) {
+            Ok(PluginResponse::Bool(shown)) => shown,
+            Ok(other) => {
+                eprintln!("[plugin] unexpected SetSelectionProperties response: {other:?}");
+                false
+            }
+            Err(e) => {
+                eprintln!("[plugin] SetSelectionProperties request failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn plot_media_names(&mut self, device: &str) -> Result<Vec<String>, String> {
+        match self.request(PluginRequest::PlotMediaNames { device: device.to_owned() }) {
+            Ok(PluginResponse::PlotMediaNames(result)) => result,
+            Ok(PluginResponse::Error(error)) => Err(error),
+            Ok(other) => Err(format!("unexpected PlotMediaNames response: {other:?}")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn xrefs(&mut self) -> Result<Vec<crate::host::XrefInfo>, String> {
+        match self.request(PluginRequest::Xrefs) {
+            Ok(PluginResponse::Xrefs(result)) => result,
+            Ok(PluginResponse::Error(error)) => Err(error),
+            Ok(other) => Err(format!("unexpected Xrefs response: {other:?}")),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -1627,6 +1882,86 @@ impl HostApi for V4PluginHostApi {
             Ok(other) => Err(format!(
                 "unexpected parametric validation response: {other:?}"
             )),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn update_entities(&mut self, entities: Vec<EntityType>) -> Vec<bool> {
+        if entities.is_empty() {
+            return Vec::new();
+        }
+        let len = entities.len();
+        let meta: Vec<(Handle, bool)> = entities
+            .iter()
+            .map(|e| {
+                (
+                    e.common().handle,
+                    crate::ipc::snapshot_patch::edit_needs_full_refresh(e),
+                )
+            })
+            .collect();
+        match self.request(PluginRequest::UpdateEntities(entities)) {
+            Ok(PluginResponse::Bools(results)) => {
+                match crate::ipc::snapshot_patch::plan_batch_patch(&meta, &results) {
+                    None => self.document_cache.clear(),
+                    Some(updated) if !updated.is_empty() => self.patch_cache(&updated, &[]),
+                    Some(_) => {}
+                }
+                results
+            }
+            Ok(other) => {
+                eprintln!("[plugin] unexpected UpdateEntities response: {other:?}");
+                vec![false; len]
+            }
+            Err(e) => {
+                eprintln!("[plugin] UpdateEntities failed: {e}");
+                vec![false; len]
+            }
+        }
+    }
+
+    fn remove_entities(&mut self, handles: Vec<Handle>) -> Vec<bool> {
+        if handles.is_empty() {
+            return Vec::new();
+        }
+        let len = handles.len();
+        let meta: Vec<(Handle, bool)> = handles
+            .iter()
+            .map(|&h| {
+                let nested =
+                    self.document_cache.is_populated() && !self.document_cache.has_entity(h);
+                (h, nested)
+            })
+            .collect();
+        match self.request(PluginRequest::RemoveEntities { handles }) {
+            Ok(PluginResponse::Bools(results)) => {
+                match crate::ipc::snapshot_patch::plan_batch_patch(&meta, &results) {
+                    None => self.document_cache.clear(),
+                    Some(removed) if !removed.is_empty() => self.patch_cache(&[], &removed),
+                    Some(_) => {}
+                }
+                results
+            }
+            Ok(other) => {
+                eprintln!("[plugin] unexpected RemoveEntities response: {other:?}");
+                vec![false; len]
+            }
+            Err(e) => {
+                eprintln!("[plugin] RemoveEntities failed: {e}");
+                vec![false; len]
+            }
+        }
+    }
+    fn op_invoke(
+        &mut self,
+        request: &crate::ops::OpRequest,
+    ) -> Result<crate::ops::OpResponse, String> {
+        crate::ops::encode_op_request(request).map_err(|e| e.to_string())?;
+        match self.request(PluginRequest::OpInvoke {
+            request: Box::new(request.clone()),
+        }) {
+            Ok(PluginResponse::OpResult(response)) => Ok(*response),
+            Ok(other) => Err(format!("unexpected OpInvoke response: {other:?}")),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -1838,7 +2173,7 @@ mod tests {
         let client = V4Client::from_stream_for_test(host_stream);
         let sender = Arc::new(V4PluginRequestSender {
             shared: Arc::clone(&client.shared),
-            tab_id: 42,
+            tab_id: AtomicU64::new(42),
         });
 
         let runner = thread::spawn(move || {
@@ -1966,5 +2301,189 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+
+    #[test]
+    fn v4_client_v45_entity_batch_roundtrip() {
+        let (host_stream, mut runner_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(host_stream);
+
+        let runner = thread::spawn(move || {
+            // 1. UpdateEntities
+            match recv::<PluginToHostV4>(&mut runner_stream).unwrap() {
+                PluginToHostV4::Request {
+                    id,
+                    tab_id: _,
+                    payload: PluginRequest::UpdateEntities(ents),
+                } => {
+                    assert_eq!(ents.len(), 2);
+                    send(
+                        &mut runner_stream,
+                        &HostToPluginV4::Response {
+                            id,
+                            payload: PluginResponse::Bools(vec![true, false]),
+                        },
+                    )
+                    .unwrap();
+                }
+                other => panic!("unexpected update request: {other:?}"),
+            }
+            // 2. RemoveEntities
+            match recv::<PluginToHostV4>(&mut runner_stream).unwrap() {
+                PluginToHostV4::Request {
+                    id,
+                    tab_id: _,
+                    payload: PluginRequest::RemoveEntities { handles },
+                } => {
+                    assert_eq!(handles, vec![Handle::new(101), Handle::new(102)]);
+                    send(
+                        &mut runner_stream,
+                        &HostToPluginV4::Response {
+                            id,
+                            payload: PluginResponse::Bools(vec![true, true]),
+                        },
+                    )
+                    .unwrap();
+                }
+                other => panic!("unexpected remove request: {other:?}"),
+            }
+        });
+
+        let mut api = client.plugin_host_api(0, Rc::new(RefCell::new(HashMap::new())));
+
+        let mut p1 = Point::at(document::types::Vector3::new(1.0, 2.0, 0.0));
+        p1.common.handle = Handle::new(101);
+        let mut p2 = Point::at(document::types::Vector3::new(3.0, 4.0, 0.0));
+        p2.common.handle = Handle::new(999);
+        assert_eq!(
+            api.update_entities(vec![EntityType::Point(p1), EntityType::Point(p2)]),
+            vec![true, false]
+        );
+        assert_eq!(
+            api.remove_entities(vec![Handle::new(101), Handle::new(102)]),
+            vec![true, true]
+        );
+        // Empty batches short-circuit without sending IPC frames.
+        assert!(api.update_entities(Vec::new()).is_empty());
+        assert!(api.remove_entities(Vec::new()).is_empty());
+        runner.join().unwrap();
+    }
+
+    #[test]
+    fn v4_client_lazy_patch_coalesces_warm_cache_adds() {
+        let (host_stream, mut runner_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(host_stream);
+
+        let mut base_doc = Document::new();
+        let existing_h = base_doc
+            .add_entity(EntityType::Point(Point::from_coords(0.0, 0.0, 0.0)))
+            .unwrap();
+        let h1 = Handle::new(existing_h.value() + 10);
+        let h2 = Handle::new(existing_h.value() + 11);
+        let mut p1 = Point::from_coords(1.0, 0.0, 0.0);
+        p1.common.handle = h1;
+        let mut p2 = Point::from_coords(2.0, 0.0, 0.0);
+        p2.common.handle = h2;
+        let e1 = EntityType::Point(p1);
+        let e2 = EntityType::Point(p2);
+
+        let runner = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let PluginToHostV4::Request { id, payload, .. } =
+                    recv::<PluginToHostV4>(&mut runner_stream).unwrap()
+                else {
+                    panic!("expected request");
+                };
+                let resp = match payload {
+                    PluginRequest::DocumentSnapshot => {
+                        seen.push("DocumentSnapshot");
+                        PluginResponse::Document(Box::new(base_doc.clone()))
+                    }
+                    PluginRequest::AddEntity(_) => {
+                        let next_h = if seen.iter().filter(|&&s| s == "AddEntity").count() == 0 {
+                            h1
+                        } else {
+                            h2
+                        };
+                        seen.push("AddEntity");
+                        PluginResponse::Handle(next_h)
+                    }
+                    PluginRequest::GetEntitiesBatch { handles } => {
+                        seen.push("GetEntitiesBatch");
+                        assert_eq!(handles, vec![h1, h2]);
+                        PluginResponse::GetEntitiesBatchResult(Ok(vec![
+                            Some(e1.clone()),
+                            Some(e2.clone()),
+                        ]))
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                send(&mut runner_stream, &HostToPluginV4::Response { id, payload: resp })
+                    .unwrap();
+            }
+            seen
+        });
+
+        let mut api = client.plugin_host_api(0, Rc::new(RefCell::new(HashMap::new())));
+        assert!(api.document().get_entity(existing_h).is_some());
+        assert_eq!(api.add_entity(EntityType::Point(Point::new())), h1);
+        assert_eq!(api.add_entity(EntityType::Point(Point::new())), h2);
+        let doc = api.document();
+        assert!(doc.get_entity(h1).is_some());
+        assert!(doc.get_entity(h2).is_some());
+        assert_eq!(
+            runner.join().unwrap(),
+            ["DocumentSnapshot", "AddEntity", "AddEntity", "GetEntitiesBatch"]
+        );
+    }
+
+    #[test]
+    fn v4_request_sender_post_pipelines_in_fifo_order() {
+        let (client_stream, mut host_stream) = connect_pair();
+        let client = V4Client::from_stream_for_test(client_stream);
+        let sender = V4PluginRequestSender {
+            shared: Arc::clone(&client.shared),
+            tab_id: AtomicU64::new(7),
+        };
+
+        // Host reader drains incoming requests without sending any replies until
+        // all 50 requests have arrived, proving `post` pipelines without waiting
+        // for per-line responses while preserving strict FIFO order.
+        let host = thread::spawn(move || {
+            let mut received = Vec::new();
+            for _ in 0..50 {
+                let PluginToHostV4::Request { id, payload, .. } =
+                    recv::<PluginToHostV4>(&mut host_stream).expect("request frame")
+                else {
+                    panic!("expected request");
+                };
+                let PluginRequest::PushOutput(line) = payload else {
+                    panic!("expected PushOutput");
+                };
+                received.push((id, line));
+            }
+            for (id, _) in &received {
+                send(
+                    &mut host_stream,
+                    &HostToPluginV4::Response {
+                        id: *id,
+                        payload: PluginResponse::Ok,
+                    },
+                )
+                .expect("reply");
+            }
+            received.into_iter().map(|(_, line)| line).collect::<Vec<_>>()
+        });
+
+        for i in 0..50 {
+            sender
+                .post(PluginRequest::PushOutput(format!("line-{i}")))
+                .expect("post succeeds");
+        }
+
+        let seen = host.join().expect("host thread");
+        let expected: Vec<String> = (0..50).map(|i| format!("line-{i}")).collect();
+        assert_eq!(seen, expected);
     }
 }

@@ -49,7 +49,7 @@ impl OpenCADStudio {
                     let handles = parse_handles(list);
                     self.replace_texts(i, "JUSTIFYTEXT", &handles, |doc, e| justified(e, doc, j));
                 }
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 Some(Task::none())
             }
             "_SCALETEXTAPPLY" => {
@@ -57,7 +57,7 @@ impl OpenCADStudio {
                 Some(Task::none())
             }
             "TEXTALIGN" => {
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 self.command_line
                     .push_output(&TextAlignCommand::current_settings());
                 Some(self.start_count_command(i, Box::new(TextAlignCommand::new())))
@@ -76,7 +76,7 @@ impl OpenCADStudio {
         scene
             .selected_handles_in_order()
             .into_iter()
-            .filter(|h| scene.document.get_entity(*h).is_some_and(is_text))
+            .filter(|h| scene.session.document.get_entity(*h).is_some_and(is_text))
             .collect()
     }
 
@@ -84,7 +84,7 @@ impl OpenCADStudio {
         let command: Box<dyn CadCommand> = if name == "JUSTIFYTEXT" {
             Box::new(JustifyTextCommand::new(handles))
         } else {
-            let text_size = self.tabs[i].scene.document.header.text_height;
+            let text_size = self.tabs[i].scene.session.document.header.text_height;
             Box::new(ScaleTextCommand::new(handles, text_size))
         };
         self.start_count_command(i, command)
@@ -92,14 +92,14 @@ impl OpenCADStudio {
 
     /// Replace each of `handles` by what `change` makes of it, as one undo
     /// step; returns how many changed.
-    fn replace_texts(
+    pub(super) fn replace_texts(
         &mut self,
         i: usize,
         label: &str,
         handles: &[Handle],
         mut change: impl FnMut(&document::Document, &EntityType) -> Option<EntityType>,
     ) -> usize {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let updates: Vec<(Handle, EntityType)> = handles
             .iter()
             .filter(|h| !self.tabs[i].scene.is_layer_locked(**h))
@@ -116,7 +116,7 @@ impl OpenCADStudio {
             };
             if let Some(entity) = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities_mut()
                 .find(|e| e.common().handle == handle)
             {
@@ -137,16 +137,20 @@ impl OpenCADStudio {
             other => Justify::parse(other),
         };
         let handles = parse_handles(list);
-        self.tabs[i].scene.deselect_all();
-        let doc = &self.tabs[i].scene.document;
+        self.tabs[i].scene.session.deselect_all();
+        let doc = &self.tabs[i].scene.session.document;
         // The height each object gets; `None` leaves it out.
         let target: Box<dyn Fn(&document::Document, &EntityType) -> Option<f64>> = match mode {
             "H" => {
-                let h: f64 = value.parse().unwrap_or(0.0);
+                let h = crate::entities::common::parse_typed_length(value).unwrap_or(0.0);
                 Box::new(move |_, _| Some(h))
             }
             "S" => {
-                let k: f64 = value.parse().unwrap_or(1.0);
+                let k = crate::entities::entry::parse_entry(
+                    value,
+                    crate::entities::entry::EntryKind::Scalar,
+                )
+                .unwrap_or(1.0);
                 Box::new(move |_, e| text_height(e).map(|h| h * k))
             }
             "M" => {
@@ -162,7 +166,7 @@ impl OpenCADStudio {
             // Paper height: annotative objects only, at the current
             // annotation scale.
             "P" => {
-                let h: f64 = value.parse().unwrap_or(0.0);
+                let h = crate::entities::common::parse_typed_length(value).unwrap_or(0.0);
                 let scale = self.tabs[i].scene.creation_annotation_multiplier();
                 let ignored = handles
                     .iter()
@@ -210,7 +214,7 @@ impl OpenCADStudio {
         let Some(second) = point(&request["second"]) else {
             return;
         };
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let anchor_of = |h: Handle| {
             let e = doc.get_entity(h)?;
             let frame = TextFrame::of(e, doc)?;
@@ -250,6 +254,11 @@ impl OpenCADStudio {
             let delta = deltas.get(&e.common().handle)?;
             moved(e, *delta)
         });
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 330,
+    dispatch: |app, cmd, i| app.dispatch_text_edit(cmd, i),
+});

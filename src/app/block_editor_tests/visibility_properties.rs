@@ -1,6 +1,7 @@
 use super::*;
 use crate::scene::model::object::{BlockParameterComponent, PropValue};
 use crate::scene::{block_authoring::metadata, block_visibility};
+use crate::ui::properties::PropMsg;
 
 #[test]
 fn batch_visibility_properties_isolate_copies_and_reject_stale_states() {
@@ -9,7 +10,7 @@ fn batch_visibility_properties_isolate_copies_and_reject_stale_states() {
     let i = app.active_tab;
     let definition = app.tabs[i].active_block_edit_session().unwrap().br_handle;
     let member = members(&app)[0];
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let parameter = block_visibility::create(doc, definition, Vector3::ZERO).unwrap();
     block_visibility::add_state(doc, parameter, "Hidden", 0).unwrap();
     block_visibility::set_visible(doc, parameter, 1, &[member], false);
@@ -17,7 +18,7 @@ fn batch_visibility_properties_isolate_copies_and_reject_stale_states() {
     let _ = app.dispatch_command("BCLOSE");
     let scene = &mut app.tabs[i].scene;
     let second = scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new(
             "EDIT_ME",
             Vector3::UNIT_X * 5.,
@@ -28,12 +29,12 @@ fn batch_visibility_properties_isolate_copies_and_reject_stale_states() {
         &[second],
         &crate::command::EntityTransform::Translate(glam::DVec3::X * 5.),
     )[0];
-    let EntityType::Insert(copy) = scene.document.get_entity(other).unwrap() else {
+    let EntityType::Insert(copy) = scene.session.document.get_entity(other).unwrap() else {
         panic!()
     };
     assert_eq!(copy.block_name, shared);
     assert_eq!(
-        scene.document.dynamic_definition_for_insert(other),
+        scene.session.document.dynamic_definition_for_insert(other),
         Some(definition)
     );
     app.apply_visibility_state(first, 1);
@@ -66,14 +67,14 @@ fn batch_visibility_properties_isolate_copies_and_reject_stale_states() {
         selected
     };
     let choose = |app: &mut OpenCADStudio, key, index| {
-        let _ = app.update(Message::PropBlockChoice { key, index });
+        let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index }));
     };
     let (key, selected) = row(&app);
     assert_eq!(selected, crate::ui::properties::MIXED_BLOCK_CHOICE);
     assert!(key.batch_generation.is_some());
     let depth = app.tabs[i].history.undo_stack.len();
     choose(&mut app, key, 1);
-    let doc = &app.tabs[i].scene.document;
+    let doc = &app.tabs[i].scene.session.document;
     assert_eq!(read(doc, first), "Hidden");
     assert_eq!(read(doc, second), "Hidden");
     assert_ne!(read(doc, other), "Hidden");
@@ -85,7 +86,7 @@ fn batch_visibility_properties_isolate_copies_and_reject_stale_states() {
     app.redo_steps(1);
     assert_eq!(row(&app).1, 1);
     for extension in ["dwg", "dxf"] {
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         let bytes = crate::io::save_to_bytes(doc, extension, doc.version).unwrap();
         let loaded =
             crate::io::load_bytes(&format!("batch-visibility.{extension}"), bytes).unwrap();
@@ -94,14 +95,14 @@ fn batch_visibility_properties_isolate_copies_and_reject_stale_states() {
         assert_ne!(read(&loaded, other), "Hidden");
     }
     assert!(block_visibility::rename_state(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         parameter,
         1,
         "Closed",
     ));
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     choose(&mut app, key, 0);
-    assert!(app.tabs[i].scene.document == before);
+    assert!(app.tabs[i].scene.session.document == before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
     app.refresh_properties();
     let (current, _) = row(&app);
@@ -124,7 +125,7 @@ fn block_visibility_reference_description_survives_state_history_and_drawing_rel
             .unwrap()
             .br_handle;
         let target = members(&app)[0];
-        let doc = &mut app.tabs[source].scene.document;
+        let doc = &mut app.tabs[source].scene.session.document;
         let parameter = block_visibility::create(doc, def, Vector3::ZERO).unwrap();
         metadata::set_text(
             doc,
@@ -150,8 +151,8 @@ fn block_visibility_reference_description_survives_state_history_and_drawing_rel
         app.tabs[i].scene.select_entity(insert, true);
         app.tabs[i].selected_handle = Some(insert);
         app.refresh_properties();
-        let source_before = app.tabs[source].scene.document.clone();
-        let row = OpenCADStudio::visibility_property(&app.tabs[i].scene.document, insert).unwrap();
+        let source_before = app.tabs[source].scene.session.document.clone();
+        let row = OpenCADStudio::visibility_property(&app.tabs[i].scene.session.document, insert).unwrap();
         let PropValue::ChoiceWithTooltip {
             selected,
             options,
@@ -163,15 +164,15 @@ fn block_visibility_reference_description_survives_state_history_and_drawing_rel
         assert_eq!(tooltip, DESCRIPTION);
         assert!(options.contains(&"Alternative".to_owned()));
         let depth = app.tabs[i].history.undo_stack.len();
-        let _ = app.update(Message::PropGeomChoiceChanged {
+        let _ = app.update(Message::Prop(PropMsg::GeomChoiceChanged {
             field: "dyn_visibility",
             value: "Alternative".into(),
-        });
+        }));
         app.finish_pending_history(i);
         app.refresh_properties();
         let read = |app: &OpenCADStudio| {
             let row =
-                OpenCADStudio::visibility_property(&app.tabs[i].scene.document, insert).unwrap();
+                OpenCADStudio::visibility_property(&app.tabs[i].scene.session.document, insert).unwrap();
             let PropValue::ChoiceWithTooltip {
                 selected, tooltip, ..
             } = row.value
@@ -188,24 +189,18 @@ fn block_visibility_reference_description_survives_state_history_and_drawing_rel
         app.redo_steps(1);
         assert_eq!(read(&app), "Alternative");
         if testing {
-            assert_eq!(app.tabs[source].scene.document, source_before);
+            assert_eq!(app.tabs[source].scene.session.document, source_before);
         }
         for extension in ["dwg", "dxf"] {
-            let doc = &app.tabs[i].scene.document;
+            let doc = &app.tabs[i].scene.session.document;
             let bytes = crate::io::save_to_bytes(doc, extension, doc.version).unwrap();
             let loaded =
                 crate::io::load_bytes(&format!("visibility-description.{extension}"), bytes)
                     .unwrap();
             let row = OpenCADStudio::visibility_property(&loaded, insert).unwrap();
-            // The existing DXF codec retains paragraph escapes in plain metadata.
-            let expected = if extension == "dxf" {
-                DESCRIPTION.replace('\n', "\\P")
-            } else {
-                DESCRIPTION.to_owned()
-            };
             assert!(
                 matches!(&row.value, PropValue::ChoiceWithTooltip { selected, tooltip, .. }
-                if selected == "Alternative" && tooltip == &expected),
+                if selected == "Alternative" && tooltip == DESCRIPTION),
                 "{extension}, testing={testing}: {:?}",
                 row.value
             );
@@ -213,7 +208,7 @@ fn block_visibility_reference_description_survives_state_history_and_drawing_rel
         if !testing {
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get_mut("0")
                 .unwrap()
@@ -230,14 +225,14 @@ fn block_visibility_reference_description_survives_state_history_and_drawing_rel
                 ));
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get_mut("0")
                 .unwrap()
                 .unlock();
         }
         metadata::set_text(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             def,
             parameter,
             metadata::Field::Description,
@@ -245,11 +240,11 @@ fn block_visibility_reference_description_survives_state_history_and_drawing_rel
         )
         .unwrap();
         assert!(
-            matches!(OpenCADStudio::visibility_property(&app.tabs[i].scene.document, insert).unwrap().value,
+            matches!(OpenCADStudio::visibility_property(&app.tabs[i].scene.session.document, insert).unwrap().value,
             PropValue::ChoiceWithTooltip { tooltip, .. } if tooltip.is_empty())
         );
-        metadata::set_visible(&mut app.tabs[i].scene.document, def, parameter, false).unwrap();
-        assert!(OpenCADStudio::visibility_property(&app.tabs[i].scene.document, insert).is_none());
+        metadata::set_visible(&mut app.tabs[i].scene.session.document, def, parameter, false).unwrap();
+        assert!(OpenCADStudio::visibility_property(&app.tabs[i].scene.session.document, insert).is_none());
     }
 }
 
@@ -275,7 +270,7 @@ fn synthetic_dynamic_and_static_references_audit_properties_and_grips() {
     );
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new(
             "STATIC_PART",
             Vector3::new(-50., 0., 0.),
@@ -286,7 +281,7 @@ fn synthetic_dynamic_and_static_references_audit_properties_and_grips() {
     circle(&mut app, 4.);
     let def = app.tabs[i].active_block_edit_session().unwrap().br_handle;
     let targets = members(&app);
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
 
     let pt = point::create(doc, def, Vector3::new(1., 1., 0.), Vector3::new(2., 2., 0.)).unwrap();
     actions::create(
@@ -433,11 +428,11 @@ fn synthetic_dynamic_and_static_references_audit_properties_and_grips() {
     scaled.set_z_scale(2.);
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(scaled))
         .unwrap();
 
-    let doc = app.tabs[i].scene.document.clone();
+    let doc = app.tabs[i].scene.session.document.clone();
     let mut failures = Vec::new();
     let mut total = 0;
     let mut static_references = 0;
@@ -481,8 +476,8 @@ fn synthetic_dynamic_and_static_references_audit_properties_and_grips() {
             fail("definition", "reference is unavailable");
             continue;
         }
-        app.tabs[i].scene.document = doc.clone();
-        app.tabs[i].scene.selected.clear();
+        app.tabs[i].scene.session.document = doc.clone();
+        app.tabs[i].scene.session.selection_set.selected.clear();
         app.tabs[i].scene.select_entity(handle, true);
         app.tabs[i].selected_handle = Some(handle);
         app.refresh_properties();
@@ -547,8 +542,8 @@ fn synthetic_dynamic_and_static_references_audit_properties_and_grips() {
                 continue;
             };
             controls += 1;
-            app.tabs[i].scene.document = doc.clone();
-            app.tabs[i].scene.selected.clear();
+            app.tabs[i].scene.session.document = doc.clone();
+            app.tabs[i].scene.session.selection_set.selected.clear();
             app.tabs[i].scene.select_entity(handle, true);
             app.tabs[i].selected_handle = Some(handle);
             app.refresh_properties();
@@ -573,7 +568,7 @@ fn synthetic_dynamic_and_static_references_audit_properties_and_grips() {
                     "grip input must finish the command"
                 );
             }
-            if app.tabs[i].scene.document == doc {
+            if app.tabs[i].scene.session.document == doc {
                 fail(&format!("grip {node}/{role}"), "grip produced no edit");
             }
             if let Some(error) = app.command_line.last_error.as_deref() {

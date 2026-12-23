@@ -11,16 +11,21 @@
 //! An end that meets other geometry (within the weld tolerance) is not an
 //! error. An end with more than one candidate is reported once, as the
 //! candidate nearest to it; each end belongs to at most one error.
+//!
+//! [`angle_errors`] finds lines a little off an angle: off a standard angle
+//! (**Absolute**), or meeting another line a little off a standard angle
+//! (**Relative**).
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::angle::normalize_angle;
 use super::cross::intersect;
-use super::curve::{Arc, Curve, Line};
+use super::curve::{Arc, Curve, EllipseArc, Line};
 use super::polyline::BulgeArc;
 use super::vec::Vec2;
-use super::{analytic_curve_bounds, Tolerance};
+use super::{analytic_curve_bounds, Ellipse, Tolerance};
 
 /// What is wrong with an end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -60,12 +65,13 @@ pub struct EndError {
     pub deviation: f64,
 }
 
-/// A straight or circular piece: a line, an arc, or one segment of a
-/// polyline.
+/// A piece of a curve: a line, an arc, an elliptical arc, or one segment of
+/// a polyline.
 #[derive(Debug, Clone, Copy)]
 enum Shape {
     Line(Line),
     Arc(Arc),
+    Ellipse(EllipseArc),
 }
 
 impl Shape {
@@ -73,17 +79,21 @@ impl Shape {
         match self {
             Shape::Line(line) => Curve::Line(line),
             Shape::Arc(arc) => Curve::Arc(arc),
+            Shape::Ellipse(arc) => Curve::Ellipse(arc),
         }
     }
 }
 
 struct Piece {
     curve: usize,
+    /// The index of the segment, for a piece of a polyline.
+    segment: Option<usize>,
     shape: Shape,
 }
 
-/// How an end continues past itself: along a straight line or along its
-/// circle (counter-clockwise when `turn` is positive).
+/// How an end continues past itself: along a straight line, along its
+/// circle (counter-clockwise when `turn` is positive), or along its ellipse
+/// (to a greater parameter when `turn` is positive).
 #[derive(Debug, Clone, Copy)]
 enum Reach {
     Straight {
@@ -93,6 +103,11 @@ enum Reach {
         centre: [f64; 2],
         radius: f64,
         angle: f64,
+        turn: f64,
+    },
+    Elliptic {
+        ellipse: Ellipse,
+        parameter: f64,
         turn: f64,
     },
 }
@@ -115,7 +130,28 @@ fn shape_length(shape: Shape) -> f64 {
     match shape {
         Shape::Line(line) => line.length(),
         Shape::Arc(arc) => arc.radius * arc.sweep(),
+        Shape::Ellipse(arc) => ellipse_length(
+            &arc.ellipse,
+            arc.start_parameter,
+            arc.start_parameter + arc.sweep(),
+        ),
     }
+}
+
+/// The length of `ellipse` between the parameters `from` and `to`, in either
+/// order (Simpson's rule on the speed of the parameter).
+fn ellipse_length(ellipse: &Ellipse, from: f64, to: f64) -> f64 {
+    const STEPS: usize = 64;
+    let (a, b) = (ellipse.major_radius, ellipse.minor_radius);
+    let speed = |t: f64| (a * t.sin()).hypot(b * t.cos());
+    let step = (to - from) / STEPS as f64;
+    let inner: f64 = (1..STEPS)
+        .map(|k| {
+            let weight = if k % 2 == 1 { 4.0 } else { 2.0 };
+            weight * speed(from + step * k as f64)
+        })
+        .sum();
+    (step / 3.0 * (speed(from) + inner + speed(to))).abs()
 }
 
 /// The pieces of the curves that Geometry Cleanup reads. A curve of any
@@ -126,12 +162,22 @@ fn pieces_of(curves: &[Curve]) -> Vec<Piece> {
         match item {
             Curve::Line(line) => pieces.push(Piece {
                 curve,
+                segment: None,
                 shape: Shape::Line(*line),
             }),
             Curve::Arc(arc) => pieces.push(Piece {
                 curve,
+                segment: None,
                 shape: Shape::Arc(*arc),
             }),
+            // An elliptical arc; a whole ellipse has no ends and is not read.
+            Curve::Ellipse(arc) if arc.sweep() < TAU - 1e-9 && !arc.ellipse.is_degenerate() => {
+                pieces.push(Piece {
+                    curve,
+                    segment: None,
+                    shape: Shape::Ellipse(*arc),
+                })
+            }
             Curve::Polyline(polyline) => {
                 let n = polyline.vertices.len();
                 let count = if polyline.closed {
@@ -161,7 +207,11 @@ fn pieces_of(curves: &[Curve]) -> Vec<Piece> {
                             end: to.position,
                         }),
                     };
-                    pieces.push(Piece { curve, shape });
+                    pieces.push(Piece {
+                        curve,
+                        segment: Some(index),
+                        shape,
+                    });
                 }
             }
             _ => {}
@@ -187,7 +237,7 @@ fn ends_of(curves: &[Curve], pieces: &[Piece]) -> Vec<EndInfo> {
         // (a polyline arc piece is stored counter-clockwise), and the bulge
         // sign of a polyline's end segments.
         let (open, first_turn, last_turn) = match item {
-            Curve::Line(_) | Curve::Arc(_) => (true, 1.0, 1.0),
+            Curve::Line(_) | Curve::Arc(_) | Curve::Ellipse(_) => (true, 1.0, 1.0),
             Curve::Polyline(polyline) => {
                 let n = polyline.vertices.len();
                 (
@@ -246,6 +296,23 @@ fn ends_of(curves: &[Curve], pieces: &[Piece]) -> Vec<EndInfo> {
                         },
                     )
                 }
+                // The start goes on to smaller parameters, the end to
+                // greater ones.
+                Shape::Ellipse(arc) => {
+                    let (parameter, turn) = if at_start {
+                        (arc.start_parameter, -1.0)
+                    } else {
+                        (arc.start_parameter + arc.sweep(), 1.0)
+                    };
+                    (
+                        arc.ellipse.point_at(parameter),
+                        Reach::Elliptic {
+                            ellipse: arc.ellipse,
+                            parameter,
+                            turn,
+                        },
+                    )
+                }
             };
             ends.push(EndInfo {
                 end: CurveEnd { curve, at_start },
@@ -288,6 +355,25 @@ fn extension(end: &EndInfo, length: f64) -> Curve {
                 end_angle: normalize_angle(end_angle),
             })
         }
+        // The parameter moves at least the minor radius for each unit of
+        // it, so this sweep reaches `length` along the ellipse.
+        Reach::Elliptic {
+            ellipse,
+            parameter,
+            turn,
+        } => {
+            let sweep = (length / ellipse.minor_radius).min(PI);
+            let (start_parameter, end_parameter) = if turn > 0.0 {
+                (parameter, parameter + sweep)
+            } else {
+                (parameter - sweep, parameter)
+            };
+            Curve::Ellipse(EllipseArc {
+                ellipse,
+                start_parameter,
+                end_parameter,
+            })
+        }
     }
 }
 
@@ -314,6 +400,16 @@ fn along(end: &EndInfo, point: [f64; 2], ahead: bool) -> f64 {
             let sign = if ahead { turn } else { -turn };
             radius * (sign * (to - angle)).rem_euclid(TAU)
         }
+        Reach::Elliptic {
+            ellipse,
+            parameter,
+            turn,
+        } => {
+            let to = ellipse.closest_parameter(point);
+            let sign = if ahead { turn } else { -turn };
+            let turned = (sign * (to - parameter)).rem_euclid(TAU);
+            ellipse_length(&ellipse, parameter, parameter + sign * turned)
+        }
     }
 }
 
@@ -321,6 +417,23 @@ type Bounds = ([f64; 2], [f64; 2]);
 
 fn shape_bounds(shape: Shape) -> Option<Bounds> {
     analytic_curve_bounds(&[shape.curve()])
+}
+
+/// The median length of the pieces, for the cell size of a grid. A mean
+/// would let a few long pieces (borders, grid lines) make each cell hold
+/// many short ones. `None` when no piece has a finite length.
+fn median_length(pieces: &[Piece]) -> Option<f64> {
+    let mut lengths: Vec<f64> = pieces
+        .iter()
+        .map(|piece| shape_length(piece.shape))
+        .filter(|length| length.is_finite())
+        .collect();
+    if lengths.is_empty() {
+        return None;
+    }
+    let middle = lengths.len() / 2;
+    let (_, median, _) = lengths.select_nth_unstable_by(middle, f64::total_cmp);
+    Some(*median)
 }
 
 /// The pieces near each place, by grid cell.
@@ -354,17 +467,122 @@ impl Grid {
             let low = grid.cell([min[0] - reach, min[1] - reach]);
             let high = grid.cell([max[0] + reach, max[1] + reach]);
             let count = (high.0 - low.0 + 1).saturating_mul(high.1 - low.1 + 1);
-            if !(0..=Self::MAX_CELLS).contains(&count) {
-                grid.everywhere.push(k);
+            if (0..=Self::MAX_CELLS).contains(&count) {
+                for x in low.0..=high.0 {
+                    for y in low.1..=high.1 {
+                        grid.cells.entry((x, y)).or_default().push(k);
+                    }
+                }
                 continue;
             }
-            for x in low.0..=high.0 {
-                for y in low.1..=high.1 {
-                    grid.cells.entry((x, y)).or_default().push(k);
+            // A long line or a large arc goes in the cells along it, not in
+            // all the cells of its bounds or in `everywhere`.
+            let path = match piece.shape {
+                Shape::Line(line) => grid.line_cells(&line, reach),
+                Shape::Arc(arc) => grid.arc_cells(&arc, reach),
+                Shape::Ellipse(_) => None,
+            };
+            match path {
+                Some(cells) => {
+                    for cell in cells {
+                        grid.cells.entry(cell).or_default().push(k);
+                    }
                 }
+                None => grid.everywhere.push(k),
             }
         }
         grid
+    }
+
+    /// The cells that hold a point within `reach` of `line`, column by
+    /// column along its longer axis: in each column, the cells between the
+    /// lowest and the highest point of the line in the column widened by
+    /// `reach`, each side widened by `reach` again. Each cell comes once.
+    /// `None` when there are more than `MAX_CELLS`.
+    fn line_cells(&self, line: &Line, reach: f64) -> Option<Vec<(i64, i64)>> {
+        let (start, end) = (line.start, line.end);
+        let delta = [end[0] - start[0], end[1] - start[1]];
+        // `u` is the axis of the columns, `v` the other one.
+        let u = usize::from(delta[1].abs() > delta[0].abs());
+        let v = 1 - u;
+        let index = |value: f64| (value / self.size).floor() as i64;
+        let first = index(start[u].min(end[u]) - reach);
+        let last = index(start[u].max(end[u]) + reach);
+        // Each column has one cell or more.
+        if last.saturating_sub(first) >= Self::MAX_CELLS {
+            return None;
+        }
+        let mut cells = Vec::new();
+        for column in first..=last {
+            let low = column as f64 * self.size - reach;
+            let high = (column + 1) as f64 * self.size + reach;
+            // The part of the line in the column, as a fraction of it.
+            let (a, b) = if delta[u] == 0.0 {
+                (0.0, 1.0)
+            } else {
+                let (a, b) = ((low - start[u]) / delta[u], (high - start[u]) / delta[u]);
+                (a.min(b).max(0.0), a.max(b).min(1.0))
+            };
+            let (one, two) = (start[v] + a * delta[v], start[v] + b * delta[v]);
+            let from = index(one.min(two) - reach);
+            let to = index(one.max(two) + reach);
+            for row in from..=to {
+                cells.push(if u == 0 { (column, row) } else { (row, column) });
+                if cells.len() as i64 > Self::MAX_CELLS {
+                    return None;
+                }
+            }
+        }
+        Some(cells)
+    }
+
+    /// The cells that hold a point within `reach` of `arc`: those of its
+    /// chords, each widened by how far the arc bows away from it. `None`
+    /// when there are more than `MAX_CELLS`.
+    fn arc_cells(&self, arc: &Arc, reach: f64) -> Option<Vec<(i64, i64)>> {
+        let sweep = arc.sweep();
+        // Chords of at most a quarter turn, which bow at most a quarter of
+        // a cell.
+        let bow = 0.25 * self.size;
+        let step = if bow < arc.radius {
+            (2.0 * (1.0 - bow / arc.radius).acos()).min(PI / 2.0)
+        } else {
+            PI / 2.0
+        };
+        let count = (sweep / step).ceil().max(1.0);
+        // Not finite: a radius or a cell size out of range.
+        if !count.is_finite() || count > Self::MAX_CELLS as f64 {
+            return None;
+        }
+        let count = count as usize;
+        let turn = sweep / count as f64;
+        let bow = arc.radius * (1.0 - (turn / 2.0).cos());
+        let point = |n: usize| {
+            let angle = arc.start_angle + turn * n as f64;
+            [
+                arc.centre[0] + arc.radius * angle.cos(),
+                arc.centre[1] + arc.radius * angle.sin(),
+            ]
+        };
+        let mut cells = Vec::new();
+        for n in 0..count {
+            let chord = Line {
+                start: point(n),
+                end: point(n + 1),
+            };
+            cells.extend(self.line_cells(&chord, reach + bow)?);
+            // Neighbouring chords share cells: count each once.
+            if cells.len() as i64 > Self::MAX_CELLS {
+                cells.sort_unstable();
+                cells.dedup();
+                if cells.len() as i64 > Self::MAX_CELLS {
+                    return None;
+                }
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        Some(cells)
     }
 
     /// The pieces whose bounds, widened by the reach, hold `p`.
@@ -467,45 +685,49 @@ impl Tolerances {
 /// tolerance of its error type, and more than `weld` away (closer counts as
 /// meeting). A type with no tolerance is not looked for.
 ///
-/// Lines, arcs and polylines are read; any other curve is ignored. A closed
-/// polyline has no ends but is still geometry that ends can meet. The
+/// Lines, arcs, elliptical arcs and polylines are read; any other curve is
+/// ignored. A closed polyline has no ends but is still geometry that ends
+/// can meet. The
 /// errors come in the order of their ends.
 pub fn end_errors(curves: &[Curve], tolerances: Tolerances, weld: Tolerance) -> Vec<EndError> {
+    end_errors_until(curves, tolerances, weld, &AtomicBool::new(false)).unwrap_or_default()
+}
+
+/// [`end_errors`], which stops when `stop` is set: `None` then. A scan of
+/// many curves runs off the UI thread, and the user can end it.
+pub fn end_errors_until(
+    curves: &[Curve],
+    tolerances: Tolerances,
+    weld: Tolerance,
+    stop: &AtomicBool,
+) -> Option<Vec<EndError>> {
     let weld = weld.linear();
     // The search reaches as far as the largest tolerance; each candidate
     // is then held to the tolerance of its own type, before the nearest
     // error of each end is picked.
     let Some(tolerance) = tolerances.largest() else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     if !tolerance.is_finite() || tolerance <= weld {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let within = |kind: EndErrorKind, d: f64| tolerances.get(kind).is_some_and(|t| d <= t);
     let pieces = pieces_of(curves);
     let ends = ends_of(curves, &pieces);
-    let mean = if pieces.is_empty() {
-        tolerance
-    } else {
-        pieces.iter().map(|p| shape_length(p.shape)).sum::<f64>() / pieces.len() as f64
-    };
-    let size = if mean.is_finite() {
-        mean.max(2.0 * tolerance)
-    } else {
-        2.0 * tolerance
-    };
+    let size = median_length(&pieces).map_or(2.0 * tolerance, |m| m.max(2.0 * tolerance));
     let grid = Grid::new(&pieces, size, tolerance);
 
     // An end is loose when no other piece passes within the weld of it.
-    let loose: Vec<bool> = ends
-        .iter()
-        .map(|end| {
-            !grid.near(end.point).any(|k| {
-                k != end.piece
-                    && super::containment::distance_to(&pieces[k].shape.curve(), end.point) <= weld
-            })
-        })
-        .collect();
+    let mut loose = Vec::with_capacity(ends.len());
+    for end in &ends {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        loose.push(!grid.near(end.point).any(|k| {
+            k != end.piece
+                && super::containment::distance_to(&pieces[k].shape.curve(), end.point) <= weld
+        }));
+    }
 
     let mut candidates = Vec::new();
     let mut by_cell: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
@@ -524,6 +746,9 @@ pub fn end_errors(curves: &[Curve], tolerances: Tolerances, weld: Tolerance) -> 
     for (e, end) in ends.iter().enumerate() {
         if !loose[e] {
             continue;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return None;
         }
         // Gaps: another loose end close by, of another curve or the other
         // end of the same polyline. The corner of a gap is held to the gap
@@ -622,7 +847,240 @@ pub fn end_errors(curves: &[Curve], tolerances: Tolerances, weld: Tolerance) -> 
         })
         .collect();
     errors.sort_by_key(|error| error.end);
-    errors
+    Some(errors)
+}
+
+/// What is wrong with the angle of a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AngleErrorKind {
+    /// The line is a little off a standard angle.
+    Absolute,
+    /// The line meets another line a little off a standard angle.
+    Relative,
+}
+
+/// A standard angle and how far from it a line is an error, in degrees.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngleTolerance {
+    pub angle: f64,
+    pub tolerance: f64,
+}
+
+/// The standard angles of each angle type. An empty list: the scan does
+/// not look for that type.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AngleTolerances {
+    pub absolute: Vec<AngleTolerance>,
+    pub relative: Vec<AngleTolerance>,
+}
+
+/// A line, or a straight segment of a polyline, a little off an angle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngleError {
+    pub kind: AngleErrorKind,
+    /// The index of the line or polyline.
+    pub curve: usize,
+    /// The index of the segment, when `curve` is a polyline: segment `n`
+    /// runs from vertex `n` to the next one.
+    pub segment: Option<usize>,
+    /// The line or polyline that it meets (Relative).
+    pub other: Option<usize>,
+    /// The segment of `other`, when it is a polyline.
+    pub other_segment: Option<usize>,
+    /// The middle of the line, or the point where the two lines meet.
+    pub location: [f64; 2],
+    /// The standard angle, in degrees.
+    pub angle: f64,
+    /// How far the line is off it, in degrees.
+    pub deviation: f64,
+    /// The turn, in radians counter-clockwise, that puts `curve` on the
+    /// angle. Relative: the opposite turn of `other` does it as well.
+    pub turn: f64,
+    /// Whether the start and the end of `curve` meet other geometry.
+    pub meets: [bool; 2],
+}
+
+/// Nearer than this to the angle, in degrees, is on it.
+const ON_ANGLE: f64 = 1e-6;
+
+/// `degrees` wrapped into [-90, 90): a line is the same line turned 180°.
+fn half_turn(degrees: f64) -> f64 {
+    (degrees + 90.0).rem_euclid(180.0) - 90.0
+}
+
+/// Of the standard angles with the turn (degrees) that reaches each, the
+/// one with the smallest turn within its tolerance and not on the angle.
+fn nearest(
+    candidates: impl Iterator<Item = (AngleTolerance, f64)>,
+) -> Option<(AngleTolerance, f64)> {
+    candidates
+        .filter(|(s, turn)| turn.abs() > ON_ANGLE && turn.abs() <= s.tolerance)
+        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+}
+
+/// The lines among `curves` that are a little off an angle, each within
+/// the tolerance of the nearest standard angle and not on it. Angles are
+/// measured counter-clockwise from `x_axis` (radians from the X axis, for
+/// a UCS turned about Z). Two lines meet where they cross or touch within
+/// `weld`; they make two angles, θ and 180° − θ, and a standard angle
+/// matches the nearer one.
+///
+/// Lines and the straight segments of polylines are read; two segments of
+/// one polyline can make a Relative error. Absolute errors come first, by
+/// line or segment; then the Relative ones, by pair.
+pub fn angle_errors(
+    curves: &[Curve],
+    tolerances: &AngleTolerances,
+    x_axis: f64,
+    weld: Tolerance,
+) -> Vec<AngleError> {
+    angle_errors_until(curves, tolerances, x_axis, weld, &AtomicBool::new(false))
+        .unwrap_or_default()
+}
+
+/// [`angle_errors`], which stops when `stop` is set: `None` then.
+pub fn angle_errors_until(
+    curves: &[Curve],
+    tolerances: &AngleTolerances,
+    x_axis: f64,
+    weld: Tolerance,
+    stop: &AtomicBool,
+) -> Option<Vec<AngleError>> {
+    let weld = weld.linear();
+    let pieces = pieces_of(curves);
+    // Each line or straight segment: its curve, its segment and the line.
+    let lines: Vec<(usize, Option<usize>, Line)> = pieces
+        .iter()
+        .filter_map(|piece| match piece.shape {
+            Shape::Line(line) if line.length() > weld => Some((piece.curve, piece.segment, line)),
+            _ => None,
+        })
+        .collect();
+    if lines.is_empty() || (tolerances.absolute.is_empty() && tolerances.relative.is_empty()) {
+        return Some(Vec::new());
+    }
+    let direction = |line: &Line| {
+        (line.end[1] - line.start[1])
+            .atan2(line.end[0] - line.start[0])
+            .to_degrees()
+            - x_axis.to_degrees()
+    };
+    let size = median_length(&pieces).filter(|&m| m > 0.0).unwrap_or(1.0);
+    let grid = Grid::new(&pieces, size, weld);
+    // Whether `point` meets geometry other than the line or segment: the
+    // next segment of the same polyline counts.
+    let meets = |curve: usize, segment: Option<usize>, point: [f64; 2]| {
+        grid.near(point).any(|k| {
+            (pieces[k].curve, pieces[k].segment) != (curve, segment)
+                && super::containment::distance_to(&pieces[k].shape.curve(), point) <= weld
+        })
+    };
+
+    let mut errors = Vec::new();
+    for (curve, segment, line) in &lines {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let angle = direction(line);
+        let candidates = tolerances
+            .absolute
+            .iter()
+            .map(|s| (*s, half_turn(s.angle - angle)));
+        if let Some((standard, turn)) = nearest(candidates) {
+            errors.push(AngleError {
+                kind: AngleErrorKind::Absolute,
+                curve: *curve,
+                segment: *segment,
+                other: None,
+                other_segment: None,
+                location: [
+                    (line.start[0] + line.end[0]) / 2.0,
+                    (line.start[1] + line.end[1]) / 2.0,
+                ],
+                angle: standard.angle,
+                deviation: turn.abs(),
+                turn: turn.to_radians(),
+                meets: [
+                    meets(*curve, *segment, line.start),
+                    meets(*curve, *segment, line.end),
+                ],
+            });
+        }
+    }
+
+    if tolerances.relative.is_empty() {
+        return Some(errors);
+    }
+    // The pairs of lines that share a grid cell.
+    let line_grid = Grid::new(
+        &lines
+            .iter()
+            .map(|(curve, segment, line)| Piece {
+                curve: *curve,
+                segment: *segment,
+                shape: Shape::Line(*line),
+            })
+            .collect::<Vec<_>>(),
+        size,
+        weld,
+    );
+    let mut pairs = HashSet::new();
+    for members in line_grid.cells.values() {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        for (n, &a) in members.iter().enumerate() {
+            for &b in members[n + 1..].iter().chain(&line_grid.everywhere) {
+                pairs.insert((a.min(b), a.max(b)));
+            }
+        }
+    }
+    for (n, &a) in line_grid.everywhere.iter().enumerate() {
+        for &b in &line_grid.everywhere[n + 1..] {
+            pairs.insert((a.min(b), a.max(b)));
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = pairs.into_iter().filter(|(a, b)| a != b).collect();
+    pairs.sort_unstable();
+    for (a, b) in pairs {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let ((first, first_segment, one), (second, second_segment, two)) = (lines[a], lines[b]);
+        let crossings = intersect(&Curve::Line(one), &Curve::Line(two), Tolerance::new(weld));
+        let Some(meet) = crossings.first().map(|crossing| crossing.point) else {
+            continue;
+        };
+        // θ: from the first line to the second. Turning the first line by
+        // `turn` makes it θ − turn, which is the standard angle A or
+        // 180° − A (that is, −A modulo 180°).
+        let theta = direction(&two) - direction(&one);
+        let candidates = tolerances.relative.iter().flat_map(|s| {
+            [
+                (*s, half_turn(theta - s.angle)),
+                (*s, half_turn(theta + s.angle)),
+            ]
+        });
+        let Some((standard, turn)) = nearest(candidates) else {
+            continue;
+        };
+        errors.push(AngleError {
+            kind: AngleErrorKind::Relative,
+            curve: first,
+            segment: first_segment,
+            other: Some(second),
+            other_segment: second_segment,
+            location: meet,
+            angle: standard.angle,
+            deviation: turn.abs(),
+            turn: turn.to_radians(),
+            meets: [
+                meets(first, first_segment, one.start),
+                meets(first, first_segment, one.end),
+            ],
+        });
+    }
+    Some(errors)
 }
 
 #[cfg(test)]
@@ -1085,6 +1543,199 @@ mod tests {
         assert_eq!(errors[0].corner, None);
     }
 
+    /// A line from `from`, `length` long, at `degrees`.
+    fn at(from: [f64; 2], degrees: f64, length: f64) -> Curve {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        line(from, [from[0] + length * cos, from[1] + length * sin])
+    }
+
+    fn end_of(curve: &Curve) -> [f64; 2] {
+        match curve {
+            Curve::Line(line) => line.end,
+            _ => unreachable!(),
+        }
+    }
+
+    fn standards(angles: &[f64]) -> Vec<AngleTolerance> {
+        angles
+            .iter()
+            .map(|&angle| AngleTolerance {
+                angle,
+                tolerance: 5.0,
+            })
+            .collect()
+    }
+
+    fn angles(
+        curves: &[Curve],
+        absolute: &[f64],
+        relative: &[f64],
+        x_axis: f64,
+    ) -> Vec<AngleError> {
+        let tolerances = AngleTolerances {
+            absolute: standards(absolute),
+            relative: standards(relative),
+        };
+        angle_errors(curves, &tolerances, x_axis, Tolerance::new(1e-9))
+    }
+
+    fn degrees(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_line_a_little_off_an_angle_is_an_absolute_error() {
+        let curves = [
+            at([3.2, -1.7], 91.7, 12.4),
+            line([7.3, 2.1], [7.3, 15.6]),
+            at([-6.1, 4.4], 96.2, 8.3),
+        ];
+        let errors = angles(&curves, &[0.0, 90.0], &[], 0.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = errors[0];
+        assert_eq!(error.kind, AngleErrorKind::Absolute);
+        assert_eq!(error.curve, 0);
+        assert_eq!(error.angle, 90.0);
+        assert!(degrees(error.deviation, 1.7), "{error:?}");
+        assert!(degrees(error.turn.to_degrees(), -1.7), "{error:?}");
+        let end = end_of(&curves[0]);
+        assert!(near(
+            error.location,
+            [(3.2 + end[0]) / 2.0, (-1.7 + end[1]) / 2.0]
+        ));
+        assert_eq!(error.meets, [false, false]);
+    }
+
+    #[test]
+    fn an_angle_is_the_same_angle_turned_half_round() {
+        let errors = angles(&[at([2.3, 5.9], 178.6, 7.7)], &[0.0], &[], 0.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].angle, 0.0);
+        assert!(degrees(errors[0].turn.to_degrees(), 1.4), "{errors:?}");
+    }
+
+    #[test]
+    fn a_line_near_two_angles_is_reported_for_the_nearer_one() {
+        let errors = angles(&[at([1.6, 2.7], 3.1, 9.4)], &[0.0, 4.0, 4.0], &[], 0.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].angle, 4.0);
+        assert!(degrees(errors[0].deviation, 0.9), "{errors:?}");
+    }
+
+    #[test]
+    fn the_absolute_angle_is_measured_from_the_ucs_x_axis() {
+        let curves = [at([1.4, 3.6], 31.2, 6.3), at([-8.2, -5.7], 30.0, 4.9)];
+        let errors = angles(&curves, &[0.0], &[], 30f64.to_radians());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].curve, 0);
+        assert!(degrees(errors[0].deviation, 1.2), "{errors:?}");
+    }
+
+    #[test]
+    fn an_absolute_error_tells_which_ends_meet_other_geometry() {
+        let wall = line([2.7, -6.1], [2.7, 9.8]);
+        let leaning = at([2.7, 1.3], 177.9, 5.6);
+        let errors = angles(&[wall, leaning], &[0.0], &[], 0.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].curve, 1);
+        assert_eq!(errors[0].meets, [true, false]);
+    }
+
+    /// Two lines from `start`: to a corner at `first` degrees, and on from
+    /// it at `second` degrees.
+    fn corner(start: [f64; 2], first: f64, second: f64) -> [Curve; 2] {
+        let one = at(start, first, 9.1);
+        let two = at(end_of(&one), second, 6.7);
+        [one, two]
+    }
+
+    #[test]
+    fn lines_that_meet_a_little_off_an_angle_are_a_relative_error() {
+        let curves = corner([-4.3, 2.6], 23.0, 111.5);
+        let errors = angles(&curves, &[], &[0.0, 90.0], 0.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = errors[0];
+        assert_eq!(error.kind, AngleErrorKind::Relative);
+        assert_eq!((error.curve, error.other), (0, Some(1)));
+        assert_eq!(error.angle, 90.0);
+        assert!(near(error.location, end_of(&curves[0])), "{error:?}");
+        assert!(degrees(error.deviation, 1.5), "{error:?}");
+        // The first line turned by `turn` meets the second at 90°.
+        assert!(degrees(error.turn.to_degrees(), -1.5), "{error:?}");
+    }
+
+    #[test]
+    fn lines_that_cross_match_an_angle_or_its_supplement() {
+        let one = at([1.3, -2.2], 17.0, 10.0);
+        let middle = [
+            1.3 + 5.0 * 17f64.to_radians().cos(),
+            -2.2 + 5.0 * 17f64.to_radians().sin(),
+        ];
+        for (between, deviation) in [(46.3, 1.3), (134.0, 1.0)] {
+            let direction = (17.0 + between) * std::f64::consts::PI / 180.0;
+            let from = [
+                middle[0] - 4.0 * direction.cos(),
+                middle[1] - 4.0 * direction.sin(),
+            ];
+            let two = at(from, 17.0 + between, 8.0);
+            let errors = angles(&[one.clone(), two], &[], &[45.0], 0.0);
+            assert_eq!(errors.len(), 1, "{between}: {errors:?}");
+            assert_eq!(errors[0].angle, 45.0);
+            assert!(near(errors[0].location, middle), "{between}: {errors:?}");
+            assert!(
+                degrees(errors[0].deviation, deviation),
+                "{between}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lines_that_do_not_meet_are_not_a_relative_error() {
+        let [one, two] = corner([-4.3, 2.6], 23.0, 111.5);
+        let Curve::Line(two) = two else {
+            unreachable!()
+        };
+        let (sin, cos) = 111.5f64.to_radians().sin_cos();
+        let apart = line(
+            [two.start[0] + 0.01 * cos, two.start[1] + 0.01 * sin],
+            two.end,
+        );
+        assert!(angles(&[one, apart], &[], &[90.0], 0.0).is_empty());
+    }
+
+    #[test]
+    fn lines_that_cross_almost_along_each_other_are_a_relative_zero_error() {
+        // The second line starts 0.2 to the right of the first and crosses
+        // it 4.6 on.
+        let one = at([-3.9, 1.1], 38.0, 11.0);
+        let (sin, cos) = 38f64.to_radians().sin_cos();
+        let two = at([-3.9 + cos + 0.2 * sin, 1.1 + sin - 0.2 * cos], 40.5, 9.0);
+        let errors = angles(&[one, two], &[], &[0.0, 90.0], 0.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].angle, 0.0);
+        assert!(degrees(errors[0].deviation, 2.5), "{errors:?}");
+    }
+
+    #[test]
+    fn a_type_with_no_angles_finds_nothing() {
+        let curves = corner([-4.3, 2.6], 23.0, 111.5);
+        assert!(angles(&curves, &[], &[], 0.0).is_empty());
+        let errors = angles(&curves, &[], &[90.0, 90.0], 0.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    #[test]
+    fn arcs_have_no_angle_errors() {
+        let bow = arc([4.1, -3.3], 2.6, 0.1, 1.6);
+        assert!(angles(&[bow], &[90.0], &[90.0], 0.0).is_empty());
+    }
+
+    #[test]
+    fn a_line_no_longer_than_the_weld_has_no_angle() {
+        let speck = at([2.9, -6.1], 91.7, 5e-10);
+        assert!(angles(&[speck], &[90.0], &[], 0.0).is_empty());
+    }
+
     #[test]
     fn no_tolerance_above_the_weld_finds_nothing() {
         let curves = [
@@ -1099,5 +1750,452 @@ mod tests {
             Tolerance::new(1e-9)
         )
         .is_empty());
+    }
+    /// A polyline from `start`: 20 along the X axis, then 10 at `degrees`.
+    fn bent(start: [f64; 2], degrees: f64) -> (Curve, [[f64; 2]; 3]) {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let corner = [start[0] + 20.0, start[1]];
+        let points = [
+            start,
+            corner,
+            [corner[0] + 10.0 * cos, corner[1] + 10.0 * sin],
+        ];
+        (polyline(&points, false), points)
+    }
+
+    #[test]
+    fn a_straight_polyline_segment_off_an_angle_is_an_absolute_error() {
+        let (path, _) = bent([2.4, -3.1], 91.7);
+        let errors = angles(&[path], &[0.0, 90.0], &[], 0.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = errors[0];
+        assert_eq!((error.curve, error.segment), (0, Some(1)));
+        assert_eq!((error.other, error.other_segment), (None, None));
+        assert!(degrees(error.angle, 90.0), "{error:?}");
+        assert!(degrees(error.deviation, 1.7), "{error:?}");
+        assert!(degrees(error.turn.to_degrees(), -1.7), "{error:?}");
+    }
+
+    #[test]
+    fn segments_of_one_polyline_that_meet_off_an_angle_are_a_relative_error() {
+        let (path, points) = bent([2.4, -3.1], 91.7);
+        let errors = angles(&[path], &[], &[90.0], 0.0);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = errors[0];
+        assert_eq!(error.kind, AngleErrorKind::Relative);
+        assert_eq!((error.curve, error.segment), (0, Some(0)));
+        assert_eq!((error.other, error.other_segment), (Some(0), Some(1)));
+        assert!(distance(error.location, points[1]) < 1e-9, "{error:?}");
+        assert!(degrees(error.deviation, 1.7), "{error:?}");
+    }
+
+    #[test]
+    fn a_segment_meets_the_segment_next_to_it() {
+        let (path, _) = bent([2.4, -3.1], 91.7);
+        let errors = angles(&[path], &[90.0], &[], 0.0);
+        assert_eq!(errors[0].meets, [true, false], "{errors:?}");
+    }
+
+    #[test]
+    fn the_closing_segment_of_a_closed_polyline_is_read() {
+        let square = polyline(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.3, 10.0]], true);
+        let errors = angles(&[square], &[0.0, 90.0], &[], 0.0);
+        let segments: Vec<_> = errors.iter().map(|e| e.segment).collect();
+        assert_eq!(segments, [Some(3)], "{errors:?}");
+        assert!(degrees(
+            errors[0].deviation,
+            0.3f64.atan2(10.0).to_degrees()
+        ));
+    }
+
+    #[test]
+    fn an_arc_segment_of_a_polyline_has_no_angle_error() {
+        let (sin, cos) = 91.7f64.to_radians().sin_cos();
+        let path = Curve::Polyline(Polyline {
+            vertices: vec![
+                PolylineVertex {
+                    position: [0.0, 0.0],
+                    bulge: 0.0,
+                },
+                PolylineVertex {
+                    position: [20.0, 0.0],
+                    bulge: 0.2,
+                },
+                PolylineVertex {
+                    position: [20.0 + 10.0 * cos, 10.0 * sin],
+                    bulge: 0.0,
+                },
+            ],
+            closed: false,
+        });
+        assert!(angles(&[path], &[0.0, 90.0], &[], 0.0).is_empty());
+    }
+    /// An elliptical arc on the ellipse with radii 10 (along X) and 5 at the
+    /// origin, between two of its parameters.
+    fn elliptical(start_parameter: f64, end_parameter: f64) -> Curve {
+        Curve::Ellipse(EllipseArc {
+            ellipse: Ellipse {
+                centre: [0.0, 0.0],
+                major_radius: 10.0,
+                minor_radius: 5.0,
+                major_axis: [1.0, 0.0],
+            },
+            start_parameter,
+            end_parameter,
+        })
+    }
+
+    /// The length of that ellipse between two parameters, summed over many
+    /// short chords: a check of the scan's own integration.
+    fn chord_length(from: f64, to: f64) -> f64 {
+        let point = |t: f64| [10.0 * t.cos(), 5.0 * t.sin()];
+        let steps = 100_000;
+        (0..steps)
+            .map(|k| {
+                let a = from + (to - from) * k as f64 / steps as f64;
+                let b = from + (to - from) * (k + 1) as f64 / steps as f64;
+                distance(point(a), point(b))
+            })
+            .sum()
+    }
+
+    #[test]
+    fn the_length_of_an_elliptical_arc_is_measured_along_it() {
+        use std::f64::consts::FRAC_PI_2;
+        let Curve::Ellipse(quarter) = elliptical(0.0, FRAC_PI_2) else {
+            unreachable!()
+        };
+        let length = shape_length(Shape::Ellipse(quarter));
+        assert!(
+            (length - chord_length(0.0, FRAC_PI_2)).abs() < 1e-6,
+            "{length}"
+        );
+        // An arc that is not symmetric about an axis of the ellipse.
+        let Curve::Ellipse(part) = elliptical(0.3, FRAC_PI_2) else {
+            unreachable!()
+        };
+        let length = shape_length(Shape::Ellipse(part));
+        assert!(
+            (length - chord_length(0.3, FRAC_PI_2)).abs() < 1e-6,
+            "{length}"
+        );
+    }
+
+    #[test]
+    fn a_thin_elliptical_arc_reaches_a_line_round_its_flattest_end() {
+        // At the end of its major axis a thin ellipse turns most for each
+        // unit of length: the continuation of the end at (2, 0) must turn
+        // more than the tolerance in radians to reach the line.
+        let arc = Curve::Ellipse(EllipseArc {
+            ellipse: Ellipse {
+                centre: [0.0, 0.0],
+                major_radius: 2.0,
+                minor_radius: 0.5,
+                major_axis: [1.0, 0.0],
+            },
+            start_parameter: 1.5 * PI,
+            end_parameter: TAU,
+        });
+        let reached = 0.44f64;
+        let target = [2.0 * reached.cos(), 0.5 * reached.sin()];
+        let curves = [arc, line([0.0, 0.0], [2.0 * target[0], 2.0 * target[1]])];
+        let errors = end_errors(&curves, Tolerances::all(0.4), Tolerance::new(1e-9));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = errors[0];
+        assert_eq!(error.kind, EndErrorKind::Undershoot);
+        assert_eq!(
+            error.end,
+            CurveEnd {
+                curve: 0,
+                at_start: false
+            }
+        );
+        assert!(distance(error.target, target) < 1e-6, "{error:?}");
+        assert!(error.deviation < 0.4, "{error:?}");
+    }
+
+    #[test]
+    fn an_elliptical_arc_that_stops_short_is_an_undershoot_along_its_ellipse() {
+        use std::f64::consts::FRAC_PI_2;
+        // The arc ends at (0, 5); a wall at x = -0.3 is just round the ellipse.
+        let curves = [
+            elliptical(0.0, FRAC_PI_2),
+            line([-0.3, -10.0], [-0.3, 10.0]),
+        ];
+        let errors = end_errors(&curves, Tolerances::all(0.5), Tolerance::new(1e-9));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = errors[0];
+        assert_eq!(error.kind, EndErrorKind::Undershoot);
+        assert_eq!(
+            error.end,
+            CurveEnd {
+                curve: 0,
+                at_start: false
+            }
+        );
+        let reached = (-0.03f64).acos();
+        assert!(
+            distance(error.target, [-0.3, 5.0 * reached.sin()]) < 1e-6,
+            "{error:?}"
+        );
+        assert!(
+            (error.deviation - chord_length(FRAC_PI_2, reached)).abs() < 1e-6,
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_elliptical_arc_that_runs_past_a_line_is_an_overshoot() {
+        use std::f64::consts::FRAC_PI_2;
+        let curves = [
+            elliptical(0.0, FRAC_PI_2 + 0.03),
+            line([0.0, -10.0], [0.0, 10.0]),
+        ];
+        let errors = end_errors(&curves, Tolerances::all(0.5), Tolerance::new(1e-9));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].kind, EndErrorKind::Overshoot);
+        assert!(distance(errors[0].target, [0.0, 5.0]) < 1e-6, "{errors:?}");
+        assert!(
+            (errors[0].deviation - chord_length(FRAC_PI_2, FRAC_PI_2 + 0.03)).abs() < 1e-6,
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn an_elliptical_arc_end_near_another_end_is_a_gap() {
+        let curves = [elliptical(0.0, 1.0), line([10.2, 0.0], [20.0, 0.0])];
+        let errors = end_errors(&curves, Tolerances::all(0.5), Tolerance::new(1e-9));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = errors[0];
+        assert_eq!(error.kind, EndErrorKind::Gap);
+        assert_eq!(
+            error.end,
+            CurveEnd {
+                curve: 0,
+                at_start: true
+            }
+        );
+        assert!((error.deviation - 0.2).abs() < 1e-9, "{error:?}");
+        assert_eq!(error.corner, None, "an elliptical end has no corner");
+    }
+
+    #[test]
+    fn a_whole_ellipse_is_not_read() {
+        let curves = [elliptical(0.0, TAU), line([10.2, 0.0], [20.0, 0.0])];
+        assert!(end_errors(&curves, Tolerances::all(0.5), Tolerance::new(1e-9)).is_empty());
+    }
+
+    #[test]
+    fn an_elliptical_arc_that_wraps_ends_at_its_end_parameter() {
+        use std::f64::consts::FRAC_PI_2;
+        // From 3π/2 round through 0 to π/2: it ends at (0, 5).
+        let curves = [
+            elliptical(3.0 * FRAC_PI_2, FRAC_PI_2),
+            line([-0.3, -10.0], [-0.3, 10.0]),
+        ];
+        let errors = end_errors(&curves, Tolerances::all(0.5), Tolerance::new(1e-9));
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        for error in &errors {
+            assert_eq!(error.kind, EndErrorKind::Undershoot);
+            let expected = if error.end.at_start { -5.0 } else { 5.0 };
+            assert!(
+                distance(error.location, [0.0, expected]) < 1e-9,
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scan_that_is_told_to_stop_returns_nothing() {
+        // A corner gap, and two lines 2° off 0° and off a right angle.
+        let curves = [
+            line([0.0, 0.0], [10.0, 0.349]),
+            line([10.2, 0.1], [10.5, 10.0]),
+        ];
+        let tolerances = Tolerances::all(0.5);
+        let angles = AngleTolerances {
+            absolute: standards(&[0.0]),
+            relative: standards(&[90.0]),
+        };
+        let weld = Tolerance::new(1e-9);
+        let go = AtomicBool::new(false);
+        let ends = end_errors_until(&curves, tolerances, weld, &go).expect("not stopped");
+        assert_eq!(ends, end_errors(&curves, tolerances, weld));
+        assert!(!ends.is_empty());
+        let lines = angle_errors_until(&curves, &angles, 0.0, weld, &go).expect("not stopped");
+        assert_eq!(lines, angle_errors(&curves, &angles, 0.0, weld));
+        assert!(lines.iter().any(|e| e.kind == AngleErrorKind::Absolute));
+        let stop = AtomicBool::new(true);
+        assert_eq!(end_errors_until(&curves, tolerances, weld, &stop), None);
+        assert_eq!(angle_errors_until(&curves, &angles, 0.0, weld, &stop), None);
+    }
+
+    fn piece(shape: Shape) -> Piece {
+        Piece {
+            curve: 0,
+            segment: None,
+            shape,
+        }
+    }
+
+    #[test]
+    fn the_cells_are_as_large_as_the_median_piece() {
+        // Nine short lines and one across the drawing.
+        let mut pieces: Vec<Piece> = (0..9)
+            .map(|n| {
+                let y = n as f64;
+                piece(Shape::Line(Line {
+                    start: [0.0, y],
+                    end: [2.0, y],
+                }))
+            })
+            .collect();
+        pieces.push(piece(Shape::Line(Line {
+            start: [0.0, 0.0],
+            end: [10_000.0, 10_000.0],
+        })));
+        assert_eq!(median_length(&pieces), Some(2.0));
+        assert_eq!(median_length(&[]), None);
+    }
+
+    #[test]
+    fn a_long_line_is_listed_in_the_cells_along_it_only() {
+        // Its bounds hold far more than `MAX_CELLS` cells.
+        let long = Line {
+            start: [0.0, 0.0],
+            end: [1_000.0, 700.0],
+        };
+        let grid = Grid::new(&[piece(Shape::Line(long))], 2.5, 0.1);
+        assert!(grid.everywhere.is_empty());
+        assert!(grid.near([500.0, 350.0]).any(|k| k == 0));
+        assert!(!grid.near([500.0, 0.0]).any(|k| k == 0));
+    }
+
+    #[test]
+    fn a_piece_too_long_to_list_is_found_everywhere() {
+        // More than `MAX_CELLS` columns; fewer columns but more than
+        // `MAX_CELLS` cells along it; an arc more than `MAX_CELLS` cells
+        // along, of chords that are not.
+        let shapes = [
+            Shape::Line(Line {
+                start: [0.0, 0.0],
+                end: [100_000.0, 70_000.0],
+            }),
+            Shape::Line(Line {
+                start: [0.0, 0.0],
+                end: [3_000.0, 2_900.0],
+            }),
+            Shape::Arc(Arc {
+                centre: [0.0, 0.0],
+                radius: 100_000.0,
+                start_angle: 0.3,
+                end_angle: 5.0,
+            }),
+        ];
+        for shape in shapes {
+            let grid = Grid::new(&[piece(shape)], 1.0, 0.1);
+            assert_eq!(grid.everywhere, [0], "{shape:?}");
+            assert!(grid.cells.is_empty(), "{shape:?}");
+        }
+    }
+
+    /// Whether the grid of one piece finds it from `point`.
+    fn found(grid: &Grid, point: [f64; 2]) -> bool {
+        grid.near(point).any(|k| k == 0)
+    }
+
+    #[test]
+    fn a_long_line_is_found_from_each_point_within_the_reach() {
+        let (size, reach) = (2.5, 1.0);
+        // Gentle, steep and nearly level; each drawn both ways.
+        let lines = [
+            ([0.0, 0.0], [1_000.0, 700.0]),
+            ([0.3, 0.2], [-300.0, -1_000.0]),
+            ([5.5, 0.0], [1_200.0, -50.0]),
+        ];
+        for (start, end) in lines.into_iter().flat_map(|(a, b)| [(a, b), (b, a)]) {
+            let grid = Grid::new(&[piece(Shape::Line(Line { start, end }))], size, reach);
+            assert!(grid.everywhere.is_empty(), "{start:?} {end:?}");
+            let along = [end[0] - start[0], end[1] - start[1]];
+            let length = along[0].hypot(along[1]);
+            let unit = [along[0] / length, along[1] / length];
+            let normal = [-unit[1], unit[0]];
+            let off = 0.999 * reach;
+            for n in 0..=4_000 {
+                let t = n as f64 / 4_000.0;
+                let on = [start[0] + t * along[0], start[1] + t * along[1]];
+                for side in [-1.0, 1.0] {
+                    let p = [
+                        on[0] + side * off * normal[0],
+                        on[1] + side * off * normal[1],
+                    ];
+                    assert!(found(&grid, p), "{start:?} {end:?} at {p:?}");
+                }
+            }
+            // Past each end, and off the corners.
+            for (point, out) in [(start, -1.0), (end, 1.0)] {
+                for side in [-1.0, 0.0, 1.0] {
+                    let (a, b) = (out * off * 0.7, side * off * 0.7);
+                    let p = [
+                        point[0] + a * unit[0] + b * normal[0],
+                        point[1] + a * unit[1] + b * normal[1],
+                    ];
+                    assert!(found(&grid, p), "{start:?} {end:?} at {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_arc_is_found_from_each_point_within_the_reach_only() {
+        let (size, reach) = (2.5, 0.75);
+        let arc = Arc {
+            centre: [10.0, -20.0],
+            radius: 300.0,
+            start_angle: 0.3,
+            end_angle: 5.0,
+        };
+        let grid = Grid::new(&[piece(Shape::Arc(arc))], size, reach);
+        assert!(grid.everywhere.is_empty());
+        let at = |angle: f64, radius: f64| {
+            [
+                arc.centre[0] + radius * angle.cos(),
+                arc.centre[1] + radius * angle.sin(),
+            ]
+        };
+        let off = 0.999 * reach;
+        for n in 0..=4_000 {
+            let angle = arc.start_angle + arc.sweep() * n as f64 / 4_000.0;
+            for radius in [arc.radius - off, arc.radius + off] {
+                let p = at(angle, radius);
+                assert!(found(&grid, p), "at {p:?}");
+            }
+        }
+        // Not from the centre, or from the gap between its ends.
+        assert!(!found(&grid, arc.centre));
+        assert!(!found(&grid, at(5.64, arc.radius)));
+    }
+
+    #[test]
+    fn an_end_short_of_the_middle_of_a_long_line_is_an_undershoot() {
+        // Many short lines make the cells small, so the long diagonal line
+        // goes in the cells along it.
+        let mut curves: Vec<Curve> = (0..400)
+            .map(|n| {
+                let (x, y) = ((n % 20) as f64 * 50.0, (n / 20) as f64 * 50.0 - 2_000.0);
+                line([x, y], [x + 1.0, y])
+            })
+            .collect();
+        curves.push(line([0.0, 0.0], [1_000.0, 700.0]));
+        // Upright, 0.05 short of the long line at x = 500.
+        curves.push(line([500.0, 300.0], [500.0, 349.95]));
+        let errors = scan(&curves, 0.1);
+        let end = end(curves.len() - 1, false);
+        let error = errors
+            .iter()
+            .find(|error| error.end == end)
+            .expect("the upright line's end");
+        assert_eq!(error.kind, EndErrorKind::Undershoot);
+        assert!(near(error.target, [500.0, 350.0]), "{error:?}");
     }
 }

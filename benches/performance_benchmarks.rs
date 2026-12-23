@@ -268,12 +268,12 @@ fn bench_analytical_tessellation_zoom(runner: &mut BenchmarkRunner) {
         Some(120.0),
     );
 
-    let depths = rustc_hash::FxHashMap::default();
+    let depths = OpenCADStudio::scene::slot_table::DrawDepthMap::default();
     let part_runs = if runner.quick_mode { 20 } else { 50 };
     let mut part_samples = Vec::with_capacity(part_runs);
     for _ in 0..part_runs {
         let t0 = Instant::now();
-        let p = partition_wires(&wires, &depths);
+        let p = partition_wires(&wires.wires, &depths);
         part_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         black_box(p);
     }
@@ -340,7 +340,7 @@ fn bench_spatial_index_construction(runner: &mut BenchmarkRunner) {
 
     for _ in 0..runs {
         let t0 = Instant::now();
-        let index = InteractionIndex::build(&wires);
+        let index = InteractionIndex::build(&wires.wires);
         index.prepare_screen();
         samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         black_box(index);
@@ -379,7 +379,7 @@ fn bench_hit_test_picking(runner: &mut BenchmarkRunner) {
 
     let cam = Camera::default();
     let wires = scene.model_tile_wires_arc(0, &cam, 1.0, 1000.0);
-    let index = InteractionIndex::build(&wires);
+    let index = InteractionIndex::build(&wires.wires);
     index.prepare_screen();
 
     let view_rot = Mat4::IDENTITY;
@@ -394,7 +394,7 @@ fn bench_hit_test_picking(runner: &mut BenchmarkRunner) {
     let n_queries = if runner.quick_mode { 200 } else { 1_000 };
     let mut click_samples = Vec::with_capacity(5);
 
-    let draw_depth = rustc_hash::FxHashMap::default();
+    let draw_depth = OpenCADStudio::scene::slot_table::DrawDepthMap::default();
     for _ in 0..5 {
         let t0 = Instant::now();
         for q in 0..n_queries {
@@ -402,7 +402,7 @@ fn bench_hit_test_picking(runner: &mut BenchmarkRunner) {
             let cy = ((q * 53) % 1080) as f32;
             let hit = click_hit(
                 Point::new(cx, cy),
-                wires.as_slice(),
+                wires.wires.as_slice(),
                 view_rot,
                 eye,
                 bounds,
@@ -434,7 +434,7 @@ fn bench_hit_test_picking(runner: &mut BenchmarkRunner) {
             let cy = ((q * 47) % 800) as f32;
             let p1 = Point::new(cx, cy);
             let p2 = Point::new(cx + 150.0, cy + 150.0);
-            let hits = box_hit(p1, p2, false, wires.as_slice(), view_rot, eye, bounds);
+            let hits = box_hit(p1, p2, false, wires.wires.as_slice(), view_rot, eye, bounds);
             black_box(hits);
         }
         let per_query_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / (n_queries as f64);
@@ -458,7 +458,7 @@ fn bench_hit_test_picking(runner: &mut BenchmarkRunner) {
             let cy = ((q * 47) % 800) as f32;
             let p1 = Point::new(cx, cy);
             let p2 = Point::new(cx + 150.0, cy + 150.0);
-            let hits = box_hit(p1, p2, true, wires.as_slice(), view_rot, eye, bounds);
+            let hits = box_hit(p1, p2, true, wires.wires.as_slice(), view_rot, eye, bounds);
             black_box(hits);
         }
         let per_query_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / (n_queries as f64);
@@ -496,7 +496,7 @@ fn bench_osnap_evaluation(runner: &mut BenchmarkRunner) {
 
     let cam = Camera::default();
     let wires = scene.model_tile_wires_arc(0, &cam, 1.0, 1000.0);
-    let index = InteractionIndex::build(&wires);
+    let index = InteractionIndex::build(&wires.wires);
     index.prepare_screen();
 
     let mut snapper = Snapper::default();
@@ -528,7 +528,7 @@ fn bench_osnap_evaluation(runner: &mut BenchmarkRunner) {
             let hit = snapper.snap(
                 cursor_world,
                 cursor_screen,
-                wires.as_slice(),
+                wires.wires.as_slice(),
                 view_rot,
                 eye,
                 bounds,
@@ -609,7 +609,7 @@ fn bench_geometric_constraint_solving(runner: &mut BenchmarkRunner) {
         }
 
         let target = lines[run_idx % lines.len()].0;
-        if let Some(EntityType::Line(ref mut l)) = scene.document.get_entity_mut(target) {
+        if let Some(EntityType::Line(ref mut l)) = scene.session.document.get_entity_mut(target) {
             l.end.y += 10.0;
         }
 
@@ -1588,6 +1588,7 @@ fn build_selection_overlay_element(
         origin_screen: None,
         hover: false,
         selected: false,
+        canvas: (1920.0, 1080.0),
     }];
     let empty_glyphs: Arc<[GlyphEntry]> = Arc::from([]);
     let empty_selected: Arc<[bool]> = Arc::from([]);
@@ -1605,9 +1606,13 @@ fn build_selection_overlay_element(
         ucs_icons,
         vec![OstTrackPoint {
             screen: Point::new(500.0, 500.0),
+            temporary: false,
+            evicted: false,
         }],
         vec![(Point::new(0.0, 0.0), Point::new(100.0, 100.0))],
         None,
+        None,
+        vec![],
         true,
         vec![],
         None,
@@ -1625,6 +1630,7 @@ fn build_selection_overlay_element(
             isometric: false,
             iso_plane: IsoPlane::Top,
             snap_angle_deg: 0.0,
+            ucs_angles: None,
             point_mode: false,
             pick_pending: false,
             matchprop_source_pick: false,
@@ -1634,6 +1640,7 @@ fn build_selection_overlay_element(
             snap_color: None,
             snap_size: Default::default(),
             magnet: true,
+            aperture: 25.0,
         },
         false,
         SelectionVisualOptions::default(),
@@ -1874,7 +1881,7 @@ fn bench_batch_entity_mutation(runner: &mut BenchmarkRunner) {
     }
     let cam = Camera::default();
     let wires = scene.model_tile_wires_arc(0, &cam, 1.0, 1000.0);
-    let index = InteractionIndex::build(&wires);
+    let index = InteractionIndex::build(&wires.wires);
     index.prepare_screen();
 
     let runs = if runner.quick_mode { 5 } else { 10 };
@@ -1885,7 +1892,7 @@ fn bench_batch_entity_mutation(runner: &mut BenchmarkRunner) {
         let mut modified = Vec::with_capacity(mutate_count);
 
         for &h in handles.iter().take(mutate_count) {
-            if let Some(EntityType::Line(ref mut line)) = scene.document.get_entity_mut(h) {
+            if let Some(EntityType::Line(ref mut line)) = scene.session.document.get_entity_mut(h) {
                 line.start.x += offset;
                 line.end.x += offset;
             }
@@ -1895,7 +1902,7 @@ fn bench_batch_entity_mutation(runner: &mut BenchmarkRunner) {
         let t0 = Instant::now();
         scene.bump_entities(&modified);
         let wires = scene.model_tile_wires_arc(0, &cam, 1.0, 1000.0);
-        let idx = InteractionIndex::build(&wires);
+        let idx = InteractionIndex::build(&wires.wires);
         idx.prepare_screen();
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         black_box(idx);
@@ -2015,10 +2022,10 @@ fn bench_undo_delta_recording(runner: &mut BenchmarkRunner) {
         let t0 = Instant::now();
         scene.begin_undo_recording();
         for &h in handles.iter().take(mutate_count) {
-            let before = scene.document.get_entity(h).map(|e| Arc::new(e.clone()));
+            let before = scene.session.document.get_entity(h).map(|e| Arc::new(e.clone()));
             scene.record_undo_before(h, before);
         }
-        let rec = scene.take_undo_recording();
+        let rec = scene.session.take_undo_recording();
         black_box(rec);
         let elapsed_us = t0.elapsed().as_micros() as f64;
         samples.push(elapsed_us);
@@ -2046,7 +2053,7 @@ fn bench_view_render_viewport_construction(runner: &mut BenchmarkRunner) {
     // Populate scene with non-graphical document objects
     for i in 0..obj_count {
         let handle = document::Handle::new(0x2000 + i as u64);
-        scene.document.objects.insert(
+        scene.session.document.objects.insert(
             handle,
             document::objects::ObjectType::Dictionary(document::objects::Dictionary::default()),
         );
@@ -2246,7 +2253,7 @@ fn bench_navigation_latency_and_coalescing(runner: &mut BenchmarkRunner) {
     for _ in 0..runs {
         let t0 = Instant::now();
         for _ in 0..n_frames {
-            scene.camera_generation += 1;
+            scene.epochs.camera_generation += 1;
             let prim = scene.build_viewports(
                 bounds,
                 document::entities::ViewportRenderMode::Wireframe2D,

@@ -885,6 +885,153 @@ query before any entity is inspected). The same filter shape works over the
 REST `GET /entities?where=<json-encoded>` parameter. Hatch queries expose
 their loop definitions under `properties` so boundaries can be read back.
 The web build is driven through two JavaScript functions instead of a process; see [web.md](web.md).
+
+## MCP over HTTP (`--mcp --http`)
+
+`OpenCADStudio --mcp --http [HOST:]PORT` serves the same MCP server over
+streamable HTTP instead of stdio, for a client in another process or container
+(such as the OpenAEC SuperCloud). Each `POST /mcp` carries one JSON-RPC message
+as `application/json` and gets one JSON answer. Server-initiated notifications
+(task progress, log lines) stream over a `GET /mcp` connection with
+`Accept: text/event-stream`, as SSE frames with per-session event ids; a
+reconnect with `Last-Event-ID` replays the retained history it missed
+(bounded at 256 events per session). A notification, a client's response, or a request withdrawn by
+`notifications/cancelled` is answered `202 Accepted` with no body. Messages are
+handled one at a time in arrival order, the same loop as stdio, so a cancel
+posted while a request waits still cancels it.
+
+```sh
+OpenCADStudio --mcp --http 8765                 # 127.0.0.1:8765
+export OCS_MCP_TOKEN="$(openssl rand -hex 32)"
+OpenCADStudio --mcp --http 0.0.0.0:8765         # off loopback: token required
+```
+
+| Variable | Meaning |
+|---|---|
+| `OCS_MCP_TOKEN` | Shared secret. Clients send `Authorization: Bearer <token>`. Required, at least 32 characters, to listen off loopback; when set it is required on every address. |
+| `OCS_MCP_TOKEN_FILE` | Path to a file holding the token instead (takes precedence); re-read when its mtime changes, so the secret rotates without a restart — handy with a secrets manager. A file that becomes unreadable keeps the last good token. |
+| `OCS_MCP_HOSTS` | Comma-separated host names a request's `Host` header may carry besides the defaults (`cad.example` or `cad.example:443`). |
+| `OCS_MCP_ORIGINS` | Comma-separated browser origins that may call (`https://app.example`). |
+
+The rules are those of Open Infra Studio's MCP server:
+
+- A bare port, `localhost` or an empty host listens on 127.0.0.1 only. Any other
+  address needs `OCS_MCP_TOKEN` of at least 32 characters; without it the
+  server exits with code 2 before it listens.
+- `Host` must be exactly one of `localhost`, `127.0.0.1`, `::1`, the listen
+  address (unless it is `0.0.0.0` or `::`) or a name in `OCS_MCP_HOSTS`;
+  anything else gets 403. This stops DNS rebinding.
+- A request with an `Origin` header gets 403 unless the origin is in
+  `OCS_MCP_ORIGINS`. MCP clients that are not browsers send none.
+- With a token, a missing or wrong `Authorization` gets 401 with
+  `WWW-Authenticate: Bearer`. The token is compared in constant time.
+- After those checks: 405 for a method other than POST (GET opens the SSE
+  stream above when it carries `Accept: text/event-stream`), 404 for a path other
+  than `/mcp` or `/`, 415 when `Content-Type` is not `application/json`, 411 for a
+  chunked body or without one `Content-Length`, 413 above 16 MiB, and 400 with
+  a JSON-RPC parse error for a body that is not JSON.
+
+At most 8 connections are served at once. A client has 5 seconds to send the
+request line and headers (each line at most 8 KiB, all of them at most 64 KiB,
+else 431) and 15 seconds for the body; a connection that misses either is
+closed. The wait for the answer has no limit, because a request may wait for
+the person at the drawing. The stdio
+server's rebuild check (exit when the executable was replaced) is off over HTTP.
+
+`--http HOST:PORT` is for `--mcp` only. Without `--mcp`, `--http PORT` starts
+the REST API of the next sections, which always listens on 127.0.0.1.
+
+## Managed mode (`OPENAEC_BEHEERD=1`)
+
+With `OPENAEC_BEHEERD=1` in its environment, `OpenCADStudio --mcp` (stdio or
+HTTP) keeps every file an agent names inside the work folder `OPENAEC_MAP`. The
+adapter checks each request before it reaches the editor: every `ocs_read` and
+`ocs_execute` call, every intent tool (they go through the same path) and every
+`batch` step as it runs. A refused request reaches the editor not at all; the
+tool error, or the failed batch step with code `managed_mode`, says why.
+
+A file is allowed when:
+
+- its real path, after every symbolic link, lies in the work folder. A file that
+  does not exist yet is judged by its longest existing parent, and `..` is
+  refused in the rest. A relative path is relative to the work folder. The
+  request is rewritten to that real path, so the check and the editor mean the
+  same file;
+- the work folder holds no symbolic link and no file with more than one hard
+  link, as a name inside could then still reach a file outside (hard links are
+  not checked on Windows);
+- the name has no quote, control character, or whitespace other than a space
+  (and, on Linux and macOS, no backslash).
+
+Without a usable `OPENAEC_MAP` (unset, relative, or not a folder) no file is
+allowed at all; everything that names no file keeps working.
+
+An `ocs_execute` request may carry only the parameters its operation declares
+in the `ocs_execute` schema ([`API-SPEC.md`](API-SPEC.md) §6) and the envelope
+fields, so a field the editor reads but the schema does not list
+cannot carry a file. Its `client_id` is set to the adapter's own.
+
+| Operations | In managed mode |
+|---|---|
+| Every read except `capture` | Allowed: they name no file. `audit` uses its `path` only for the extension. `ocs_capture` and `ocs_render` work; the bare `capture` read op is refused. |
+| `new` (`template`), `open`, `embed_image`, `dgn_import`, `xref_set_path`, `save_verified` (`path`), `wblock` (`path`, `template`), `block_import` (`source_path`), `batch` (`steps_file`), `takeoff` (`output_path`) | The file fields are confined. A `batch` is also checked step by step as its steps run. |
+| `save` | With `path`: confined. Without: the drawing's own file is looked up, confined and named in the request. A drawing that has no file yet needs a `path`. |
+| `plot`, `page_setup_set` | `path` is confined. A `plot_style` that is a bare name (`monochrome.ctb`) stays a name; one with a folder is confined. |
+| `xref_reload`, `xref_bind` | Only for the active drawing, and only when the reference was found on disk inside the work folder. |
+| `property`, `set_properties`, `entities_create`, `records_create` | Refused when a field name names a file (`path`, `file`, `filename`, `font`, `sheet`, `stylesheet`, `folder`, ...). `entities_file` and `records_file` must be in the work folder, like `steps_file`; the adapter reads them and checks their definitions as inline ones. |
+| `run`, `start`, `command`, `input` | See [typed commands](#typed-commands-in-managed-mode). |
+| `script_run`, `plugin_reload` | Refused: a script is many commands, or a file of them, that the adapter cannot check one by one (type them with `run`), and a reload loads plugin code again from disk. |
+| `action` | Only the listed UI actions: toggles, layer switches, dialog answers, text and MText editing, undo, redo, zoom extents. The refusal lists them. |
+| `node_graph` | Only `library`, `state`, `show` and `hide`: the graph runs after every edit and its nodes read and write files. |
+| `click`, `pointer`, `key` | Refused: a shortcut can run any command, and a double click opens an embedded OLE package in another program. |
+| All other operations | Allowed: entity, block, group and selection edits, draw order, views, layouts and viewports, `sysvar`, `close`, `xref_unload`, `xref_detach`, `xref_set_type`, `plugin_call` and plugin panels name no file. |
+
+### Typed commands in managed mode
+
+One rule covers the host and every plugin: an agent may type a command that
+cannot reach a file, or a command of a plugin, which confines its own files.
+
+- One command per call. `;`, line breaks, control characters and transparent
+  commands (`'ZOOM`) are refused, `start` and `command` take only the command
+  name, and `run` is sent with `"chain": false`: words the command does not
+  take come back in `unconsumed` instead of starting the next command. The
+  `args` of `command` answer that command's prompts, under the rules of
+  `input`.
+- The command is a host command on the managed list: drawing, modify, inquiry,
+  view, dimension, constraint and solid commands plus `-LAYER` and `-BLOCK`.
+  The host runs these without a file, a file dialog or another command.
+  Commands that read or write files (`OPEN`, `SAVEAS`, `SCRIPT`, `INSERT`,
+  `ATTACH`, `PLOT`, ...) are not on it. The refusal lists the allowed commands.
+- Or the command lies in the namespace a loaded plugin declares in its manifest
+  (`command_prefixes`, a prefix of at least two characters that ends in `_`,
+  such as `GIS_`). The plugin then confines its own file arguments: in managed
+  mode it reads `OPENAEC_BEHEERD` and `OPENAEC_MAP` and refuses files outside.
+  Ribbon entries do not count, as a plugin ribbon may hold host commands.
+- `input` answers the prompt of a command this client started; the editor
+  already refuses input to a command another client or the person holds. Its
+  text may not be a transparent command or hold control characters.
+
+Plugin tools called through `plugin_call` follow the same contract. The bundled
+Python plugin refuses `PY_EVAL`, `PY_RUN` and `PY_RESUME` in managed mode,
+because a script can open any file.
+
+What managed mode does not cover:
+
+- A drawing opened from the work folder may reference files outside it (xrefs,
+  images, fonts, and DGN references when the user's settings translate them).
+  The editor resolves those when it opens the drawing.
+- A bare plot style name is tried as a file in the editor's working directory
+  before the drawing's folder and the plot styles folder.
+- A file can change between the check and the editor's access to it, if another
+  process writes in the work folder at that moment.
+- A plugin prefix that overlaps host command names would let those commands
+  through. The bundled plugins (`GIS_`, `PY_`) do not.
+- A button in a plugin panel runs the command its plugin declared for it.
+  Like a plugin command, keeping that inside the work folder is the plugin's
+  job.
+- The user's command aliases (`ocad.pgp`) are trusted configuration.
+
+
 ## Headless automation server (`--serve`)
 
 Application clients that do not speak MCP spawn `OpenCADStudio --serve` and exchange one JSON object per line over stdin/stdout (`--port N` switches to `127.0.0.1:<N>`, one client at a time). The greeting line carries the build version and the session identity:
@@ -908,7 +1055,7 @@ The result reports `{"path":…, "entities":<count>}`. Referenced layer definiti
 
 ### `plot` — render to PDF or SVG
 
-Plots the active document without any dialog. The `path` extension selects PDF or SVG. `layout` selects `"Model"` (default), one layout name, or `"all"`. `area` is `"extents"` (default), `"display"`, `"limits"`, `"window"` (needs `window:[x0,y0,x1,y1]`), or `"layout"` (the laid-out sheet, layouts only). `paper` names a catalog sheet, `orientation` is `"Portrait"`/`"Landscape"`, and `shade` selects the shaded-viewport plot mode. Sizing is `"fit":true` (default) or `"scale":"1:100"`, plus `center`, `offset_x/offset_y`, `upside_down`. `plot_style` accepts a CTB path or discovered name; `apply_plot_styles` can enable/disable the selected stored table. Output controls are `transparency`, `lineweights`, `scale_lineweights`, `paperspace_last`, `merge_lines`, and `stamp`. SVG additionally offers `non_scaling_stroke` — constant stroke widths under downstream SVG transforms, useful for web-map layers; it defaults `false` and does not change the CAD plot scale. For SVG, `"text_as_outlines":true` replaces font-dependent text elements with glyph paths; the default retains searchable text. PDF ignores all SVG-only options. `layer_attributes` additionally tags every drawn item with a `data-layer` attribute so web-map consumers can toggle drawing layers dynamically:
+Plots the active document without any dialog. The `path` extension selects PDF or SVG. `layout` selects `"Model"` (default), one layout name, or `"all"`. `area` is `"extents"` (default), `"display"`, `"limits"`, `"window"` (needs `window:[x0,y0,x1,y1]`), or `"layout"` (the laid-out sheet, layouts only). `paper` names a catalog sheet, `orientation` is `"Portrait"`/`"Landscape"`, and `shade` selects the shaded-viewport plot mode. Sizing is `"fit":true` (default) or `"scale":"1:100"`, plus `center`, `offset_x/offset_y`, `upside_down`. `plot_style` accepts a CTB path or discovered name; `apply_plot_styles` can enable/disable the selected stored table. Output controls are `transparency`, `lineweights`, `scale_lineweights`, `paperspace_last`, `merge_lines`, and `stamp`. A layout's shaded viewports plot as a raster at the shade-plot resolution; `vector_edges` (default `false`) also plots the visible edges of their solids as vectors over that raster, hidden by the depth of the same render. SVG additionally offers `non_scaling_stroke` — constant stroke widths under downstream SVG transforms, useful for web-map layers; it defaults `false` and does not change the CAD plot scale. For SVG, `"text_as_outlines":true` replaces font-dependent text elements with glyph paths; the default retains searchable text. PDF ignores all SVG-only options. `layer_attributes` additionally tags every drawn item with a `data-layer` attribute so web-map consumers can toggle drawing layers dynamically:
 
 ```json
 {"protocol":1,"op":"plot","request_id":"plot-1","document_id":1,"path":"C:/out/pages.pdf","layout":"all","paper":"ISO_A4_(210.00_x_297.00_MM)","fit":true,"center":true}
@@ -1428,8 +1575,14 @@ with `code:"gui_required"`; REST clients get HTTP 409.
  "mapping":"Standard","codepage":1250}
 ```
 
-This invokes the same synchronous conversion and placement pipeline as
-`-DGNIMPORT`, without positional prompt answers. Model names resolve
+This invokes the same conversion and placement pipeline as `-DGNIMPORT`,
+without positional prompt answers. The model is read and converted off the UI
+thread, and an import into a new drawing is also built there; the operation
+settles once the import is placed (a large file replies `accepted`, polled
+with `operation`). If the new drawing is edited, saved or closed before the
+import is built, the import opens in another new drawing, and the operation's
+`state.document_id` names that drawing; `cancel` while it is built drops the
+import and leaves the new drawing empty. Model names resolve
 case-insensitively and omitted model selects the first design model. Units are
 `Master`/`Sub`; mapping is `Standard` (the command's `;codepage=N` suffix is
 accepted, with an explicit numeric `codepage` taking precedence). The result
@@ -1646,10 +1799,13 @@ its object `handle`.
 {"protocol":1,"op":"selection_set_load","request_id":"s-2","document_id":1,"name":"frame-set","select":false}
 ```
 
-Named handle sets are **session-scoped** by design (like a held
-`SelectionSet` object id, they live while the session lives). `save` stores
-and returns the handle list; `load` recalls it and, with `"select":true`
-(the default), also makes the entities the current selection
+Named sets are saved in the drawing (dictionary `OCS_NAMED_SELECTIONS`), so
+they open with the file; they are the sets the `NAMEDSEL` command saves and
+recalls. `save` keeps the handles of objects that are in the drawing, in one
+undo step, and returns them (`count`); a name that exists already (without
+case) is replaced. A bad name is `invalid_value`, and no live handle is
+`entity_absent`. `load` finds the name without case and, with
+`"select":true` (the default), also makes the entities the current selection
 (`result.selected` counts). Unknown names are `selection_set_missing`.
 
 ### `user_select` — ask the person at the screen to pick entities

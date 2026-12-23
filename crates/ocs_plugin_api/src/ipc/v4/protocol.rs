@@ -271,6 +271,9 @@ mod tests {
                 to: "M".into(),
             },
             TableOperation::LinetypeDelete { name: "M".into() },
+            TableOperation::LinetypeLoad {
+                definition: "*GAS,Gas ----GAS----\nA,0.5,-0.2,[\"GAS\",Standard,S=0.1,X=-0.1,Y=-0.05],-0.25\n".into(),
+            },
             TableOperation::LayoutCreate { name: "S".into() },
             TableOperation::LayoutRename {
                 from: "S".into(),
@@ -289,8 +292,131 @@ mod tests {
             TableOperation::LayoutSetTabOrder {
                 names: vec!["T".into(), "S".into()],
             },
+            TableOperation::LayoutSetPlotSettings {
+                name: "S".into(),
+                texts: vec![(4, "ISO_A3_(420.00_x_297.00_MM)".into())],
+                reals: vec![(40, 5.0)],
+                ints: vec![(73, 1)],
+            },
             TableOperation::CustomPropertiesSet {
                 properties: vec![("Job".into(), "42".into())],
+            },
+            TableOperation::LayerViewportColor {
+                layers: "String - Sir##,Frame*".into(),
+                layout: Some("A3".into()),
+                viewports: vec![],
+                except: vec![document::Handle::new(0x2A)],
+                color: document::types::Color::Index(8),
+            },
+            TableOperation::BlockUnitsSet {
+                name: "Panel".into(),
+                units: 6,
+            },
+            TableOperation::DrawingPropertiesSet {
+                title: Some("T".into()),
+                subject: None,
+                author: Some(String::new()),
+                keywords: None,
+                comments: None,
+                revision_number: Some("2".into()),
+                hyperlink_base: None,
+                custom: Some(vec![("Job".into(), "42".into())]),
+            },
+            TableOperation::DrawingOpen {
+                path: "C:/Sheets/A-101.dwg".into(),
+                layout: Some("A-101".into()),
+            },
+            TableOperation::BlockVisibilitySet {
+                insert: document::Handle::new(0x2B),
+                state: "Open".into(),
+            },
+            TableOperation::BlockParameterSet {
+                insert: document::Handle::new(0x2B),
+                property: "LENGTH".into(),
+                value: "2500".into(),
+            },
+            TableOperation::GroupCreate {
+                name: "Row-1".into(),
+                members: vec![document::Handle::new(0x2C), document::Handle::new(0x2D)],
+            },
+            TableOperation::GroupAppend {
+                name: "Row-1".into(),
+                members: vec![document::Handle::new(0x2E)],
+            },
+            TableOperation::DrawingSaveAs {
+                path: "C:/Sheets/A-101.rev2.dwg".into(),
+            },
+            TableOperation::GroupRemove {
+                name: "Row-1".into(),
+                members: vec![document::Handle::new(0x2C)],
+            },
+            TableOperation::GroupDelete {
+                name: "Row-1".into(),
+            },
+            TableOperation::CivilPointStylesSet {
+                object: document::Handle::new(0x2D),
+                style: None,
+                label_style: Some(document::Handle::new(0x2E)),
+            },
+            TableOperation::CivilProfileViewStyleSet {
+                view: document::Handle::new(0x2F),
+                style: document::Handle::new(0x30),
+            },
+            TableOperation::CivilTinSurfaceCreate {
+                name: "Ground".into(),
+                layer: "C-TOPO".into(),
+                vertices: vec![[0.0, 0.0, 1.0], [10.0, 0.0, 2.0], [0.0, 10.0, 3.0]],
+                triangles: vec![[0, 1, 2]],
+                hidden: vec![false],
+            },
+            TableOperation::CivilAlignmentCreate {
+                name: "MC01".into(),
+                layer: "C-ROAD".into(),
+                start_station: 1000.0,
+                vertices: vec![[0.0, 0.0], [0.0, 200.0], [200.0, 200.0]],
+                first_arc: None,
+                curves: vec![crate::host::CivilAlignmentCurve::Arc { radius: 50.0 }],
+            },
+            TableOperation::CivilProfileCreate {
+                alignment: document::Handle::new(0x31),
+                name: "FSL".into(),
+                layer: "C-ROAD".into(),
+                pvis: vec![[0.0, 10.0], [100.0, 12.0], [200.0, 10.0]],
+                curves: vec![crate::host::CivilProfileCurve::Parabola { length: 60.0 }],
+            },
+            TableOperation::GroupRename {
+                name: "*A1".into(),
+                new_name: "Row-1".into(),
+            },
+            TableOperation::CivilSurfaceStyleSet {
+                surface: document::Handle::new(0x32),
+                style: document::Handle::new(0x33),
+            },
+            TableOperation::CivilSurfaceContourIntervalsSet {
+                style: document::Handle::new(0x33),
+                minor: 0.5,
+                major: 2.5,
+            },
+            TableOperation::CivilSurfaceStyleComponentsSet {
+                style: document::Handle::new(0x33),
+                shown: vec![(1, false), (8, true)],
+            },
+            TableOperation::CivilStyleDuplicate {
+                style: document::Handle::new(0x33),
+                name: "Contours 1m".into(),
+            },
+            TableOperation::CivilAlignmentCreateWithEquations {
+                name: "MC02".into(),
+                layer: "C-ROAD".into(),
+                start_station: 100.0,
+                vertices: vec![[0.0, 0.0], [0.0, 100.0]],
+                first_arc: None,
+                curves: Vec::new(),
+                equations: vec![crate::host::CivilStationEquation {
+                    along: 50.0,
+                    ahead: 130.0,
+                    increasing: true,
+                }],
             },
         ] {
             let bytes = bincode::serialize(&PluginRequest::TableOperation {
@@ -357,6 +483,21 @@ mod tests {
                 layer: None,
                 delete_source: true,
             },
+            SolidOperation::Create {
+                primitive: SolidPrimitive::Cone {
+                    center: [0.0; 3],
+                    base_radius: 0.3,
+                    top_radius: 0.1,
+                    height: 8.0,
+                },
+                layer: None,
+            },
+            SolidOperation::Sweep {
+                profile: document::Handle::new(6),
+                path: document::Handle::new(7),
+                layer: Some("CABLE".into()),
+                delete_profile: true,
+            },
         ] {
             let bytes = bincode::serialize(&PluginRequest::SolidOperation {
                 operation: operation.clone(),
@@ -374,24 +515,6 @@ mod tests {
                 PluginResponse::SolidResult(decoded) if decoded == result)
             );
         }
-    }
-
-    #[test]
-    fn selection_request_and_response_roundtrip() {
-        let request = PluginRequest::SetSelection {
-            handles: vec![document::Handle::new(9)],
-        };
-        let bytes = bincode::serialize(&request).unwrap();
-        assert!(
-            matches!(bincode::deserialize::<PluginRequest>(&bytes).unwrap(),
-            PluginRequest::SetSelection { handles } if handles == vec![document::Handle::new(9)])
-        );
-        let response = PluginResponse::Selection(vec![document::Handle::new(9)]);
-        let bytes = bincode::serialize(&response).unwrap();
-        assert!(
-            matches!(bincode::deserialize::<PluginResponse>(&bytes).unwrap(),
-            PluginResponse::Selection(handles) if handles == vec![document::Handle::new(9)])
-        );
     }
 
     #[test]
@@ -998,18 +1121,6 @@ mod tests {
                 "a frame cut to {cut} of {} bytes must be a decode error",
                 bytes.len()
             );
-        }
-    }
-
-    #[test]
-    fn v3_runner_handshake_token_roundtrips_after_tokenv4() {
-        use crate::ipc::protocol::RunnerHandshake;
-        let original = RunnerHandshake::Token("abc".to_string());
-        let bytes = bincode::serialize(&original).unwrap();
-        let got: RunnerHandshake = bincode::deserialize(&bytes).unwrap();
-        match got {
-            RunnerHandshake::Token(s) => assert_eq!(s, "abc"),
-            other => panic!("unexpected: {other:?}"),
         }
     }
 

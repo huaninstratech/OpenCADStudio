@@ -4,6 +4,8 @@
 
 use super::*;
 use document::Handle;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::HistoryMsg;
 
 fn opened(name: &str) -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
@@ -17,7 +19,7 @@ fn opened(name: &str) -> OpenCADStudio {
 
 fn feed(app: &mut OpenCADStudio, text: &str) {
     let _ = app.update(Message::CommandInput(text.to_string()));
-    let _ = app.update(Message::CommandSubmit);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
 }
 
 /// One run of the command: the lines by number are selected first, as an
@@ -30,7 +32,7 @@ fn visibility_states(
     lines: &[usize],
 ) {
     let i = app.active_tab;
-    app.tabs[i].scene.deselect_all();
+    app.tabs[i].scene.session.deselect_all();
     for (k, n) in lines.iter().enumerate() {
         let handle = Handle::from(crate::scene::bricscad_parameters::author_tests::LINES[n - 1]);
         app.tabs[i].scene.select_entity(handle, k == 0);
@@ -65,10 +67,10 @@ fn typed_at_the_command_line_the_run_leaves_what_bricscad_leaves() {
         visibility_states(&mut app, parameter, state, action, lines);
     }
     let ours = crate::scene::bricscad_parameters::author_tests::describe(
-        &app.tabs[app.active_tab].scene.document,
+        &app.tabs[app.active_tab].scene.session.document,
     );
     let theirs = crate::scene::bricscad_parameters::author_tests::describe(
-        &opened("authoring-select.dwg").tabs[0].scene.document,
+        &opened("authoring-select.dwg").tabs[0].scene.session.document,
     );
     // The test runs in English; BricsCAD named them in German.
     let ours: Vec<String> = ours
@@ -89,34 +91,34 @@ fn typed_at_the_command_line_the_run_leaves_what_bricscad_leaves() {
 fn each_run_is_one_undo_step_and_a_refusal_changes_nothing() {
     let mut app = opened("authoring-start.dwg");
     let i = app.active_tab;
-    let start = app.tabs[i].scene.document.clone();
+    let start = app.tabs[i].scene.session.document.clone();
     visibility_states(&mut app, "P1", "S1", "A", &[1, 2]);
-    assert_ne!(app.tabs[i].scene.document, start);
-    let _ = app.update(Message::Undo);
+    assert_ne!(app.tabs[i].scene.session.document, start);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert!(
         crate::scene::bricscad_parameters::parameter_states(
-            &app.tabs[i].scene.document,
-            app.tabs[i].scene.document.header.model_space_block_handle
+            &app.tabs[i].scene.session.document,
+            app.tabs[i].scene.session.document.header.model_space_block_handle
         )
         .is_empty(),
         "undo takes the parameter away"
     );
-    let _ = app.update(Message::Redo);
+    let _ = app.update(Message::History(HistoryMsg::Redo));
     assert_eq!(
         crate::scene::bricscad_parameters::parameter_states(
-            &app.tabs[i].scene.document,
-            app.tabs[i].scene.document.header.model_space_block_handle
+            &app.tabs[i].scene.session.document,
+            app.tabs[i].scene.session.document.header.model_space_block_handle
         ),
         [("P1".to_string(), vec!["S1".to_string()])],
         "redo brings it back"
     );
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     // A state to select that does not exist is refused, the drawing unchanged.
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let undo = app.tabs[i].history.undo_stack.len();
     visibility_states(&mut app, "P9", "S1", "S", &[]);
     assert_eq!(app.tabs[i].history.undo_stack.len(), undo);
-    assert!(app.tabs[i].scene.document == before);
+    assert!(app.tabs[i].scene.session.document == before);
 }
 
 #[test]
@@ -125,17 +127,17 @@ fn in_the_block_editor_the_command_changes_nothing() {
     let i = app.active_tab;
     let _ = app.dispatch_command(&format!("BEDIT_BEGIN:{}", 0xEE));
     assert!(app.tabs[i].active_block_edit.is_some());
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let _ = app.dispatch_command("VISIBILITYSTATES");
     assert!(app.tabs[i].active_cmd.is_none());
-    assert!(app.tabs[i].scene.document == before);
+    assert!(app.tabs[i].scene.session.document == before);
 }
 
 #[test]
 fn objects_picked_when_the_command_asks_are_the_ones_it_takes() {
     let mut app = opened("authoring-start.dwg");
     let i = app.active_tab;
-    app.tabs[i].scene.deselect_all();
+    app.tabs[i].scene.session.deselect_all();
     let _ = app.dispatch_command("VISIBILITYSTATES");
     feed(&mut app, "P1");
     feed(&mut app, "S1");
@@ -151,8 +153,15 @@ fn objects_picked_when_the_command_asks_are_the_ones_it_takes() {
     feed(&mut app, "");
     assert!(app.tabs[i].active_cmd.is_none());
 
-    let mut scene = crate::scene::bricscad_parameters::author_tests::fixture("authoring-start.dwg");
-    let model = scene.document.header.model_space_block_handle;
+    let path = format!(
+        "{}/tests/fixtures/bricscad/authoring-start.dwg",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bytes = std::fs::read(&path).unwrap_or_else(|_| panic!("read {path}"));
+    let document = crate::io::load_bytes_finalized(std::path::Path::new("authoring-start.dwg"), bytes)
+        .expect("open authoring-start.dwg");
+    let mut scene = crate::scene::bricscad_parameters::author_tests::scene_for(document);
+    let model = scene.session.document.header.model_space_block_handle;
     scene
         .edit_bricscad_visibility(
             model,
@@ -163,8 +172,8 @@ fn objects_picked_when_the_command_asks_are_the_ones_it_takes() {
         )
         .unwrap();
     assert_eq!(
-        crate::scene::bricscad_parameters::author_tests::describe(&app.tabs[i].scene.document),
-        crate::scene::bricscad_parameters::author_tests::describe(&scene.document)
+        crate::scene::bricscad_parameters::author_tests::describe(&app.tabs[i].scene.session.document),
+        crate::scene::bricscad_parameters::author_tests::describe(&scene.session.document)
     );
 }
 
@@ -215,7 +224,7 @@ mod palette {
         let mut app = opened("authoring-select.dwg");
         let i = app.active_tab;
         let _ = app.dispatch_command("VISIBILITYSTATESPANELOPEN");
-        assert!(app.bricscad_visibility.show);
+        assert!(app.palettes.bricscad_visibility.show);
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(
             states(&app)[0],
@@ -232,7 +241,7 @@ mod palette {
             states(&app)[0],
             ("P1".into(), s(&["S1", "S2", "S4", "S3"]), 0)
         );
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(HistoryMsg::Undo));
         assert_eq!(states(&app)[0].1, s(&["S1", "S2", "S3", "S4"]));
 
         // A new state opens its page; a tick shows an object in it.
@@ -240,7 +249,7 @@ mod palette {
         send(&mut app, VisMsg::NewStateName("Leer".into()));
         send(&mut app, VisMsg::NewStateCommit);
         assert_eq!(
-            app.bricscad_visibility.page,
+            app.palettes.bricscad_visibility.page,
             Some(("P1".into(), "Leer".into()))
         );
         assert_eq!(shown_in(&app, "P1", "Leer"), Vec::<u64>::new());
@@ -266,7 +275,7 @@ mod palette {
         // Removed from the parameter: no state rules it any more.
         send(&mut app, VisMsg::Remove(Handle::from(LINES[4])));
         assert_eq!(shown_in(&app, "P1", "Leer"), vec![LINES[0]]);
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(HistoryMsg::Undo));
         assert_eq!(shown_in(&app, "P1", "Leer"), vec![LINES[0], LINES[4]]);
     }
 
@@ -291,7 +300,7 @@ mod palette {
         assert_eq!(states(&app), vec![("LAMPE".into(), vec!["An".into()], 0)]);
         assert_eq!(shown_in(&app, "LAMPE", "An"), vec![LINES[1], LINES[2]]);
         assert_eq!(
-            app.bricscad_visibility.page,
+            app.palettes.bricscad_visibility.page,
             Some(("LAMPE".into(), "An".into()))
         );
     }

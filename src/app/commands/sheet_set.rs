@@ -2,13 +2,14 @@
 //! SSM* / SS* system variables, the Sheet Set Manager palette and its
 //! dialogs, the drawing's sheet link written on save and located on open.
 
+use crate::app::server_prompt::Subject;
 use crate::app::{Message, OpenCADStudio};
 use crate::command::{CadCommand, CmdOption, CmdResult};
 use crate::scene::model::wire_model::WireModel;
 use crate::ui::window::sheet_set::{
     BlockList, Category, FieldId, Form, FormKind, FoundLayout, ImportRead, ImportRow, MenuAction,
-    NewSheetWrite, Placing, PropRow, Properties, RowKey, SelectBlock, SheetSetMsg, SheetStatus,
-    SsDialog, TemplatePick, ViewAction, Wizard, WizardMsg,
+    NewSheetWrite, Placing, PropRow, Properties, RowKey, SelectBlock, SheetSetMsg,
+    SsDialog, TemplatePick, ViewAction, Wizard,
 };
 use document::entities::Entity as _;
 use document::sheet_set::{
@@ -17,6 +18,13 @@ use document::sheet_set::{
 use glam::DVec3;
 use iced::Task;
 use std::path::{Path, PathBuf};
+use crate::ui::messages::LayoutMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::FileOpenMsg;
+
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["SSFOUND", "SSLOCATE", "SSMAUTOOPEN", "SSMPOLLTIME", "SSMSHEETSTATUS", "SSMSTATE"]));
 
 /// The variables this family answers for.
 pub(super) const SHEET_SET_SYSVARS: &[&str] = &[
@@ -87,6 +95,31 @@ pub(crate) fn read_set(path: &str) -> Result<SheetSetDatabase, String> {
     SheetSetDatabase::read(path).map_err(|e| e.to_string())
 }
 
+/// The servers that the files of a sheet set are on and that are not allowed.
+fn servers_of_set(set: &SheetSetDatabase) -> Vec<String> {
+    fn look(element: &ss::Element, found: &mut Vec<String>) {
+        let names_a_file = element
+            .attr("propname")
+            .is_some_and(|name| name.ends_with("FileName"));
+        if names_a_file && !crate::servers::allowed(&element.text) {
+            found.extend(crate::servers::server_of(&element.text));
+        }
+        for child in &element.children {
+            look(child, found);
+        }
+    }
+    let mut found = Vec::new();
+    look(&set.root, &mut found);
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// [`servers_of_set`] for the set in the file at `path`.
+pub(in crate::app) fn servers_of_set_file(path: &Path) -> Vec<String> {
+    read_set(&path.to_string_lossy()).map_or_else(|_| Vec::new(), |set| servers_of_set(&set))
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn read_set(_path: &str) -> Result<SheetSetDatabase, String> {
     Err(crate::t!("Not available").into_owned())
@@ -94,7 +127,30 @@ pub(crate) fn read_set(_path: &str) -> Result<SheetSetDatabase, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_set(db: &mut SheetSetDatabase, path: &str) -> Result<(), String> {
-    db.write(path).map_err(|e| e.to_string())
+    // Another session may have saved the set since this copy was read
+    // (a shared folder): refuse rather than overwrite its change (#4913).
+    if db.path.as_deref() == Some(path) {
+        if let Ok(on_disk) = SheetSetDatabase::read(path) {
+            if on_disk.root.prop("DbFingerPrint") != db.root.prop("DbFingerPrint") {
+                return Err(crate::t!(
+                    "The sheet set was changed by another session, so this change was not written. The set shows that session's change now; make yours again."
+                )
+                .into_owned());
+            }
+        }
+    }
+    // Write beside it and rename over it, so a reader sees the old file or
+    // the new one, never half of one.
+    let temp = format!("{path}.{}.tmp", std::process::id());
+    let written = db
+        .write(&temp)
+        .and_then(|()| std::fs::rename(&temp, path).map_err(Into::into))
+        .map_err(|e| e.to_string());
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    db.path = Some(path.to_string());
+    written
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -351,6 +407,7 @@ fn view_reference(drawing: &str) -> crate::modules::insert::xattach::XrefAttachR
         path: drawing.to_string(),
         overlay: false,
         path_type: crate::io::xref_model::Pathtype::Relative,
+        ignore_units: false,
     }
 }
 
@@ -486,31 +543,34 @@ fn write_new_sheet(w: &NewSheetWrite) -> Result<String, String> {
             .ok()
             .map(|d| (d, name.clone()))
     }) {
-        Some((doc, name)) => {
-            scene.document = doc;
+        Some((mut doc, name)) => {
+            // The template keeps its identity; the sheet made from it is new.
+            doc.header.fingerprint_guid = crate::scene::block_authoring::new_guid();
+            doc.header.code_page = crate::sys::new_drawing_code_page();
+            scene.session.document = doc;
             name
         }
         None => {
             scene.populate_new_drawing_defaults();
-            paper_layouts(&scene.document)
+            paper_layouts(&scene.session.document)
                 .into_iter()
                 .next()
                 .map(|(n, _)| n)
                 .unwrap_or_else(|| "Layout1".into())
         }
     };
-    for (name, _) in paper_layouts(&scene.document) {
+    for (name, _) in paper_layouts(&scene.session.document) {
         if !name.eq_ignore_ascii_case(&source_layout) {
             scene.delete_layout(&name);
         }
     }
     scene.rename_layout(&source_layout, &w.layout_name);
-    let handle = paper_layouts(&scene.document)
+    let handle = paper_layouts(&scene.session.document)
         .into_iter()
         .find(|(n, _)| *n == w.layout_name)
         .map(|(_, h)| h)
         .unwrap_or_default();
-    scene.document.set_sheet_set_data(&SheetSetData {
+    scene.session.document.set_sheet_set_data(&SheetSetData {
         layout_handle: handle.to_lowercase(),
         layout_name: w.layout_name.clone(),
         sheet_dwg_name: w.file.clone(),
@@ -519,8 +579,8 @@ fn write_new_sheet(w: &NewSheetWrite) -> Result<String, String> {
         update_count: 1,
         update_time: utc_stamp(),
     });
-    crate::entities::field::stamp_save_dates(&mut scene.document);
-    crate::io::save(&scene.document, &w.path).map_err(|e| format!("{}: {e}", w.file))?;
+    crate::entities::field::stamp_save_dates(&mut scene.session.document);
+    crate::io::save(&scene.session.document, &w.path).map_err(|e| format!("{}: {e}", w.file))?;
     Ok(handle)
 }
 
@@ -533,37 +593,19 @@ type RenameWriter = fn(&Path, &str, &str, bool) -> Result<(), String>;
 /// when `backup`, as a save over it does (run on a worker thread).
 fn write_renamed_layout(path: &Path, from: &str, to: &str, backup: bool) -> Result<(), String> {
     let mut scene = crate::scene::Scene::new();
-    scene.document = crate::io::load_file(path).map_err(|e| e.to_string())?;
+    scene.session.document = crate::io::load_file(path).map_err(|e| e.to_string())?;
     scene.rename_layout(from, to);
-    if let Some(mut link) = scene.document.sheet_set_data() {
+    if let Some(mut link) = scene.session.document.sheet_set_data() {
         link.layout_name = to.to_string();
-        scene.document.set_sheet_set_data(&link);
+        scene.session.document.set_sheet_set_data(&link);
     }
     if backup {
         crate::io::write_backup(path);
     }
-    crate::io::save(&scene.document, path).map_err(|e| e.to_string())
+    crate::io::save(&scene.session.document, path).map_err(|e| e.to_string())
 }
 
 /// Rename & Renumber: layout and file names follow the options.
-fn follow_rename(f: &mut Form) {
-    let name = |prefix: bool| {
-        if prefix {
-            format!("{} {}", f.number.trim(), f.title.trim())
-                .trim()
-                .to_string()
-        } else {
-            f.title.trim().to_string()
-        }
-    };
-    if f.rename[0] {
-        f.layout_name = name(f.rename[1]);
-    }
-    if f.rename[2] {
-        f.file_name = format!("{}.dwg", name(f.rename[3]));
-    }
-}
-
 fn view_form(db: &SheetSetDatabase, set: usize, id: &str) -> Form {
     let el = db.find(id);
     Form {
@@ -640,7 +682,7 @@ impl OpenCADStudio {
         };
         match verb.as_str() {
             "SHEETSET" | "SSM" => {
-                self.pallet_as_window(crate::ui::dock::PanelId::SheetSetManager);
+                self.float_on_first_open(crate::ui::dock::PanelId::SheetSetManager);
                 self.show_sheet_set_manager(true);
                 Some(Task::none())
             }
@@ -650,7 +692,7 @@ impl OpenCADStudio {
             }
             // The ribbon toggle (its macro picks SHEETSET or SHEETSETHIDE by SSMSTATE).
             "_SSMTOGGLE" => {
-                let on = !self.sheet_set.show;
+                let on = !self.sheet_sets.sheet_set.show;
                 self.show_sheet_set_manager(on);
                 Some(Task::none())
             }
@@ -702,15 +744,15 @@ impl OpenCADStudio {
             return None;
         }
         let value = parts.next().map(str::trim).filter(|v| !v.is_empty());
-        let s = &mut self.sheet_set.settings;
+        let s = &mut self.sheet_sets.sheet_set.settings;
         match name.as_str() {
             "SSMSTATE" => {
-                let v = u8::from(self.sheet_set.show);
+                let v = u8::from(self.sheet_sets.sheet_set.show);
                 self.command_line
                     .push_output(&format!("SSMSTATE = {v} ({})", crate::t!("Read-only")));
             }
             "SSFOUND" => {
-                let v = self.sheet_set.found.clone();
+                let v = self.sheet_sets.sheet_set.found.clone();
                 self.command_line
                     .push_output(&format!("SSFOUND = \"{v}\" ({})", crate::t!("Read-only")));
             }
@@ -724,7 +766,7 @@ impl OpenCADStudio {
                 let ask = |app: &mut Self, name: String| {
                     app.command_line
                         .push_output(&crate::tf!("Enter new value for {name} <{current}>:"));
-                    app.pending_setvar = Some(name);
+                    app.pending.pending_setvar = Some(name);
                 };
                 match value {
                     None => ask(self, name),
@@ -745,7 +787,7 @@ impl OpenCADStudio {
                             ask(self, name);
                         }
                         Ok(n) => {
-                            let s = &mut self.sheet_set.settings;
+                            let s = &mut self.sheet_sets.sheet_set.settings;
                             match name.as_str() {
                                 "SSMAUTOOPEN" => s.auto_open = n as u8,
                                 "SSLOCATE" => s.locate = n as u8,
@@ -765,7 +807,7 @@ impl OpenCADStudio {
     /// managers).
     pub(in crate::app) fn show_sheet_set_manager(&mut self, on: bool) {
         let id = crate::ui::dock::PanelId::SheetSetManager;
-        self.sheet_set.show = on;
+        self.sheet_sets.sheet_set.show = on;
         self.ribbon.set_sheet_set(on);
         if on {
             self.dock_open_at_default(id);
@@ -776,13 +818,13 @@ impl OpenCADStudio {
 
     /// Publish the open sets to the field engine and redraw every field.
     fn sheet_sets_changed(&mut self) {
-        crate::entities::field::set_sheet_sets(self.sheet_set.sets.clone());
+        crate::entities::field::set_sheet_sets(self.sheet_sets.sheet_set.sets.clone());
         self.sync_drawing_locks();
-        self.refresh_locations();
-        if self.sheet_set.settings.sheet_status >= 1 {
-            self.refresh_sheet_status();
+        self.sheet_sets.sheet_set.refresh_locations();
+        if self.sheet_sets.sheet_set.settings.sheet_status >= 1 {
+            self.sheet_sets.sheet_set.refresh_sheet_status();
         } else {
-            self.sheet_set.status.clear();
+            self.sheet_sets.sheet_set.status.clear();
         }
         for tab in &mut self.tabs {
             if refresh_sheet_fields(&mut tab.scene) {
@@ -791,20 +833,54 @@ impl OpenCADStudio {
         }
     }
 
+    /// Reads the set in the file at `path`. `None` when it names a server that
+    /// is not allowed: then a question follows, and the caller keeps what it
+    /// has. An open set stays in the list, because dialogs hold its index.
+    fn read_set_or_ask(&mut self, path: &str) -> Result<Option<SheetSetDatabase>, String> {
+        let set = read_set(path)?;
+        let names = servers_of_set(&set).join(", ");
+        if names.is_empty() {
+            return Ok(Some(set));
+        }
+        if self.nobody_answers() {
+            return Err(
+                crate::tf!("Files on {names} were not loaded: the server is not allowed.")
+                    .into_owned(),
+            );
+        }
+        self.check_servers_of(Subject::SheetSet(PathBuf::from(path)));
+        Ok(None)
+    }
+
+    /// After Allow: opens the set, or reads it again when it is open.
+    pub(in crate::app) fn use_allowed_sheet_set(&mut self, path: &Path) -> Result<(), String> {
+        let Some(k) = self.open_set_index(path) else {
+            return self.open_sheet_set(path, true);
+        };
+        if let Some(fresh) = self.read_set_or_ask(&path.to_string_lossy())? {
+            self.sheet_sets.sheet_set.sets[k] = fresh;
+            self.sheet_sets_changed();
+        }
+        Ok(())
+    }
+
+    fn open_set_index(&self, path: &Path) -> Option<usize> {
+        let key = ss::path_key(&path.to_string_lossy());
+        let sets = &self.sheet_sets.sheet_set.sets;
+        sets.iter()
+            .position(|db| db.path.as_deref().is_some_and(|p| ss::path_key(p) == key))
+    }
+
     /// Open (or bring forward) the sheet set in `path`.
     pub(in crate::app) fn open_sheet_set(&mut self, path: &Path, show: bool) -> Result<(), String> {
-        let key = ss::path_key(&path.to_string_lossy());
-        if let Some(k) = self
-            .sheet_set
-            .sets
-            .iter()
-            .position(|db| db.path.as_deref().is_some_and(|p| ss::path_key(p) == key))
-        {
-            self.sheet_set.current = Some(k);
+        if let Some(k) = self.open_set_index(path) {
+            self.sheet_sets.sheet_set.current = Some(k);
         } else {
-            let db = read_set(&path.to_string_lossy())?;
-            self.sheet_set.sets.push(db);
-            self.sheet_set.current = Some(self.sheet_set.sets.len() - 1);
+            let Some(db) = self.read_set_or_ask(&path.to_string_lossy())? else {
+                return Ok(());
+            };
+            self.sheet_sets.sheet_set.sets.push(db);
+            self.sheet_sets.sheet_set.current = Some(self.sheet_sets.sheet_set.sets.len() - 1);
         }
         if show {
             self.show_sheet_set_manager(true);
@@ -820,7 +896,7 @@ impl OpenCADStudio {
     /// open every lock is released.
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_drawing_locks(&mut self) {
-        let sets = &self.sheet_set.sets;
+        let sets = &self.sheet_sets.sheet_set.sets;
         let open: std::collections::HashSet<PathBuf> = self
             .tabs
             .iter()
@@ -831,19 +907,19 @@ impl OpenCADStudio {
             })
             .filter(|p| p.exists())
             .collect();
-        let gone: Vec<PathBuf> = self.sheet_set.locks.difference(&open).cloned().collect();
+        let gone: Vec<PathBuf> = self.sheet_sets.sheet_set.locks.difference(&open).cloned().collect();
         for p in gone {
             release_lock(&p);
-            self.sheet_set.locks.remove(&p);
+            self.sheet_sets.sheet_set.locks.remove(&p);
         }
         for p in open {
-            if self.sheet_set.locks.contains(&p)
+            if self.sheet_sets.sheet_set.locks.contains(&p)
                 || (p.with_extension("dwl").exists() && !stale_own_lock(&p))
             {
                 continue;
             }
             if write_lock(&p).is_ok() {
-                self.sheet_set.locks.insert(p);
+                self.sheet_sets.sheet_set.locks.insert(p);
             }
         }
     }
@@ -854,25 +930,30 @@ impl OpenCADStudio {
     /// Reload every open set whose `.dst` was changed by someone else.
     fn poll_sheet_sets(&mut self) {
         let mut changed = false;
-        for db in &mut self.sheet_set.sets {
-            let Some(path) = db.path.clone() else {
+        for k in 0..self.sheet_sets.sheet_set.sets.len() {
+            let Some(path) = self.sheet_sets.sheet_set.sets[k].path.clone() else {
                 continue;
             };
             let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
                 continue;
             };
             let key = ss::path_key(&path);
-            if self
-                .sheet_set
-                .seen
-                .insert(key, modified)
-                .is_none_or(|t| t == modified)
-            {
-                continue;
+            let seen = &mut self.sheet_sets.sheet_set.seen;
+            match seen.get(&key) {
+                Some(&t) if t == modified => continue,
+                None => {
+                    seen.insert(key, modified);
+                    continue;
+                }
+                Some(_) => {}
             }
-            if let Ok(fresh) = read_set(&path) {
-                if fresh.root != db.root {
-                    *db = fresh;
+            // Only a read that succeeds counts the change as seen: a file
+            // caught mid-write is read again on the next poll (#4913).
+            if let Ok(fresh) = self.read_set_or_ask(&path) {
+                let manager = &mut self.sheet_sets.sheet_set;
+                manager.seen.insert(key, modified);
+                if let Some(fresh) = fresh.filter(|fresh| fresh.root != manager.sets[k].root) {
+                    manager.sets[k] = fresh;
                     changed = true;
                 }
             }
@@ -884,7 +965,7 @@ impl OpenCADStudio {
 
     /// Write the current set back to its `.dst`.
     fn save_current_sheet_set(&mut self) {
-        let Some(db) = self.sheet_set.db_mut() else {
+        let Some(db) = self.sheet_sets.sheet_set.db_mut() else {
             return;
         };
         let Some(path) = db.path.clone() else {
@@ -892,6 +973,12 @@ impl OpenCADStudio {
         };
         if let Err(e) = write_set(db, &path) {
             self.command_line.push_error(&format!("{path}: {e}"));
+            // What is on disk is the set now; show it, not the refused copy.
+            if let Ok(Some(fresh)) = self.read_set_or_ask(&path) {
+                if let Some(db) = self.sheet_sets.sheet_set.db_mut() {
+                    *db = fresh;
+                }
+            }
         }
         self.sheet_sets_changed();
     }
@@ -907,7 +994,7 @@ impl OpenCADStudio {
             n += 1;
         };
         let draft = SheetSetDatabase::new(&name, "");
-        self.sheet_set.dialog = Some(SsDialog::Wizard(Wizard {
+        self.sheet_sets.sheet_set.dialog = Some(SsDialog::Wizard(Wizard {
             step: 0,
             existing: false,
             name,
@@ -925,7 +1012,7 @@ impl OpenCADStudio {
     /// Resolve a palette / automation target: a component id, a sheet
     /// number or title, a subset name, or `set`.
     pub(in crate::app) fn sheet_set_target(&self, spec: &str) -> Option<String> {
-        let db = self.sheet_set.db()?;
+        let db = self.sheet_sets.sheet_set.db()?;
         if spec.eq_ignore_ascii_case("set") {
             return Some(db.sheet_set().id().to_string());
         }
@@ -959,41 +1046,53 @@ impl OpenCADStudio {
     }
 
     fn component_kind(&self, id: &str) -> Option<ComponentKind> {
-        ComponentKind::of(self.sheet_set.db()?.find(id)?)
+        ComponentKind::of(self.sheet_sets.sheet_set.db()?.find(id)?)
     }
 
     pub(in crate::app) fn on_sheet_set(&mut self, m: SheetSetMsg) -> Task<Message> {
+        // The user picked or typed these paths.
+        if let SheetSetMsg::OpenPicked(Some(path))
+        | SheetSetMsg::ImportPicked(Some(path))
+        | SheetSetMsg::TemplatePicked(Some(path))
+        | SheetSetMsg::FolderPicked(_, Some(path)) = &m
+        {
+            crate::servers::allow_chosen(path);
+        }
         match m {
             SheetSetMsg::PickSet(Some(k)) => {
-                if k < self.sheet_set.sets.len() {
-                    self.sheet_set.current = Some(k);
+                if k < self.sheet_sets.sheet_set.sets.len() {
+                    self.sheet_sets.sheet_set.current = Some(k);
                     self.sheet_sets_changed();
                 }
             }
             SheetSetMsg::PickSet(None) => return self.dispatch_command("OPENSHEETSET"),
-            SheetSetMsg::Tab(t) => self.sheet_set.tab = t,
+            SheetSetMsg::Tab(t) => self.sheet_sets.sheet_set.tab = t,
             SheetSetMsg::Expand(id) => {
-                if !self.sheet_set.collapsed.remove(&id) {
-                    self.sheet_set.collapsed.insert(id);
+                if !self.sheet_sets.sheet_set.collapsed.remove(&id) {
+                    self.sheet_sets.sheet_set.collapsed.insert(id);
                 }
             }
-            SheetSetMsg::Select(id) => self.sheet_set.selected = Some(id),
+            SheetSetMsg::Select(id) => {
+                self.sheet_sets.sheet_set.selected = Some(id);
+                self.sheet_sets.sheet_set.list_keys.active = true;
+            }
+            SheetSetMsg::ListScrolled(view) => self.sheet_sets.sheet_set.list_keys.view = Some(view),
             SheetSetMsg::Activate(id) => {
-                self.sheet_set.selected = Some(id.clone());
+                self.sheet_sets.sheet_set.selected = Some(id.clone());
                 if self.component_kind(&id) == Some(ComponentKind::Sheet) {
                     return self.open_sheet(&id);
                 }
-                if !self.sheet_set.collapsed.remove(&id) {
-                    self.sheet_set.collapsed.insert(id);
+                if !self.sheet_sets.sheet_set.collapsed.remove(&id) {
+                    self.sheet_sets.sheet_set.collapsed.insert(id);
                 }
             }
             SheetSetMsg::Poll => {
                 self.sync_drawing_locks();
                 self.poll_sheet_sets();
                 // SSMSHEETSTATUS 2: the status is taken again every SSMPOLLTIME seconds.
-                let every = iced::time::Duration::from_secs(u64::from(self.sheet_set.settings.poll_time.max(20)));
-                if self.sheet_set.settings.sheet_status == 2 && self.sheet_set.status_at.is_none_or(|t| t.elapsed() >= every) {
-                    self.refresh_sheet_status();
+                let every = iced::time::Duration::from_secs(u64::from(self.sheet_sets.sheet_set.settings.poll_time.max(20)));
+                if self.sheet_sets.sheet_set.settings.sheet_status == 2 && self.sheet_sets.sheet_set.status_at.is_none_or(|t| t.elapsed() >= every) {
+                    self.sheet_sets.sheet_set.refresh_sheet_status();
                 }
             }
             SheetSetMsg::BrowseDrawings => {
@@ -1016,7 +1115,7 @@ impl OpenCADStudio {
             SheetSetMsg::FolderScanned(path, found) => self.folder_scanned(path, found),
             SheetSetMsg::DrawingRead(path, read, then) => match read.0 {
                 Ok((modified, doc)) => {
-                    self.sheet_set.drawings.insert(&path, modified, doc);
+                    self.sheet_sets.sheet_set.drawings.insert(&path, modified, doc);
                     return self.on_sheet_set(*then);
                 }
                 Err(e) => self.command_line.push_error(&format!("{path}: {e}")),
@@ -1030,25 +1129,25 @@ impl OpenCADStudio {
                 Ok(()) => return self.apply_rename(*f, step, true, write_renamed_layout),
                 Err(e) => return self.form_error(*f, e),
             },
-            SheetSetMsg::ViewsByCategory(v) => self.sheet_set.by_category = v,
+            SheetSetMsg::ViewsByCategory(v) => self.sheet_sets.sheet_set.by_category = v,
             SheetSetMsg::NewCategory => self.open_category(None),
             SheetSetMsg::CategoryProperties(id) => self.open_category(Some(id)),
             SheetSetMsg::CategoryRemove(id) => {
-                if let Some(db) = self.sheet_set.db_mut() {
+                if let Some(db) = self.sheet_sets.sheet_set.db_mut() {
                     db.remove(&id);
                 }
                 self.save_current_sheet_set();
             }
             SheetSetMsg::AddBlocks => {
-                if let Some(SsDialog::Category(c)) = self.sheet_set.dialog.take() {
+                if let Some(SsDialog::Category(c)) = self.sheet_sets.sheet_set.dialog.take() {
                     let blocks = c.blocks.iter().map(|(id, label, _)| (id.clone(), label.clone())).collect();
-                    self.sheet_set.dialog = Some(SsDialog::BlockList(BlockList { category: Box::new(c), blocks, selected: None, preview: None }));
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::BlockList(BlockList { category: Box::new(c), blocks, selected: None, preview: None, properties: None }));
                 }
             }
             SheetSetMsg::BlocksPicked(_) | SheetSetMsg::LocationPicked(None) => {}
-            SheetSetMsg::Submenu(key) => self.sheet_set.submenu = key,
+            SheetSetMsg::Submenu(key) => self.sheet_sets.sheet_set.submenu = key,
             SheetSetMsg::BlockListSelect(k) => {
-                let target = match self.sheet_set.dialog.as_ref() {
+                let target = match self.sheet_sets.sheet_set.dialog.as_ref() {
                     Some(SsDialog::BlockList(b)) => b.blocks.get(k).and_then(|(id, _)| self.listed_block(b.category.set, id)),
                     _ => None,
                 };
@@ -1061,30 +1160,33 @@ impl OpenCADStudio {
                     };
                     preview = self.block_preview(&file, if whole { "" } else { &name });
                 }
-                if let Some(SsDialog::BlockList(b)) = self.sheet_set.dialog.as_mut() {
+                if let Some(SsDialog::BlockList(b)) = self.sheet_sets.sheet_set.dialog.as_mut() {
                     b.selected = Some(k);
                     b.preview = preview;
                 }
             }
             SheetSetMsg::BlockListDelete => {
-                if let Some(SsDialog::BlockList(b)) = self.sheet_set.dialog.as_mut() {
+                if let Some(SsDialog::BlockList(b)) = self.sheet_sets.sheet_set.dialog.as_mut() {
                     if let Some(k) = b.selected.take().filter(|k| *k < b.blocks.len()) {
                         b.blocks.remove(k);
                     }
                 }
             }
             SheetSetMsg::BlockListAdd => {
-                if let Some(SsDialog::BlockList(b)) = self.sheet_set.dialog.take() {
-                    self.sheet_set.dialog = Some(SsDialog::SelectBlock(SelectBlock {
+                if let Some(SsDialog::BlockList(b)) = self.sheet_sets.sheet_set.dialog.take() {
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::SelectBlock(SelectBlock {
                         list: Box::new(b),
                         file: String::new(),
                         whole: true,
                         names: Vec::new(),
                         preview: None,
                         error: None,
+                        label: false,
                     }));
                 }
             }
+            SheetSetMsg::EditCallouts => self.edit_set_blocks(false),
+            SheetSetMsg::EditLabelBlock => self.edit_set_blocks(true),
             SheetSetMsg::SelectBlockBrowse => {
                 return Task::perform(
                     async {
@@ -1101,24 +1203,24 @@ impl OpenCADStudio {
             SheetSetMsg::SelectBlockPicked(None) => {}
             SheetSetMsg::SelectBlockPicked(Some(path)) => return self.select_block_file(path),
             SheetSetMsg::SelectBlockWhole(v) => {
-                let file = match self.sheet_set.dialog.as_ref() {
+                let file = match self.sheet_sets.sheet_set.dialog.as_ref() {
                     Some(SsDialog::SelectBlock(b)) => b.file.clone(),
                     _ => String::new(),
                 };
                 let preview = if v && !file.is_empty() { self.block_preview(&file, "") } else { None };
-                if let Some(SsDialog::SelectBlock(b)) = self.sheet_set.dialog.as_mut() {
+                if let Some(SsDialog::SelectBlock(b)) = self.sheet_sets.sheet_set.dialog.as_mut() {
                     b.whole = v;
                     b.preview = preview;
                 }
             }
             SheetSetMsg::SelectBlockCheck(k, v) => {
-                let picked = match self.sheet_set.dialog.as_ref() {
+                let picked = match self.sheet_sets.sheet_set.dialog.as_ref() {
                     Some(SsDialog::SelectBlock(b)) => b.names.get(k).map(|n| (b.file.clone(), n.0.clone())),
                     _ => None,
                 };
                 // The block just checked is previewed.
                 let preview = picked.and_then(|(file, name)| self.block_preview(&file, &name));
-                if let Some(SsDialog::SelectBlock(b)) = self.sheet_set.dialog.as_mut() {
+                if let Some(SsDialog::SelectBlock(b)) = self.sheet_sets.sheet_set.dialog.as_mut() {
                     if let Some(n) = b.names.get_mut(k) {
                         n.2 = v;
                     }
@@ -1126,7 +1228,7 @@ impl OpenCADStudio {
                 }
             }
             SheetSetMsg::ToggleDrawing(path) => {
-                if !self.sheet_set.open_drawings.remove(&ss::path_key(&path)) {
+                if !self.sheet_sets.sheet_set.open_drawings.remove(&ss::path_key(&path)) {
                     return self.on_sheet_set(SheetSetMsg::SeeViews(path));
                 }
             }
@@ -1134,14 +1236,14 @@ impl OpenCADStudio {
                 if let Err(task) = self.load_model_views(&path) {
                     return task;
                 }
-                self.sheet_set.open_drawings.insert(ss::path_key(&path));
+                self.sheet_sets.sheet_set.open_drawings.insert(ss::path_key(&path));
             }
             SheetSetMsg::PlaceOnSheet(path, view) => return self.start_place_view(path, view),
             SheetSetMsg::ViewReferenceRead(path, view, host, read) => {
                 return self.start_place_view_with(path, view, Some((host, read)), read_reference)
             }
             SheetSetMsg::ViewMenu(id, action) => {
-                self.sheet_set.submenu = None;
+                self.sheet_sets.sheet_set.submenu = None;
                 return self.view_menu(id, action);
             }
             // Browsers expose no folder picker.
@@ -1161,23 +1263,24 @@ impl OpenCADStudio {
                 )
             }
             SheetSetMsg::LocationPicked(Some(path)) => {
-                if let Some(db) = self.sheet_set.db_mut() {
+                if let Some(db) = self.sheet_sets.sheet_set.db_mut() {
                     db.add_resource(&path.to_string_lossy());
                 }
                 self.save_current_sheet_set();
             }
             SheetSetMsg::RemoveLocation(id) => {
-                if let Some(db) = self.sheet_set.db_mut() {
+                if let Some(db) = self.sheet_sets.sheet_set.db_mut() {
                     db.remove(&id);
                 }
                 self.save_current_sheet_set();
             }
-            SheetSetMsg::OpenDrawing(path) => return self.update(Message::OpenRecent(PathBuf::from(path))),
+            SheetSetMsg::OpenDrawing(path) => return self.update(Message::FileOpen(FileOpenMsg::OpenRecent(PathBuf::from(path)))),
             SheetSetMsg::Refresh => {
-                if let Some(path) = self.sheet_set.db().and_then(|db| db.path.clone()) {
-                    match read_set(&path) {
-                        Ok(db) => {
-                            if let Some(slot) = self.sheet_set.db_mut() {
+                if let Some(path) = self.sheet_sets.sheet_set.db().and_then(|db| db.path.clone()) {
+                    match self.read_set_or_ask(&path) {
+                        Ok(None) => {}
+                        Ok(Some(db)) => {
+                            if let Some(slot) = self.sheet_sets.sheet_set.db_mut() {
                                 *slot = db;
                             }
                             self.sheet_sets_changed();
@@ -1197,6 +1300,26 @@ impl OpenCADStudio {
             SheetSetMsg::FolderPicked(field, Some(path)) => return self.dialog_folder(field, path),
             SheetSetMsg::FolderPicked(_, None) => {}
             SheetSetMsg::TemplatePicked(Some(path)) => return self.properties_template(path),
+            // Page setup overrides file: a drawing template, not a folder.
+            #[cfg(not(target_arch = "wasm32"))]
+            SheetSetMsg::Browse(FieldId::Row(i))
+                if matches!(
+                    self.sheet_sets.sheet_set.dialog.as_ref(),
+                    Some(SsDialog::Properties(p)) if p.rows.get(i).is_some_and(|r| matches!(r.key, RowKey::File(_)))
+                ) =>
+            {
+                return Task::perform(
+                    async {
+                        crate::sys::file_dialog()
+                            .set_title(crate::t!("Select Template").as_ref())
+                            .add_filter(crate::t!("Drawing Template (*.dwt)").as_ref(), &["dwt", "DWT"])
+                            .pick_file()
+                            .await
+                            .map(|h| crate::sys::handle_path(&h))
+                    },
+                    move |p| Message::SheetSet(SheetSetMsg::FolderPicked(FieldId::Row(i), p)),
+                )
+            }
             #[cfg(not(target_arch = "wasm32"))]
             SheetSetMsg::Browse(field) => {
                 return Task::perform(
@@ -1224,15 +1347,15 @@ impl OpenCADStudio {
                     |p| Message::SheetSet(SheetSetMsg::TemplatePicked(p)),
                 )
             }
-            SheetSetMsg::Input(field, v) => self.dialog_input(field, v),
+            SheetSetMsg::Input(field, v) => self.sheet_sets.sheet_set.dialog_input(field, v),
             SheetSetMsg::Toggle(field, v) => {
-                let parent_folder = match self.sheet_set.dialog.as_ref() {
+                let parent_folder = match self.sheet_sets.sheet_set.dialog.as_ref() {
                     Some(SsDialog::Form(f)) if f.kind == FormKind::NewSubset => {
-                        self.sheet_set.sets.get(f.set).map(|db| sheet_folder_of(db, &f.component)).unwrap_or_default()
+                        self.sheet_sets.sheet_set.sets.get(f.set).map(|db| sheet_folder_of(db, &f.component)).unwrap_or_default()
                     }
                     _ => String::new(),
                 };
-                match (field, self.sheet_set.dialog.as_mut()) {
+                match (field, self.sheet_sets.sheet_set.dialog.as_mut()) {
                     (FieldId::Hierarchy, Some(SsDialog::Wizard(w))) => w.hierarchy = v,
                     (FieldId::Hierarchy, Some(SsDialog::Form(f))) => {
                         f.hierarchy = v;
@@ -1255,7 +1378,7 @@ impl OpenCADStudio {
                         if !f.rename[2] {
                             f.rename[3] = false;
                         }
-                        follow_rename(f);
+                        crate::ui::window::sheet_set::follow_rename(f);
                     }
                     (FieldId::CategoryBlock(k), Some(SsDialog::Category(c))) => {
                         if let Some(b) = c.blocks.get_mut(k) {
@@ -1270,24 +1393,11 @@ impl OpenCADStudio {
                     _ => {}
                 }
             }
-            SheetSetMsg::Choose(field, k) => match (field, self.sheet_set.dialog.as_mut()) {
-                (FieldId::Layout, Some(SsDialog::Template(t))) => t.layout = k,
-                (FieldId::CustomOwner, Some(SsDialog::Properties(p))) => {
-                    if let Some(a) = p.adding.as_mut() {
-                        a.2 = k == 1;
-                    }
-                }
-                (FieldId::Row(r), Some(SsDialog::Properties(p))) => {
-                    if let Some(row) = p.rows.get_mut(r) {
-                        row.value = if k == 0 { "Yes" } else { "No" }.into();
-                    }
-                }
-                _ => {}
-            },
-            SheetSetMsg::Wizard(w) => self.on_wizard(w),
+            SheetSetMsg::Choose(field, k) => self.sheet_sets.sheet_set.choose(field, k),
+            SheetSetMsg::Wizard(w) => self.sheet_sets.sheet_set.on_wizard(w),
             SheetSetMsg::WizardProperties => {
-                if let Some(SsDialog::Wizard(mut w)) = self.sheet_set.dialog.take() {
-                    sync_wizard_draft(&mut w);
+                if let Some(SsDialog::Wizard(mut w)) = self.sheet_sets.sheet_set.dialog.take() {
+                    crate::ui::window::sheet_set::sync_wizard_draft(&mut w);
                     let set = w.draft.sheet_set().id().to_string();
                     let mut p = build_properties(&w.draft, &set, None);
                     // The set is not written yet: show where it will be.
@@ -1301,11 +1411,11 @@ impl OpenCADStudio {
                         }
                     }
                     p.wizard = Some(Box::new(w));
-                    self.sheet_set.dialog = Some(SsDialog::Properties(p));
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::Properties(p));
                 }
             }
             SheetSetMsg::AddCustom => {
-                if let Some(SsDialog::Properties(p)) = self.sheet_set.dialog.as_mut() {
+                if let Some(SsDialog::Properties(p)) = self.sheet_sets.sheet_set.dialog.as_mut() {
                     let mut n = 1;
                     while p.custom.iter().any(|(name, _, _)| *name == format!("New Name ({n})")) {
                         n += 1;
@@ -1314,12 +1424,12 @@ impl OpenCADStudio {
                 }
             }
             SheetSetMsg::AddCustomCancel => {
-                if let Some(SsDialog::Properties(p)) = self.sheet_set.dialog.as_mut() {
+                if let Some(SsDialog::Properties(p)) = self.sheet_sets.sheet_set.dialog.as_mut() {
                     p.adding = None;
                 }
             }
             SheetSetMsg::AddCustomOk => {
-                if let Some(SsDialog::Properties(p)) = self.sheet_set.dialog.as_mut() {
+                if let Some(SsDialog::Properties(p)) = self.sheet_sets.sheet_set.dialog.as_mut() {
                     if let Some((name, value, sheet)) = p.adding.take() {
                         let name = name.trim().to_string();
                         if name.is_empty() {
@@ -1335,7 +1445,7 @@ impl OpenCADStudio {
                 }
             }
             SheetSetMsg::CustomValue(k, v) => {
-                if let Some(SsDialog::Properties(p)) = self.sheet_set.dialog.as_mut() {
+                if let Some(SsDialog::Properties(p)) = self.sheet_sets.sheet_set.dialog.as_mut() {
                     if let Some(c) = p.custom.get_mut(k) {
                         c.1 = v;
                     }
@@ -1353,26 +1463,32 @@ impl OpenCADStudio {
     /// Cancel / × of the sheet set dialogs: the Properties dialog opened from
     /// the wizard goes back to it.
     pub(in crate::app) fn close_sheet_set_dialog(&mut self) {
-        match self.sheet_set.dialog.take() {
+        match self.sheet_sets.sheet_set.dialog.take() {
             Some(SsDialog::BlockList(b)) => {
-                self.sheet_set.dialog = Some(SsDialog::Category(*b.category))
+                self.sheet_sets.sheet_set.dialog = Some(match b.properties {
+                    Some(p) => SsDialog::Properties(*p),
+                    None => SsDialog::Category(*b.category),
+                })
             }
             Some(SsDialog::SelectBlock(b)) => {
-                self.sheet_set.dialog = Some(SsDialog::BlockList(*b.list))
+                self.sheet_sets.sheet_set.dialog = Some(match (b.label, b.list.properties) {
+                    (true, Some(p)) => SsDialog::Properties(*p),
+                    (_, properties) => SsDialog::BlockList(BlockList { properties, ..*b.list }),
+                })
             }
             Some(SsDialog::Properties(p)) if p.wizard.is_some() => {
-                self.sheet_set.dialog = p.wizard.map(|w| SsDialog::Wizard(*w));
+                self.sheet_sets.sheet_set.dialog = p.wizard.map(|w| SsDialog::Wizard(*w));
             }
             _ => self.close_active_modal(),
         }
     }
 
     fn sheet_set_menu(&mut self, id: String, action: MenuAction) -> Task<Message> {
-        let Some(set) = self.sheet_set.current else {
+        let Some(set) = self.sheet_sets.sheet_set.current else {
             return Task::none();
         };
-        self.sheet_set.selected = Some(id.clone());
-        let Some(db) = self.sheet_set.db() else {
+        self.sheet_sets.sheet_set.selected = Some(id.clone());
+        let Some(db) = self.sheet_sets.sheet_set.db() else {
             return Task::none();
         };
         // On a sheet, New Sheet and Import work on the subset holding it.
@@ -1413,14 +1529,14 @@ impl OpenCADStudio {
                     } else {
                         Vec::new()
                     };
-                    self.sheet_set.dialog = Some(SsDialog::Template(TemplatePick {
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::Template(TemplatePick {
                         form,
                         file,
                         layouts,
                         layout: 0,
                     }));
                 } else {
-                    self.sheet_set.dialog = Some(SsDialog::Form(form));
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(form));
                 }
                 self.active_modal = Some(crate::app::ModalKind::SheetSet);
             }
@@ -1434,7 +1550,7 @@ impl OpenCADStudio {
                 }) {
                     n += 1;
                 }
-                self.sheet_set.dialog = Some(SsDialog::Form(Form {
+                self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(Form {
                     kind: FormKind::NewSubset,
                     set,
                     component: id.clone(),
@@ -1446,7 +1562,7 @@ impl OpenCADStudio {
                 self.active_modal = Some(crate::app::ModalKind::SheetSet);
             }
             MenuAction::ImportLayout => {
-                self.sheet_set_import_parent = Some(id);
+                self.sheet_sets.sheet_set_import_parent = Some(id);
                 return Task::perform(
                     async {
                         crate::sys::file_dialog()
@@ -1460,7 +1576,7 @@ impl OpenCADStudio {
                 );
             }
             MenuAction::Rename => {
-                self.sheet_set.dialog = Some(SsDialog::Form(rename_form(db, set, &id)));
+                self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(rename_form(db, set, &id)));
                 self.active_modal = Some(crate::app::ModalKind::SheetSet);
             }
             MenuAction::Remove => {
@@ -1473,28 +1589,28 @@ impl OpenCADStudio {
                         db.name()
                     )
                     .into_owned();
-                    self.sheet_set.dialog = Some(SsDialog::Confirm(set, id.clone(), question));
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::Confirm(set, id.clone(), question));
                     self.active_modal = Some(crate::app::ModalKind::SheetSet);
                 } else if db
                     .find(&id)
                     .is_some_and(|el| el.children.iter().all(|c| ComponentKind::of(c).is_none()))
                 {
-                    if let Some(db) = self.sheet_set.db_mut() {
+                    if let Some(db) = self.sheet_sets.sheet_set.db_mut() {
                         db.remove(&id);
                     }
-                    self.sheet_set.selected = None;
+                    self.sheet_sets.sheet_set.selected = None;
                     self.save_current_sheet_set();
                 }
             }
             MenuAction::Properties => {
                 let p = build_properties(db, &id, Some(set));
-                self.sheet_set.dialog = Some(SsDialog::Properties(p));
+                self.sheet_sets.sheet_set.dialog = Some(SsDialog::Properties(p));
                 self.active_modal = Some(crate::app::ModalKind::SheetSet);
             }
             MenuAction::Close => {
-                self.sheet_set.sets.remove(set);
-                self.sheet_set.current = (!self.sheet_set.sets.is_empty()).then_some(0);
-                self.sheet_set.selected = None;
+                self.sheet_sets.sheet_set.sets.remove(set);
+                self.sheet_sets.sheet_set.current = (!self.sheet_sets.sheet_set.sets.is_empty()).then_some(0);
+                self.sheet_sets.sheet_set.selected = None;
                 self.sheet_sets_changed();
             }
         }
@@ -1504,7 +1620,7 @@ impl OpenCADStudio {
     /// Open a sheet's drawing (or switch to it) at the sheet's layout.
     fn open_sheet(&mut self, id: &str) -> Task<Message> {
         let Some(reference) = self
-            .sheet_set
+            .sheet_sets.sheet_set
             .db()
             .and_then(|db| db.layout_reference(id, "Layout"))
         else {
@@ -1512,9 +1628,10 @@ impl OpenCADStudio {
         };
         let path = PathBuf::from(&reference.file_name);
         if let Some(k) = self.tab_showing(&path) {
+            self.refresh_open_sheet_fields(k);
             return Task::batch([
-                self.update(Message::TabSwitch(k)),
-                Task::done(Message::LayoutSwitch(reference.name)),
+                self.update(Message::Tab(TabMsg::Switch(k))),
+                Task::done(Message::Layout(LayoutMsg::Switch(reference.name))),
             ]);
         }
         if !path.exists() {
@@ -1522,59 +1639,109 @@ impl OpenCADStudio {
                 .push_error(crate::tf!("Sheet drawing not found: {}", path.display()).as_ref());
             return Task::none();
         }
-        self.sheet_set_pending_layout = Some((ss::path_key(&reference.file_name), reference.name));
-        self.update(Message::OpenRecent(path))
+        self.sheet_sets.sheet_set_pending_layout = Some((ss::path_key(&reference.file_name), reference.name));
+        self.update(Message::FileOpen(FileOpenMsg::OpenRecent(path)))
+    }
+
+    /// A sheet's fields show the open sets' current values: every way a
+    /// drawing is opened or brought forward runs this (#5026).
+    pub(in crate::app) fn refresh_open_sheet_fields(&mut self, i: usize) {
+        if !self.sheet_sets.sheet_set.sets.is_empty() && refresh_sheet_fields(&mut self.tabs[i].scene) {
+            self.tabs[i].dirty = true;
+        }
     }
 
     /// After a drawing opened: switch to the sheet layout that was asked for,
     /// and locate the sheet set the drawing names (SSLOCATE / SSMAUTOOPEN).
     pub(in crate::app) fn sheet_set_after_open(&mut self, i: usize) -> Task<Message> {
         let mut task = Task::none();
-        // A sheet's fields show its current values once it is open.
-        if !self.sheet_set.sets.is_empty() && refresh_sheet_fields(&mut self.tabs[i].scene) {
-            self.tabs[i].dirty = true;
-        }
+        self.refresh_open_sheet_fields(i);
         let path = self.tabs[i]
             .current_path
             .as_ref()
             .map(|p| p.to_string_lossy().to_string());
         if let (Some(path), Some((want, layout))) =
-            (path.as_ref(), self.sheet_set_pending_layout.as_ref())
+            (path.as_ref(), self.sheet_sets.sheet_set_pending_layout.as_ref())
         {
             if ss::path_key(path) == *want {
-                task = Task::done(Message::LayoutSwitch(layout.clone()));
-                self.sheet_set_pending_layout = None;
-                if let Some(view) = self.sheet_set.pending_view.take() {
+                task = Task::done(Message::Layout(LayoutMsg::Switch(layout.clone())));
+                self.sheet_sets.sheet_set_pending_layout = None;
+                if let Some(view) = self.sheet_sets.sheet_set.pending_view.take() {
                     task = task.chain(Task::done(Message::Command(format!("VIEW RESTORE {view}"))));
                 }
             }
         }
-        if self.sheet_set.settings.locate == 1 {
-            if let Some(data) = self.tabs[i].scene.document.sheet_set_data() {
-                let named = PathBuf::from(&data.sheet_set_file_name);
-                // A moved set is looked for next to the drawing.
-                let found = if named.exists() {
-                    Some(named)
-                } else {
-                    path.as_deref().and_then(|p| {
-                        let beside = Path::new(p).parent()?.join(named.file_name()?);
-                        beside.exists().then_some(beside)
-                    })
-                };
-                self.sheet_set.found = found
-                    .as_ref()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if let Some(found) = found {
-                    let show = self.sheet_set.settings.auto_open == 1;
-                    if let Err(e) = self.open_sheet_set(&found, show) {
-                        self.command_line
-                            .push_error(&format!("{}: {e}", found.display()));
-                    }
-                }
+        self.locate_sheet_set(i);
+        task
+    }
+
+    /// Opens the sheet set that the drawing names (SSLOCATE / SSMAUTOOPEN). It
+    /// waits while the set or its files are on a server that is not allowed.
+    pub(in crate::app) fn locate_sheet_set(&mut self, i: usize) {
+        if self.sheet_sets.sheet_set.settings.locate != 1
+            || self.tabs[i]
+                .scene
+                .session
+                .document
+                .sheet_set_data()
+                .is_none()
+        {
+            return;
+        }
+        let found = self.named_sheet_set(i);
+        self.sheet_sets.sheet_set.found = found
+            .as_ref()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !self.sheet_set_servers(i).is_empty() {
+            return;
+        }
+        if let Some(found) = found {
+            let show = self.sheet_sets.sheet_set.settings.auto_open == 1;
+            if let Err(e) = self.open_sheet_set(&found, show) {
+                self.command_line
+                    .push_error(&format!("{}: {e}", found.display()));
             }
         }
-        task
+    }
+
+    /// The sheet set file that the drawing names. A moved set is looked for
+    /// next to the drawing.
+    fn named_sheet_set(&self, i: usize) -> Option<PathBuf> {
+        let data = self.tabs[i].scene.session.document.sheet_set_data()?;
+        let named = PathBuf::from(&data.sheet_set_file_name);
+        if crate::servers::allowed(&data.sheet_set_file_name) && named.exists() {
+            return Some(named);
+        }
+        let beside = self.tabs[i]
+            .current_path
+            .as_deref()?
+            .parent()?
+            .join(named.file_name()?);
+        beside.exists().then_some(beside)
+    }
+
+    /// The servers that opening the drawing's sheet set needs and that are not
+    /// allowed: that of the set, and those of its sheets and folders.
+    pub(in crate::app) fn sheet_set_servers(&self, i: usize) -> Vec<String> {
+        if self.sheet_sets.sheet_set.settings.locate != 1 {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        if let Some(data) = self.tabs[i].scene.session.document.sheet_set_data() {
+            if !crate::servers::allowed(&data.sheet_set_file_name) {
+                found.extend(crate::servers::server_of(&data.sheet_set_file_name));
+            }
+        }
+        let set = self
+            .named_sheet_set(i)
+            .and_then(|path| read_set(&path.to_string_lossy()).ok());
+        if let Some(set) = set {
+            found.extend(servers_of_set(&set));
+        }
+        found.sort();
+        found.dedup();
+        found
     }
 
     /// Before a native save: a drawing that is a sheet of an open set records
@@ -1589,9 +1756,9 @@ impl OpenCADStudio {
         else {
             return;
         };
-        let layout = self.tabs[i].scene.current_layout.clone();
-        let layouts = paper_layouts(&self.tabs[i].scene.document);
-        for db in &self.sheet_set.sets {
+        let layout = self.tabs[i].scene.session.current_layout.clone();
+        let layouts = paper_layouts(&self.tabs[i].scene.session.document);
+        for db in &self.sheet_sets.sheet_set.sets {
             let wanted = (!layout.eq_ignore_ascii_case("Model")).then_some(layout.as_str());
             let Some(sheet) = db.sheet_for(&path, wanted) else {
                 continue;
@@ -1604,7 +1771,7 @@ impl OpenCADStudio {
                 .find(|(n, _)| n.eq_ignore_ascii_case(&reference.name))
                 .map(|(_, h)| h.to_lowercase())
                 .unwrap_or_else(|| reference.handle.to_lowercase());
-            let doc = &mut self.tabs[i].scene.document;
+            let doc = &mut self.tabs[i].scene.session.document;
             let previous = doc.sheet_set_data().unwrap_or_default();
             doc.set_sheet_set_data(&SheetSetData {
                 layout_handle: handle,
@@ -1619,83 +1786,18 @@ impl OpenCADStudio {
         }
     }
 
-    fn dialog_input(&mut self, field: FieldId, v: String) {
-        match self.sheet_set.dialog.as_mut() {
-            Some(SsDialog::Wizard(w)) => match field {
-                FieldId::Name => w.name = v,
-                FieldId::Description => w.description = v,
-                FieldId::Folder => w.folder = v,
-                _ => {}
-            },
-            Some(SsDialog::Properties(p)) => match field {
-                FieldId::Row(r) => {
-                    if let Some(row) = p.rows.get_mut(r) {
-                        row.value = v;
-                    }
-                }
-                FieldId::CustomName => {
-                    if let Some(a) = p.adding.as_mut() {
-                        a.0 = v;
-                    }
-                }
-                FieldId::CustomDefault => {
-                    if let Some(a) = p.adding.as_mut() {
-                        a.1 = v;
-                    }
-                }
-                _ => {}
-            },
-            Some(SsDialog::Category(c)) => {
-                if field == FieldId::Name {
-                    c.name = v;
-                }
-            }
-            Some(SsDialog::Confirm(..))
-            | Some(SsDialog::Template(_))
-            | Some(SsDialog::BlockList(_))
-            | Some(SsDialog::SelectBlock(_)) => {}
-            Some(SsDialog::Form(f)) => {
-                let file_follows = f.file_name == format!("{} {}", f.number, f.title).trim();
-                match field {
-                    FieldId::Number => f.number = v,
-                    FieldId::Title => {
-                        // A folder hierarchy follows the subset name.
-                        if f.kind == FormKind::NewSubset && f.hierarchy {
-                            if let Some(parent) = Path::new(&f.folder).parent() {
-                                f.folder = parent.join(v.trim()).to_string_lossy().to_string();
-                            }
-                        }
-                        f.title = v
-                    }
-                    FieldId::FileName => f.file_name = v,
-                    FieldId::Folder => f.folder = v,
-                    FieldId::LayoutName => f.layout_name = v,
-                    _ => {}
-                }
-                if f.kind == FormKind::Rename {
-                    follow_rename(f);
-                }
-                // The file name follows "Number Title" until edited.
-                if f.kind == FormKind::NewSheet && file_follows && field != FieldId::FileName {
-                    f.file_name = format!("{} {}", f.number, f.title).trim().to_string();
-                }
-            }
-            None => {}
-        }
-    }
-
     fn dialog_folder(&mut self, field: FieldId, path: PathBuf) -> Task<Message> {
         if field == FieldId::AddFolder {
             return self.wizard_add_folder(path);
         }
-        self.dialog_input(field, path.to_string_lossy().to_string());
+        self.sheet_sets.sheet_set.dialog_input(field, path.to_string_lossy().to_string());
         Task::none()
     }
 
     /// The wizard's Browse for existing drawings: the folder's drawings are
     /// read off the UI thread.
     fn wizard_add_folder(&mut self, path: PathBuf) -> Task<Message> {
-        let Some(SsDialog::Wizard(w)) = self.sheet_set.dialog.as_ref() else {
+        let Some(SsDialog::Wizard(w)) = self.sheet_sets.sheet_set.dialog.as_ref() else {
             return Task::none();
         };
         if w.folders.contains(&path.to_string_lossy().to_string()) {
@@ -1712,7 +1814,7 @@ impl OpenCADStudio {
     }
 
     fn folder_scanned(&mut self, path: PathBuf, found: Vec<FoundLayout>) {
-        let Some(SsDialog::Wizard(w)) = self.sheet_set.dialog.as_mut() else {
+        let Some(SsDialog::Wizard(w)) = self.sheet_sets.sheet_set.dialog.as_mut() else {
             return;
         };
         let folder = path.to_string_lossy().to_string();
@@ -1722,54 +1824,15 @@ impl OpenCADStudio {
         }
     }
 
-    fn on_wizard(&mut self, m: WizardMsg) {
-        let Some(SsDialog::Wizard(w)) = self.sheet_set.dialog.as_mut() else {
-            return;
-        };
-        match m {
-            WizardMsg::Step(s) => {
-                w.error = None;
-                if s > 1 && w.step <= 1 {
-                    if w.name.trim().is_empty() {
-                        w.error =
-                            Some(crate::t!("The sheet set name cannot be empty.").into_owned());
-                        return;
-                    }
-                    if !Path::new(&w.folder).is_dir() {
-                        w.error = Some(
-                            crate::t!("The folder for the sheet set data file does not exist.")
-                                .into_owned(),
-                        );
-                        return;
-                    }
-                }
-                w.step = if s == 2 && !w.existing { 3 } else { s };
-                sync_wizard_draft(w);
-            }
-            WizardMsg::Existing(on) => w.existing = on,
-            WizardMsg::LayoutOn(k, on) => {
-                if let Some(l) = w.layouts.get_mut(k) {
-                    l.on = on;
-                }
-            }
-            WizardMsg::RemoveFolder(k) => {
-                if k < w.folders.len() {
-                    let folder = w.folders.remove(k);
-                    w.layouts.retain(|l| l.folder != folder);
-                }
-            }
-        }
-    }
-
     /// The drawings picked for Import, read: a new Import dialog for the
     /// subset whose menu asked, or the open dialog's rows replaced.
     fn import_read(&mut self, new_form: bool, read: Vec<(PathBuf, ImportRead)>) {
-        let set = match self.sheet_set.dialog.as_ref() {
-            _ if new_form => self.sheet_set.current,
+        let set = match self.sheet_sets.sheet_set.dialog.as_ref() {
+            _ if new_form => self.sheet_sets.sheet_set.current,
             Some(SsDialog::Form(f)) => Some(f.set),
             _ => None,
         };
-        let Some(db) = set.and_then(|k| self.sheet_set.sets.get(k)) else {
+        let Some(db) = set.and_then(|k| self.sheet_sets.sheet_set.sets.get(k)) else {
             return;
         };
         let mut rows = Vec::new();
@@ -1786,20 +1849,20 @@ impl OpenCADStudio {
         }
         if !new_form {
             // The drawings picked replace the list.
-            if let Some(SsDialog::Form(f)) = self.sheet_set.dialog.as_mut() {
+            if let Some(SsDialog::Form(f)) = self.sheet_sets.sheet_set.dialog.as_mut() {
                 if !rows.is_empty() {
                     f.rows = rows;
                 }
             }
             return;
         }
-        let (Some(set), Some(parent)) = (set, self.sheet_set_import_parent.take()) else {
+        let (Some(set), Some(parent)) = (set, self.sheet_sets.sheet_set_import_parent.take()) else {
             return;
         };
         if failed {
             return;
         }
-        self.sheet_set.dialog = Some(SsDialog::Form(Form {
+        self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(Form {
             kind: FormKind::ImportLayout,
             set,
             component: parent,
@@ -1813,8 +1876,8 @@ impl OpenCADStudio {
     /// A form back in its dialog with error `e`; on the command line when
     /// another dialog opened while a worker wrote its drawing.
     fn form_error(&mut self, f: Form, e: String) -> Task<Message> {
-        if self.sheet_set.dialog.is_none() {
-            self.sheet_set.dialog = Some(SsDialog::Form(Form {
+        if self.sheet_sets.sheet_set.dialog.is_none() {
+            self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(Form {
                 error: Some(e),
                 ..f
             }));
@@ -1836,7 +1899,7 @@ impl OpenCADStudio {
         written: bool,
         writer: RenameWriter,
     ) -> Task<Message> {
-        let Some(db) = self.sheet_set.sets.get(f.set) else {
+        let Some(db) = self.sheet_sets.sheet_set.sets.get(f.set) else {
             return self.rename_done(f, step);
         };
         let old = db
@@ -1874,12 +1937,12 @@ impl OpenCADStudio {
                     self.push_undo_snapshot(k, "LAYOUT RENAME");
                     let scene = &mut self.tabs[k].scene;
                     scene.rename_layout(&old.name, &new_layout);
-                    if scene.current_layout == old.name {
+                    if scene.session.current_layout == old.name {
                         scene.set_current_layout(new_layout.clone());
                     }
-                    if let Some(mut link) = scene.document.sheet_set_data() {
+                    if let Some(mut link) = scene.session.document.sheet_set_data() {
                         link.layout_name = new_layout.clone();
-                        scene.document.set_sheet_set_data(&link);
+                        scene.session.document.set_sheet_set_data(&link);
                     }
                     self.tabs[k].dirty = true;
                 }
@@ -1887,7 +1950,7 @@ impl OpenCADStudio {
                 // this runs again when it is written.
                 None if !written => {
                     let path = PathBuf::from(&old.file_name);
-                    let (from, to, backup) = (old.name.clone(), new_layout, self.backup_on_save);
+                    let (from, to, backup) = (old.name.clone(), new_layout, self.prefs.backup_on_save);
                     let context = crate::t!("Rename & Renumber Sheet").into_owned();
                     return crate::app::update::background_task(
                         context.clone(),
@@ -1909,7 +1972,7 @@ impl OpenCADStudio {
                 return self.form_error(f, e.to_string());
             }
         }
-        let Some(db) = self.sheet_set.sets.get_mut(f.set) else {
+        let Some(db) = self.sheet_sets.sheet_set.sets.get_mut(f.set) else {
             return self.rename_done(f, step);
         };
         if let Some(el) = db.find_mut(&f.component) {
@@ -1932,11 +1995,11 @@ impl OpenCADStudio {
 
     /// Rename & Renumber < Previous / Next >: apply, then the neighbouring sheet.
     fn rename_step(&mut self, forward: bool) -> Task<Message> {
-        let Some(SsDialog::Form(f)) = self.sheet_set.dialog.take() else {
+        let Some(SsDialog::Form(f)) = self.sheet_sets.sheet_set.dialog.take() else {
             return Task::none();
         };
         if f.kind == FormKind::RenameView {
-            let Some(db) = self.sheet_set.sets.get_mut(f.set) else {
+            let Some(db) = self.sheet_sets.sheet_set.sets.get_mut(f.set) else {
                 return Task::none();
             };
             if let Some(el) = db.find_mut(&f.component) {
@@ -1960,10 +2023,10 @@ impl OpenCADStudio {
                 k.saturating_sub(1)
             };
             let form = ids.get(next).map(|id| view_form(db, f.set, id));
-            self.sheet_set.current = Some(f.set);
+            self.sheet_sets.sheet_set.current = Some(f.set);
             self.save_current_sheet_set();
             match form {
-                Some(form) => self.sheet_set.dialog = Some(SsDialog::Form(form)),
+                Some(form) => self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(form)),
                 None => self.close_active_modal(),
             }
             return Task::none();
@@ -1974,13 +2037,13 @@ impl OpenCADStudio {
     /// Rename & Renumber applied: OK (`step` `None`) closes the dialog;
     /// Previous / Next go to that sheet.
     fn rename_done(&mut self, f: Form, step: Option<bool>) -> Task<Message> {
-        self.sheet_set.current = Some(f.set);
+        self.sheet_sets.sheet_set.current = Some(f.set);
         self.save_current_sheet_set();
         let Some(forward) = step else {
             self.close_active_modal();
             return Task::none();
         };
-        let Some(db) = self.sheet_set.sets.get(f.set) else {
+        let Some(db) = self.sheet_sets.sheet_set.sets.get(f.set) else {
             return Task::none();
         };
         let ids: Vec<String> = db.sheets().iter().map(|s| s.id().to_string()).collect();
@@ -1996,17 +2059,69 @@ impl OpenCADStudio {
         };
         let mut form = rename_form(db, f.set, id);
         form.rename = f.rename;
-        follow_rename(&mut form);
-        self.sheet_set.selected = Some(id.clone());
-        self.sheet_set.dialog = Some(SsDialog::Form(form));
+        crate::ui::window::sheet_set::follow_rename(&mut form);
+        self.sheet_sets.sheet_set.selected = Some(id.clone());
+        self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(form));
         Task::none()
     }
 
     /// The View Category dialog for a new (`None`) or existing category.
     fn open_category(&mut self, id: Option<String>) {
-        let (Some(set), Some(db)) = (self.sheet_set.current, self.sheet_set.db()) else {
+        let Some(c) = self.sheet_sets.sheet_set.current.and_then(|set| self.category_for(set, id)) else {
             return;
         };
+        self.sheet_sets.sheet_set.dialog = Some(SsDialog::Category(c));
+        self.active_modal = Some(crate::app::ModalKind::SheetSet);
+    }
+
+    /// Sheet Set Properties' Callout blocks (List of Blocks) or Label block
+    /// for views (Select Block); both go back to the Properties dialog.
+    fn edit_set_blocks(&mut self, label: bool) {
+        let Some(SsDialog::Properties(p)) = self.sheet_sets.sheet_set.dialog.take() else {
+            return;
+        };
+        // The wizard's draft set has no index to read blocks through.
+        let c = p.set.and_then(|set| {
+            p.callouts
+                .as_deref()
+                .cloned()
+                .or_else(|| self.category_for(set, None))
+        });
+        let Some(c) = c else {
+            self.sheet_sets.sheet_set.dialog = Some(SsDialog::Properties(p));
+            return;
+        };
+        let blocks = if label {
+            Vec::new()
+        } else {
+            c.blocks.iter().map(|(id, l, _)| (id.clone(), l.clone())).collect()
+        };
+        let list = BlockList {
+            category: Box::new(c),
+            blocks,
+            selected: None,
+            preview: None,
+            properties: Some(Box::new(p)),
+        };
+        self.sheet_sets.sheet_set.dialog = Some(if label {
+            SsDialog::SelectBlock(SelectBlock {
+                list: Box::new(list),
+                file: String::new(),
+                whole: true,
+                names: Vec::new(),
+                preview: None,
+                error: None,
+                label: true,
+            })
+        } else {
+            SsDialog::BlockList(list)
+        });
+    }
+
+    /// A View Category dialog's content for category `id` of set `set`
+    /// (`None`: a new one, every callout block checked).
+    fn category_for(&self, set: usize, id: Option<String>) -> Option<Category> {
+        let db = self.sheet_sets.sheet_set.sets.get(set)?;
         let used = id.as_deref().map(|i| db.category_blocks(i));
         let blocks = db
             .callout_blocks()
@@ -2023,75 +2138,30 @@ impl OpenCADStudio {
             .and_then(|c| c.prop("Name"))
             .unwrap_or("")
             .to_string();
-        self.sheet_set.dialog = Some(SsDialog::Category(Category {
+        Some(Category {
             set,
             id,
             name,
             blocks,
             removed: Vec::new(),
             error: None,
-        }));
-        self.active_modal = Some(crate::app::ModalKind::SheetSet);
+        })
     }
 
     fn category_ok(&mut self, mut c: Category) {
         let name = c.name.trim().to_string();
         if name.is_empty() {
             c.error = Some(crate::t!("The category name cannot be empty.").into_owned());
-            self.sheet_set.dialog = Some(SsDialog::Category(c));
+            self.sheet_sets.sheet_set.dialog = Some(SsDialog::Category(c));
             return;
         }
         self.close_active_modal();
-        let Some(db) = self.sheet_set.sets.get_mut(c.set) else {
+        let Some(db) = self.sheet_sets.sheet_set.sets.get_mut(c.set) else {
             return;
         };
-        // Blocks deleted in List of Blocks leave the set and every category.
-        if !c.removed.is_empty() {
-            let cats: Vec<(String, String, Vec<String>)> = db
-                .view_categories()
-                .iter()
-                .map(|k| {
-                    (
-                        k.id().to_string(),
-                        k.prop("Name").unwrap_or("").to_string(),
-                        db.category_blocks(k.id()),
-                    )
-                })
-                .collect();
-            for (id, name, blocks) in cats {
-                let kept: Vec<String> = blocks
-                    .into_iter()
-                    .filter(|b| !c.removed.contains(b))
-                    .collect();
-                db.set_view_category(Some(&id), &name, &kept);
-            }
-            for id in &c.removed {
-                db.remove(id);
-            }
-        }
-        let mut used = Vec::new();
-        for (id, _, on) in &c.blocks {
-            let id = match id.strip_prefix("new:") {
-                Some(spec) => {
-                    let mut p = spec.splitn(3, '|');
-                    let (file, block, handle) = (
-                        p.next().unwrap_or(""),
-                        p.next().unwrap_or(""),
-                        p.next().unwrap_or(""),
-                    );
-                    match db.add_callout_block(file, block, handle) {
-                        Some(id) => id,
-                        None => continue,
-                    }
-                }
-                None => id.clone(),
-            };
-            if *on {
-                used.push(id);
-            }
-        }
+        let used = apply_block_list(db, &c);
         db.set_view_category(c.id.as_deref(), &name, &used);
-        self.sheet_set.current = Some(c.set);
+        self.sheet_sets.sheet_set.current = Some(c.set);
         self.save_current_sheet_set();
     }
 
@@ -2102,7 +2172,7 @@ impl OpenCADStudio {
         path: &str,
         then: SheetSetMsg,
     ) -> Result<std::sync::Arc<document::Document>, Task<Message>> {
-        if let Some(doc) = self.sheet_set.drawings.get(path) {
+        if let Some(doc) = self.sheet_sets.sheet_set.drawings.get(path) {
             return Ok(doc);
         }
         let path = path.to_string();
@@ -2120,17 +2190,17 @@ impl OpenCADStudio {
     /// drawing, cached by `file|name`; returns its key.
     fn block_preview(&mut self, file: &str, name: &str) -> Option<String> {
         let key = format!("{}|{}", ss::path_key(file), name);
-        if self.sheet_set.previews.contains_key(&key) {
+        if self.sheet_sets.sheet_set.previews.contains_key(&key) {
             return Some(key);
         }
         // The cached drawing is lent to a scene for tessellation, not copied.
-        let (modified, doc) = self.sheet_set.drawings.take(file)?;
+        let (modified, doc) = self.sheet_sets.sheet_set.drawings.take(file)?;
         let mut scene = crate::scene::Scene::new();
-        scene.document = std::sync::Arc::try_unwrap(doc).unwrap_or_else(|doc| (*doc).clone());
+        scene.session.document = std::sync::Arc::try_unwrap(doc).unwrap_or_else(|doc| (*doc).clone());
         let wires = if name.is_empty() {
-            let model = scene.document.header.model_space_block_handle;
+            let model = scene.session.document.header.model_space_block_handle;
             let entities: Vec<document::EntityType> = scene
-                .document
+                .session.document
                 .entities()
                 .filter(|e| e.common().owner_handle == model)
                 .filter(|e| {
@@ -2146,11 +2216,11 @@ impl OpenCADStudio {
         } else {
             scene.block_preview_wires(name)
         };
-        let doc = std::mem::take(&mut scene.document);
-        self.sheet_set
+        let doc = std::mem::take(&mut scene.session.document);
+        self.sheet_sets.sheet_set
             .drawings
             .insert(file, modified, std::sync::Arc::new(doc));
-        self.sheet_set.previews.insert(key.clone(), wires);
+        self.sheet_sets.sheet_set.previews.insert(key.clone(), wires);
         Some(key)
     }
 
@@ -2160,7 +2230,7 @@ impl OpenCADStudio {
             let mut p = spec.splitn(3, '|');
             return Some((p.next()?.to_string(), p.next()?.to_string()));
         }
-        let db = self.sheet_set.sets.get(set)?;
+        let db = self.sheet_sets.sheet_set.sets.get(set)?;
         let b = db.find(id)?;
         Some((db.resolve_file(b), b.prop("Name").unwrap_or("").to_string()))
     }
@@ -2169,7 +2239,7 @@ impl OpenCADStudio {
     /// `Err` reads the drawing first.
     fn load_model_views(&mut self, path: &str) -> Result<(), Task<Message>> {
         let key = ss::path_key(path);
-        if self.sheet_set.model_views.contains_key(&key) {
+        if self.sheet_sets.sheet_set.model_views.contains_key(&key) {
             return Ok(());
         }
         let doc = self.drawing_or_read(path, SheetSetMsg::SeeViews(path.to_string()))?;
@@ -2179,17 +2249,17 @@ impl OpenCADStudio {
             .filter(|v| !v.paper_space)
             .map(|v| v.name.clone())
             .collect();
-        self.sheet_set.model_views.insert(key, views);
+        self.sheet_sets.sheet_set.model_views.insert(key, views);
         Ok(())
     }
 
     /// The current set's sheet shown by the active tab at its current layout.
     fn current_sheet(&self) -> Option<(usize, String)> {
-        let set = self.sheet_set.current?;
-        let db = self.sheet_set.db()?;
+        let set = self.sheet_sets.sheet_set.current?;
+        let db = self.sheet_sets.sheet_set.db()?;
         let tab = &self.tabs[self.active_tab];
         let path = tab.current_path.as_ref()?.to_string_lossy().to_string();
-        let layout = tab.scene.current_layout.clone();
+        let layout = tab.scene.session.current_layout.clone();
         let sheet = db.sheet_for(&path, Some(&layout))?;
         sheet
             .named("Layout")
@@ -2212,7 +2282,7 @@ impl OpenCADStudio {
         } else {
             Vec::new()
         };
-        self.sheet_set.placing = Some(placing);
+        self.sheet_sets.sheet_set.placing = Some(placing);
         let command = SheetSetPlaceCommand {
             size,
             scale: 1.0,
@@ -2240,7 +2310,7 @@ impl OpenCADStudio {
     ) -> Task<Message> {
         if self.tabs[self.active_tab]
             .scene
-            .current_layout
+            .session.current_layout
             .eq_ignore_ascii_case("Model")
         {
             self.command_line.push_error(
@@ -2257,7 +2327,7 @@ impl OpenCADStudio {
             return Task::none();
         };
         let again = || SheetSetMsg::PlaceOnSheet(drawing.clone(), view.clone());
-        let label = self.sheet_set.db().and_then(|db| {
+        let label = self.sheet_sets.sheet_set.db().and_then(|db| {
             db.sheet_set()
                 .named("DefLabelBlk")
                 .map(|b| db.resolve_file(b))
@@ -2329,10 +2399,10 @@ impl OpenCADStudio {
 
     /// A sheet view's commands.
     fn view_menu(&mut self, id: String, action: ViewAction) -> Task<Message> {
-        let Some(set) = self.sheet_set.current else {
+        let Some(set) = self.sheet_sets.sheet_set.current else {
             return Task::none();
         };
-        let Some(db) = self.sheet_set.db() else {
+        let Some(db) = self.sheet_sets.sheet_set.db() else {
             return Task::none();
         };
         let Some(sheet) = db
@@ -2360,15 +2430,15 @@ impl OpenCADStudio {
                         "VIEW RESTORE {view_name}"
                     ))));
                 }
-                self.sheet_set.pending_view = Some(view_name);
+                self.sheet_sets.sheet_set.pending_view = Some(view_name);
                 return task;
             }
             ViewAction::Rename => {
-                self.sheet_set.dialog = Some(SsDialog::Form(view_form(db, set, &id)));
+                self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(view_form(db, set, &id)));
                 self.active_modal = Some(crate::app::ModalKind::SheetSet);
             }
             ViewAction::Category(category) => {
-                if let Some(db) = self.sheet_set.db_mut() {
+                if let Some(db) = self.sheet_sets.sheet_set.db_mut() {
                     if let Some(v) = db.find_mut(&id) {
                         let mut r = ss::object(
                             "AcSmObjectReference",
@@ -2384,7 +2454,7 @@ impl OpenCADStudio {
             ViewAction::Callout(_) | ViewAction::Label
                 if self.tabs[self.active_tab]
                     .scene
-                    .current_layout
+                    .session.current_layout
                     .eq_ignore_ascii_case("Model") =>
             {
                 self.command_line
@@ -2446,7 +2516,7 @@ impl OpenCADStudio {
         sheet: &str,
         set: usize,
     ) {
-        let Some(source) = self.sheet_set.drawings.get(file) else {
+        let Some(source) = self.sheet_sets.sheet_set.drawings.get(file) else {
             self.command_line
                 .push_error(crate::tf!("{}: cannot be read.", file).as_ref());
             return;
@@ -2459,7 +2529,7 @@ impl OpenCADStudio {
         self.merge_dependencies(i, &deps);
         for def in deps.blocks {
             let scene = &mut self.tabs[i].scene;
-            if scene.document.block_records.get(&def.name).is_none() {
+            if scene.session.document.block_records.get(&def.name).is_none() {
                 scene.define_block_raw(&def.name, def.base_point, def.entities);
             }
         }
@@ -2469,10 +2539,10 @@ impl OpenCADStudio {
             .map(|b| b.units)
             .filter(|u| *u != 0)
             .unwrap_or(source.header.insertion_units);
-        let host = self.tabs[i].scene.document.header.insertion_units;
+        let host = self.tabs[i].scene.session.document.header.insertion_units;
         let k = crate::app::properties::insert_unit_scale(host, units).unwrap_or(1.0);
         let mut insert = document::entities::Insert::new(name.to_string(), at).with_scale(k, k, k);
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let transform = crate::scene::render_graph::insert_transform(doc, &insert);
         let attdefs: Vec<document::entities::AttributeDefinition> = doc
             .block_records
@@ -2495,12 +2565,12 @@ impl OpenCADStudio {
         let handle = self.tabs[i]
             .scene
             .add_entity(document::EntityType::Insert(insert));
-        let Some(db) = self.sheet_set.sets.get(set) else {
+        let Some(db) = self.sheet_sets.sheet_set.sets.get(set) else {
             return;
         };
         let (view_prefix, sheet_prefix) = (component_prefix(db, view), component_prefix(db, sheet));
         crate::entities::field::attach_attribute_fields_mapped(
-            &mut self.tabs[i].scene.document,
+            &mut self.tabs[i].scene.session.document,
             handle,
             &|code: &str| {
                 code.replace("?View.", &view_prefix)
@@ -2516,7 +2586,7 @@ impl OpenCADStudio {
     /// named view, view label, sheet view record) or the block.
     fn place_at(&mut self, i: usize, x: f64, y: f64, scale: f64) {
         use document::types::Vector3;
-        let Some(placing) = self.sheet_set.placing.take() else {
+        let Some(placing) = self.sheet_sets.sheet_set.placing.take() else {
             return;
         };
         self.push_undo_snapshot(i, "Place on Sheet");
@@ -2538,7 +2608,7 @@ impl OpenCADStudio {
                 read,
             } => {
                 let Some(mv) = self
-                    .sheet_set
+                    .sheet_sets.sheet_set
                     .drawings
                     .get(&drawing)
                     .and_then(|d| model_view(&d, view.as_deref()))
@@ -2563,20 +2633,21 @@ impl OpenCADStudio {
                     &crate::modules::insert::xattach::path_to_block_name(&request.path),
                     read.map(|read| *read),
                 );
-                let model = scene.document.header.model_space_block_handle;
-                let inserted = scene.document.entities().any(|e| {
+                let model = scene.session.document.header.model_space_block_handle;
+                let inserted = scene.session.document.entities().any(|e| {
                     e.common().owner_handle == model && matches!(e, document::EntityType::Insert(ins) if ins.block_name.eq_ignore_ascii_case(&xref))
                 });
                 if !inserted {
-                    let saved = std::mem::replace(&mut scene.current_layout, "Model".to_string());
+                    let saved = std::mem::replace(&mut scene.session.current_layout, "Model".to_string());
                     scene.add_entity(document::EntityType::Insert(
                         document::entities::Insert::new(xref, Vector3::ZERO),
                     ));
-                    scene.current_layout = saved;
+                    scene.session.current_layout = saved;
                 }
                 // The viewport: lower-left corner at the point, the view at the scale.
                 let (w, h) = (mv.width * scale, mv.height * scale);
                 let mut vp = document::entities::Viewport::new();
+                ocs_model::entities::layout_sheet::show_ucs_icon_at_origin(&mut vp);
                 vp.center = Vector3::new(x + w / 2.0, y + h / 2.0, 0.0);
                 vp.width = w;
                 vp.height = h;
@@ -2592,18 +2663,18 @@ impl OpenCADStudio {
                 scene.add_entity(document::EntityType::Viewport(Box::new(vp)));
                 // A paper-space named view of the same name frames it.
                 let mut named = document::tables::View::new(title.as_str());
-                named.handle = scene.document.allocate_handle();
+                named.handle = scene.session.document.allocate_handle();
                 named.paper_space = true;
                 named.center = Vector3::new(x + w / 2.0, y + h / 2.0, 0.0);
                 named.width = w;
                 named.height = h;
                 named.direction = Vector3::new(0.0, 0.0, 1.0);
                 let view_handle = format!("{:X}", named.handle.value());
-                scene.document.views.add_or_replace(named);
+                scene.session.document.views.add_or_replace(named);
                 let file = host
                     .map(|p| ss::native_path(&p.to_string_lossy()))
                     .unwrap_or_default();
-                let Some(db) = self.sheet_set.sets.get_mut(set) else {
+                let Some(db) = self.sheet_sets.sheet_set.sets.get_mut(set) else {
                     return;
                 };
                 // The view joins the set's default (unnamed) category.
@@ -2631,7 +2702,7 @@ impl OpenCADStudio {
                     .named("DefLabelBlk")
                     .map(|b| (db.resolve_file(b), b.prop("Name").unwrap_or("").to_string()));
                 // The set is written first, so the label's fields find the new view.
-                self.sheet_set.current = Some(set);
+                self.sheet_sets.sheet_set.current = Some(set);
                 self.save_current_sheet_set();
                 if let Some((file, name)) = label {
                     self.insert_set_block(
@@ -2667,7 +2738,7 @@ impl OpenCADStudio {
         drop(doc);
         // The whole drawing is the first preview.
         let preview = self.block_preview(&file, "");
-        if let Some(SsDialog::SelectBlock(b)) = self.sheet_set.dialog.as_mut() {
+        if let Some(SsDialog::SelectBlock(b)) = self.sheet_sets.sheet_set.dialog.as_mut() {
             b.file = file;
             b.names = names;
             b.preview = preview;
@@ -2676,83 +2747,7 @@ impl OpenCADStudio {
         Task::none()
     }
 
-    /// Model Views: each location folder of the current set and its drawings.
-    pub(in crate::app) fn refresh_locations(&mut self) {
-        let Some(db) = self.sheet_set.db() else {
-            self.sheet_set.locations.clear();
-            return;
-        };
-        self.sheet_set.locations = db
-            .sheet_set()
-            .named("Resources")
-            .map(|r| {
-                r.children
-                    .iter()
-                    .map(|c| {
-                        let folder = db.resolve_file(c);
-                        let mut files: Vec<String> = std::fs::read_dir(&folder)
-                            .map(|d| {
-                                d.filter_map(|e| e.ok())
-                                    .map(|e| e.file_name().to_string_lossy().to_string())
-                                    .filter(|n| n.to_ascii_lowercase().ends_with(".dwg"))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        files.sort_by_key(|n| n.to_lowercase());
-                        (c.id().to_string(), folder, files)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
 
-    /// SSMSHEETSTATUS: a sheet whose drawing is missing, or open (its `.dwl`
-    /// lock file, or a tab of this application).
-    pub(in crate::app) fn refresh_sheet_status(&mut self) {
-        self.sheet_set.status_at = Some(iced::time::Instant::now());
-        self.sheet_set.status.clear();
-        if self.sheet_set.settings.sheet_status == 0 {
-            return;
-        }
-        let Some(db) = self.sheet_set.db() else {
-            return;
-        };
-        let folder = db
-            .path
-            .as_deref()
-            .and_then(|p| Path::new(p).parent().map(Path::to_path_buf));
-        let mut status = std::collections::HashMap::new();
-        for sheet in db.sheets() {
-            let Some(r) = db.layout_reference(sheet.id(), "Layout") else {
-                continue;
-            };
-            let path = Path::new(&r.file_name);
-            // The reference finds a sheet through its relative path: when that
-            // names no file the sheet is missing, even if the stored absolute
-            // path still exists.
-            let relative = sheet
-                .named("Layout")
-                .and_then(|l| l.prop("Relative_FileName"))
-                .zip(folder.as_deref());
-            let found = match relative {
-                Some((rel, folder)) => folder
-                    .join(rel.replace('\\', std::path::MAIN_SEPARATOR_STR))
-                    .exists(),
-                None => path.exists(),
-            };
-            let state = if !found {
-                Some(SheetStatus::Missing)
-            } else if path.with_extension("dwl").exists() {
-                Some(SheetStatus::Locked)
-            } else {
-                None
-            };
-            if let Some(st) = state {
-                status.insert(sheet.id().to_string(), st);
-            }
-        }
-        self.sheet_set.status = status;
-    }
 
     fn properties_template(&mut self, path: PathBuf) -> Task<Message> {
         let file = path.to_string_lossy().to_string();
@@ -2760,13 +2755,13 @@ impl OpenCADStudio {
             Ok(doc) => paper_layouts(&doc),
             Err(task) => return task,
         };
-        if let Some(SsDialog::Template(t)) = self.sheet_set.dialog.as_mut() {
+        if let Some(SsDialog::Template(t)) = self.sheet_sets.sheet_set.dialog.as_mut() {
             t.file = file;
             t.layouts = layouts.into_iter().map(|(n, _)| n).collect();
             t.layout = 0;
             return Task::none();
         }
-        let Some(SsDialog::Properties(p)) = self.sheet_set.dialog.as_mut() else {
+        let Some(SsDialog::Properties(p)) = self.sheet_sets.sheet_set.dialog.as_mut() else {
             return Task::none();
         };
         match layouts.first() {
@@ -2787,7 +2782,7 @@ impl OpenCADStudio {
     }
 
     fn sheet_set_dialog_ok(&mut self) -> Task<Message> {
-        match self.sheet_set.dialog.take() {
+        match self.sheet_sets.sheet_set.dialog.take() {
             Some(SsDialog::Wizard(w)) => self.finish_wizard(w),
             Some(SsDialog::Properties(p)) => {
                 self.apply_properties(p);
@@ -2796,11 +2791,11 @@ impl OpenCADStudio {
             Some(SsDialog::Form(f)) => self.form_ok(f),
             Some(SsDialog::Confirm(set, id, _)) => {
                 self.close_active_modal();
-                if let Some(db) = self.sheet_set.sets.get_mut(set) {
+                if let Some(db) = self.sheet_sets.sheet_set.sets.get_mut(set) {
                     db.remove(&id);
                 }
-                self.sheet_set.current = Some(set);
-                self.sheet_set.selected = None;
+                self.sheet_sets.sheet_set.current = Some(set);
+                self.sheet_sets.sheet_set.selected = None;
                 self.save_current_sheet_set();
                 Task::none()
             }
@@ -2810,15 +2805,17 @@ impl OpenCADStudio {
                     form.drawing = format!("{layout} ({})", t.file);
                     form.template = Some((t.file, layout.clone()));
                 }
-                self.sheet_set.dialog = Some(SsDialog::Form(form));
+                self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(form));
                 Task::none()
             }
             Some(SsDialog::Category(c)) => {
                 self.category_ok(c);
                 Task::none()
             }
-            // List of Blocks: the list goes back to the View Category dialog.
+            // List of Blocks: the list goes back to the View Category or
+            // Sheet Set Properties dialog.
             Some(SsDialog::BlockList(b)) => {
+                let properties = b.properties;
                 let mut c = *b.category;
                 for (id, _, _) in &c.blocks {
                     if !id.starts_with("new:") && !b.blocks.iter().any(|(k, _)| k == id) {
@@ -2837,17 +2834,50 @@ impl OpenCADStudio {
                         (id, label, on)
                     })
                     .collect();
-                self.sheet_set.dialog = Some(SsDialog::Category(c));
+                self.sheet_sets.sheet_set.dialog = Some(match properties {
+                    Some(mut p) => {
+                        let names = c.blocks.iter().map(|(_, label, _)| label.as_str());
+                        let value = names.collect::<Vec<_>>().join("; ");
+                        if let Some(r) = p.rows.iter_mut().find(|r| r.key == RowKey::Callouts) {
+                            r.value = value;
+                        }
+                        p.callouts = Some(Box::new(c));
+                        SsDialog::Properties(*p)
+                    }
+                    None => SsDialog::Category(c),
+                });
                 Task::none()
             }
             // Select Block: the whole drawing or its checked blocks join the list.
             Some(SsDialog::SelectBlock(mut b)) => {
                 if b.file.is_empty() {
                     b.error = Some(crate::t!("Enter the drawing file name.").into_owned());
-                    self.sheet_set.dialog = Some(SsDialog::SelectBlock(b));
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::SelectBlock(b));
                     return Task::none();
                 }
                 let file = ss::native_path(&b.file);
+                if b.label {
+                    let picked = if b.whole {
+                        let stem = Path::new(&file)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        Some((stem, String::new()))
+                    } else {
+                        b.names.iter().find(|n| n.2).map(|n| (n.0.clone(), n.1.clone()))
+                    };
+                    let (Some((name, handle)), Some(mut p)) = (picked, b.list.properties.clone()) else {
+                        b.error = Some(crate::t!("Select block").into_owned());
+                        self.sheet_sets.sheet_set.dialog = Some(SsDialog::SelectBlock(b));
+                        return Task::none();
+                    };
+                    if let Some(r) = p.rows.iter_mut().find(|r| r.key == RowKey::LabelBlock) {
+                        r.value = format!("{name} ({file})");
+                    }
+                    p.label_block = Some((file, name, handle));
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::Properties(*p));
+                    return Task::none();
+                }
                 let mut list = *b.list;
                 if b.whole {
                     let stem = Path::new(&file)
@@ -2864,7 +2894,7 @@ impl OpenCADStudio {
                         ));
                     }
                 }
-                self.sheet_set.dialog = Some(SsDialog::BlockList(list));
+                self.sheet_sets.sheet_set.dialog = Some(SsDialog::BlockList(list));
                 Task::none()
             }
             None => Task::none(),
@@ -2872,18 +2902,19 @@ impl OpenCADStudio {
     }
 
     fn finish_wizard(&mut self, mut w: Wizard) -> Task<Message> {
-        sync_wizard_draft(&mut w);
+        crate::ui::window::sheet_set::sync_wizard_draft(&mut w);
         let path = crate::ui::window::sheet_set::wizard_dst_path(&w);
+        crate::servers::allow_chosen(Path::new(&w.folder));
         if w.name.trim().is_empty() || !Path::new(&w.folder).is_dir() {
             w.error = Some(
                 crate::t!("The folder for the sheet set data file does not exist.").into_owned(),
             );
-            self.sheet_set.dialog = Some(SsDialog::Wizard(w));
+            self.sheet_sets.sheet_set.dialog = Some(SsDialog::Wizard(w));
             return Task::none();
         }
         if Path::new(&path).exists() {
             w.error = Some(crate::tf!("{} already exists.", path).into_owned());
-            self.sheet_set.dialog = Some(SsDialog::Wizard(w));
+            self.sheet_sets.sheet_set.dialog = Some(SsDialog::Wizard(w));
             return Task::none();
         }
         let mut db = w.draft.clone();
@@ -2939,7 +2970,7 @@ impl OpenCADStudio {
         }
         if let Err(e) = write_set(&mut db, &path) {
             w.error = Some(e);
-            self.sheet_set.dialog = Some(SsDialog::Wizard(w));
+            self.sheet_sets.sheet_set.dialog = Some(SsDialog::Wizard(w));
             return Task::none();
         }
         self.close_active_modal();
@@ -2956,20 +2987,20 @@ impl OpenCADStudio {
             let set = w.draft.sheet_set();
             w.name = set.prop("Name").unwrap_or("").to_string();
             w.description = set.prop("Desc").unwrap_or("").to_string();
-            self.sheet_set.dialog = Some(SsDialog::Wizard(*w));
+            self.sheet_sets.sheet_set.dialog = Some(SsDialog::Wizard(*w));
             return;
         }
         self.close_active_modal();
-        let Some(db) = p.set.and_then(|k| self.sheet_set.sets.get_mut(k)) else {
+        let Some(db) = p.set.and_then(|k| self.sheet_sets.sheet_set.sets.get_mut(k)) else {
             return;
         };
         write_properties(db, &p);
-        self.sheet_set.current = p.set;
+        self.sheet_sets.sheet_set.current = p.set;
         self.save_current_sheet_set();
     }
 
     fn form_ok(&mut self, mut f: Form) -> Task<Message> {
-        let Some(db) = self.sheet_set.sets.get_mut(f.set) else {
+        let Some(db) = self.sheet_sets.sheet_set.sets.get_mut(f.set) else {
             self.close_active_modal();
             return Task::none();
         };
@@ -2979,7 +3010,7 @@ impl OpenCADStudio {
                 let name = f.title.trim().to_string();
                 if name.is_empty() {
                     f.error = Some(crate::t!("The subset name cannot be empty.").into_owned());
-                    self.sheet_set.dialog = Some(SsDialog::Form(f));
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(f));
                     return Task::none();
                 }
                 let parent_folder = sheet_folder_of(db, &f.component);
@@ -2990,7 +3021,11 @@ impl OpenCADStudio {
                         let _ = std::fs::create_dir_all(&folder);
                         folder.to_string_lossy().to_string()
                     } else {
-                        f.folder.trim().to_string()
+                        let typed = f.folder.trim();
+                        if typed != parent_folder {
+                            crate::servers::allow_chosen(Path::new(typed));
+                        }
+                        typed.to_string()
                     };
                     if !folder.is_empty() {
                         db.set_file_reference(&sub, "NewSheetLocation", &folder);
@@ -3006,7 +3041,7 @@ impl OpenCADStudio {
                 let chosen: Vec<&ImportRow> = f.rows.iter().filter(|r| r.on && !r.taken).collect();
                 if chosen.is_empty() {
                     f.error = Some(crate::t!("The drawing has no layout to import.").into_owned());
-                    self.sheet_set.dialog = Some(SsDialog::Form(f));
+                    self.sheet_sets.sheet_set.dialog = Some(SsDialog::Form(f));
                     return Task::none();
                 }
                 for r in chosen {
@@ -3045,7 +3080,7 @@ impl OpenCADStudio {
             }
         }
         self.close_active_modal();
-        self.sheet_set.current = Some(f.set);
+        self.sheet_sets.sheet_set.current = Some(f.set);
         self.save_current_sheet_set();
         Task::none()
     }
@@ -3098,13 +3133,13 @@ impl OpenCADStudio {
                 handle: String::new(),
             }),
             None => self
-                .sheet_set
+                .sheet_sets.sheet_set
                 .sets
                 .get(f.set)
                 .and_then(|db| template_of(db, &f.component)),
         };
         f.number = f.number.trim().to_string();
-        let Some(db) = self.sheet_set.sets.get(f.set) else {
+        let Some(db) = self.sheet_sets.sheet_set.sets.get(f.set) else {
             return Task::none();
         };
         // The drawing is written first, on a worker: a failed save leaves no
@@ -3149,7 +3184,7 @@ impl OpenCADStudio {
             Err(e) => return self.form_error(f, e),
         };
         let title = f.title.trim().to_string();
-        let Some(db) = self.sheet_set.sets.get_mut(f.set) else {
+        let Some(db) = self.sheet_sets.sheet_set.sets.get_mut(f.set) else {
             return Task::none();
         };
         let Some(sheet) = db.add_sheet(&f.component, &f.number, &title, "") else {
@@ -3166,11 +3201,16 @@ impl OpenCADStudio {
         );
         if let Err(e) = write_set(db, &write.dst) {
             self.command_line.push_error(&format!("{}: {e}", write.dst));
+            if let Ok(Some(fresh)) = self.read_set_or_ask(&write.dst) {
+                if let Some(db) = self.sheet_sets.sheet_set.sets.get_mut(f.set) {
+                    *db = fresh;
+                }
+            }
         }
         // "Open in drawing editor" (off by default) opens the new sheet.
         self.close_active_modal();
-        self.sheet_set.current = Some(f.set);
-        self.sheet_set.selected = Some(sheet.clone());
+        self.sheet_sets.sheet_set.current = Some(f.set);
+        self.sheet_sets.sheet_set.selected = Some(sheet.clone());
         self.sheet_sets_changed();
         if f.open_after {
             return self.open_sheet(&sheet);
@@ -3197,12 +3237,6 @@ fn dirs_next_documents() -> String {
 }
 
 /// Copy the wizard's name and description into its draft set.
-fn sync_wizard_draft(w: &mut Wizard) {
-    let set = w.draft.sheet_set_mut();
-    set.set_prop("Name", w.name.trim());
-    set.set_prop("Desc", &w.description);
-}
-
 /// The Properties rows for component `id` of `db` (`set` = its index among
 /// the open sets; `None` for the wizard's draft).
 pub(in crate::app) fn build_properties(
@@ -3270,10 +3304,12 @@ pub(in crate::app) fn build_properties(
                 .named("DefLabelBlk")
                 .map(|r| format!("{} ({})", r.prop("Name").unwrap_or(""), db.resolve_file(r)))
                 .unwrap_or_default();
+            // The wizard's draft set has no index to read blocks through.
+            let blocks_key = |key| if set.is_some() { key } else { RowKey::ReadOnly };
             rows.push(row(
                 "Sheet Set",
                 "Label block for views",
-                RowKey::ReadOnly,
+                blocks_key(RowKey::LabelBlock),
                 label_block,
             ));
             let callouts = el
@@ -3289,13 +3325,13 @@ pub(in crate::app) fn build_properties(
             rows.push(row(
                 "Sheet Set",
                 "Callout blocks",
-                RowKey::ReadOnly,
+                blocks_key(RowKey::Callouts),
                 callouts,
             ));
             rows.push(row(
                 "Sheet Set",
                 "Page setup overrides file",
-                RowKey::ReadOnly,
+                RowKey::File("AltPageSetups"),
                 named_file("AltPageSetups"),
             ));
             for (label, name) in [
@@ -3427,9 +3463,80 @@ pub(in crate::app) fn build_properties(
         custom,
         adding: None,
         template: None,
+        callouts: None,
+        label_block: None,
         wizard: None,
         error: None,
     }
+}
+
+/// A List of Blocks edit: deleted blocks leave the set and every category,
+/// new ones join the set. Returns the ids of the checked blocks.
+fn apply_block_list(db: &mut SheetSetDatabase, c: &Category) -> Vec<String> {
+    if !c.removed.is_empty() {
+        let cats: Vec<(String, String, Vec<String>)> = db
+            .view_categories()
+            .iter()
+            .map(|k| {
+                (
+                    k.id().to_string(),
+                    k.prop("Name").unwrap_or("").to_string(),
+                    db.category_blocks(k.id()),
+                )
+            })
+            .collect();
+        for (id, name, blocks) in cats {
+            let kept: Vec<String> = blocks
+                .into_iter()
+                .filter(|b| !c.removed.contains(b))
+                .collect();
+            db.set_view_category(Some(&id), &name, &kept);
+        }
+        for id in &c.removed {
+            db.remove(id);
+        }
+    }
+    let mut used = Vec::new();
+    for (id, _, on) in &c.blocks {
+        let id = match id.strip_prefix("new:") {
+            Some(spec) => {
+                let mut p = spec.splitn(3, '|');
+                let (file, block, handle) = (
+                    p.next().unwrap_or(""),
+                    p.next().unwrap_or(""),
+                    p.next().unwrap_or(""),
+                );
+                match db.add_callout_block(file, block, handle) {
+                    Some(id) => id,
+                    None => continue,
+                }
+            }
+            None => id.clone(),
+        };
+        if *on {
+            used.push(id);
+        }
+    }
+    used
+}
+
+/// The label block for views (`DefLabelBlk`): a block record reference,
+/// stored like a callout block.
+fn set_label_block(db: &mut SheetSetDatabase, component: &str, file: &str, name: &str, handle: &str) {
+    if !db.set_file_reference(component, "DefLabelBlk", file) {
+        return;
+    }
+    let Some(r) = db.find_mut(component).and_then(|el| el.named_mut("DefLabelBlk")) else {
+        return;
+    };
+    r.name = "AcSmAcDbBlockRecordReference".into();
+    for (key, value) in r.attrs.iter_mut() {
+        if key == "clsid" {
+            *value = ss::CLSID_BLOCK_RECORD_REFERENCE.into();
+        }
+    }
+    r.set_prop("AcDbHandle", handle);
+    r.set_prop("Name", name);
 }
 
 /// Write a Properties dialog back into its component.
@@ -3441,8 +3548,14 @@ fn write_properties(db: &mut SheetSetDatabase, p: &Properties) {
                     el.set_prop(name, &r.value);
                 }
             }
-            RowKey::Folder(name) => {
-                db.set_file_reference(&p.component, name, r.value.trim());
+            RowKey::Folder(name) | RowKey::File(name) => {
+                let typed = r.value.trim();
+                // Only a changed value is the user's own choice: the others
+                // come from the file of the set.
+                if db.file_reference(&p.component, name).unwrap_or_default() != typed {
+                    crate::servers::allow_chosen(Path::new(typed));
+                }
+                db.set_file_reference(&p.component, name, typed);
             }
             RowKey::PromptTemplate => {
                 // The set keeps it as an int (1), a subset as a short (-1).
@@ -3464,8 +3577,14 @@ fn write_properties(db: &mut SheetSetDatabase, p: &Properties) {
                     }
                 }
             }
-            RowKey::Template | RowKey::ReadOnly => {}
+            RowKey::Template | RowKey::Callouts | RowKey::LabelBlock | RowKey::ReadOnly => {}
         }
+    }
+    if let Some(c) = &p.callouts {
+        apply_block_list(db, c);
+    }
+    if let Some((file, name, handle)) = &p.label_block {
+        set_label_block(db, &p.component, file, name, handle);
     }
     if let Some((file, name)) = &p.template {
         db.set_layout_reference(
@@ -3511,7 +3630,7 @@ fn write_properties(db: &mut SheetSetDatabase, p: &Properties) {
 /// as when the reference updates them) and redraw the hosts that changed;
 /// whether any did.
 fn refresh_sheet_fields(scene: &mut crate::scene::Scene) -> bool {
-    let changes: Vec<_> = crate::entities::field::refresh_sheet_set_fields(&mut scene.document)
+    let changes: Vec<_> = crate::entities::field::refresh_sheet_set_fields(&mut scene.session.document)
         .into_iter()
         .map(|h| (h, crate::scene::ChangeKind::Modified))
         .collect();
@@ -3585,14 +3704,14 @@ mod place_view_read_tests {
     fn reference_content(app: &OpenCADStudio) -> Option<usize> {
         let scene = &app.tabs[app.active_tab].scene;
         let record = scene
-            .document
+            .session.document
             .block_records
             .iter()
             .find(|r| r.flags.is_xref && r.name.eq_ignore_ascii_case("model"))?;
         let block = record.handle;
         Some(
             scene
-                .document
+                .session.document
                 .entities()
                 .filter(|e| e.common().owner_handle == block)
                 .filter(|e| {
@@ -3619,7 +3738,7 @@ mod place_view_read_tests {
         let (mut app, model) = sheet_and_model("worker");
         let task = app.on_sheet_set(SheetSetMsg::PlaceOnSheet(model.clone(), None));
         assert!(
-            app.sheet_set.placing.is_none(),
+            app.sheet_sets.sheet_set.placing.is_none(),
             "no point prompt during the read"
         );
         let message = OpenCADStudio::first_task_message(task);
@@ -3642,7 +3761,7 @@ mod place_view_read_tests {
             .unwrap();
         let _ = app.update(message);
         assert!(
-            app.sheet_set.placing.is_some(),
+            app.sheet_sets.sheet_set.placing.is_some(),
             "the point prompt after the read"
         );
         pick(&mut app);
@@ -3663,11 +3782,11 @@ mod place_view_read_tests {
         });
         let message = OpenCADStudio::first_task_message(task);
         assert!(
-            matches!(message, Message::BackgroundTaskFailed { .. }),
+            matches!(message, Message::Background(crate::ui::messages::BackgroundMsg::BackgroundTaskFailed { .. })),
             "{message:?}"
         );
         let _ = app.update(message);
-        assert!(app.sheet_set.placing.is_none(), "no point prompt");
+        assert!(app.sheet_sets.sheet_set.placing.is_none(), "no point prompt");
         assert_eq!(reference_content(&app), None, "no reference");
     }
 
@@ -3686,7 +3805,7 @@ mod place_view_read_tests {
             Box::new(stale),
         ));
         assert!(
-            app.sheet_set.placing.is_none(),
+            app.sheet_sets.sheet_set.placing.is_none(),
             "no point prompt with that read"
         );
         let message = OpenCADStudio::first_task_message(task);
@@ -3717,6 +3836,11 @@ mod place_view_read_tests {
         pick(&mut app);
         assert_eq!(reference_content(&app), Some(1));
         let _ = app.on_sheet_set(SheetSetMsg::PlaceOnSheet(model, None));
-        assert!(app.sheet_set.placing.is_some(), "the point prompt at once");
+        assert!(app.sheet_sets.sheet_set.placing.is_some(), "the point prompt at once");
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 300,
+    dispatch: |app, cmd, i| app.dispatch_sheet_set(cmd, i),
+});

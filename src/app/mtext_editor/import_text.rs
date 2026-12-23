@@ -30,17 +30,7 @@ pub(crate) fn system_charset() -> u8 {
     }
 }
 
-fn ansi_code_page() -> u32 {
-    #[cfg(windows)]
-    {
-        // SAFETY: GetACP takes no arguments and only reads the system setting.
-        unsafe { windows_sys::Win32::Globalization::GetACP() }
-    }
-    #[cfg(not(windows))]
-    {
-        1252
-    }
-}
+use crate::sys::ansi_code_page;
 
 /// The encoding of a Windows code page.
 fn code_page_encoding(page: u32) -> &'static encoding_rs::Encoding {
@@ -72,6 +62,16 @@ fn decode(bytes: &[u8]) -> String {
         .decode_without_bom_handling(bytes)
         .0
         .into_owned()
+}
+
+/// A script or other command file: UTF-8 when it is valid UTF-8 (or has a
+/// byte order mark), otherwise the system's ANSI code page, as files saved
+/// by Windows editors for other CAD programs are (#4712).
+pub(crate) fn decode_utf8_or_ansi(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.strip_prefix('\u{FEFF}').unwrap_or(text).to_string(),
+        Err(_) => decode(bytes),
+    }
 }
 
 /// Plain text as MTEXT source.

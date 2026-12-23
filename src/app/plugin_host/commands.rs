@@ -1,6 +1,7 @@
 // Script gating and command execution.
 
 use super::*;
+use crate::ui::command_line::CommandLineMsg;
 
 impl<'a> HostSession<'a> {
     pub fn run_command(
@@ -36,6 +37,7 @@ impl<'a> HostSession<'a> {
         let mtext_before = self.app.mtext_editor.is_some();
         let modal_before = self.app.active_modal.is_some();
         self.app.command_line.unconsumed.clear();
+        self.app.script_command_rejected = None;
         let task = match request {
             // API v13: `RunQuiet` is `Run` with the command-line echo
             // suppressed for the whole request (see `run_command`); errors
@@ -48,9 +50,9 @@ impl<'a> HostSession<'a> {
                 if active {
                     return Err("a command is already active; cancel it first".to_owned());
                 }
-                self.app.suppress_plugin_dispatch = true;
-                let task = self.app.run_command_line(&line);
-                self.app.suppress_plugin_dispatch = false;
+                self.app.plugin_ui.suppress_plugin_dispatch = true;
+                let task = self.app.run_script_command_line(&line, true, true);
+                self.app.plugin_ui.suppress_plugin_dispatch = false;
                 task
             }
             R::Start { name } => {
@@ -61,13 +63,13 @@ impl<'a> HostSession<'a> {
                 if active {
                     return Err("a command is already active; cancel it first".to_owned());
                 }
-                self.app.suppress_plugin_dispatch = true;
+                self.app.plugin_ui.suppress_plugin_dispatch = true;
                 let task = self.app.dispatch_command(name.trim());
-                self.app.suppress_plugin_dispatch = false;
+                self.app.plugin_ui.suppress_plugin_dispatch = false;
                 task
             }
             R::Cancel => {
-                let task = self.app.update(crate::app::Message::CommandEscape);
+                let task = self.app.update(crate::app::Message::CommandLine(CommandLineMsg::Escape));
                 self.app.drive_headless_task(task)?;
                 // Close what the command opened: an editor or a dialog would leave
                 // the interface waiting on a script that has moved on.
@@ -129,6 +131,9 @@ impl<'a> HostSession<'a> {
             }
         };
         self.app.drive_headless_task(task)?;
+        if let Some(err) = self.app.script_command_rejected.take() {
+            return Err(err);
+        }
         Ok(self.finish_command_step(
             before,
             error_revision,
@@ -229,22 +234,42 @@ impl<'a> HostSession<'a> {
         }
     }
 
-    /// Run a command string on the active tab's command line (AutoLISP style).
-    /// Supports AutoCAD-style `PAUSE` (and `\`) input queuing, explicit `ENTER` /
-    /// `RETURN` tokens, and `\n` trailing newline execution.
+    /// Run a command string on the active tab's command line (scripted style).
+    /// Supports `PAUSE` (and `\`) input queuing, explicit `ENTER` / `RETURN`
+    /// tokens, and `\n` trailing newline execution.
     pub fn execute_command(&mut self, cmd: &str) -> bool {
+        PluginRequest::new(self, false).execute_command_inner(cmd)
+    }
+
+    fn execute_command_inner(&mut self, cmd: &str) -> bool {
         let has_newline = cmd.ends_with('\n') || cmd.ends_with('\r');
         let trimmed = cmd.trim();
 
+        // `_AFTERPAUSE <line>`: a routine that ran a command up to a pause
+        // waits for the user's answer, then `line` resumes it (#5218). False
+        // when no pause waits: the routine goes on at once.
+        if let Some(line) = trimmed.strip_prefix("_AFTERPAUSE ") {
+            let tab = &mut self.app.tabs[self.tab];
+            if tab.pending_pause_tokens.is_none() || tab.active_cmd.is_none() {
+                return false;
+            }
+            tab.after_pause = Some(line.trim().to_string());
+            return true;
+        }
+
         // The same two guards `run_command` applies: this is the other route a
         // script reaches the command line by, so it cannot be the unguarded one.
-        // Cancelling stays allowed, as it does there.
+        // Cancelling stays allowed, as it does there. A running command takes
+        // the words as answers to its prompts and never starts another with
+        // them, so `(command "_close")` closes a PLINE rather than being read
+        // as the CLOSE command (#4542).
+        let answering = self.app.tabs[self.tab].active_cmd.is_some();
         let cancelling = trimmed.eq_ignore_ascii_case("ESC")
             || trimmed.eq_ignore_ascii_case("ESCAPE")
             || trimmed.eq_ignore_ascii_case("CANCEL");
         if !cancelling
             && (self.script_commands_allowed().is_err()
-                || self.script_command_allowed(trimmed).is_err())
+                || (!answering && self.script_command_allowed(trimmed).is_err()))
         {
             return false;
         }
@@ -268,8 +293,8 @@ impl<'a> HostSession<'a> {
             {
                 queue.push("ENTER".to_string());
             } else {
-                for part in trimmed.split_whitespace() {
-                    queue.push(part.to_string());
+                for part in crate::app::command_driver::quoted_words(trimmed) {
+                    queue.push(crate::app::command_driver::unquote(part).to_string());
                 }
                 if has_newline {
                     queue.push("ENTER".to_string());
@@ -298,24 +323,30 @@ impl<'a> HostSession<'a> {
         //    PAUSE included. Leaving that here rather than repeating it keeps a
         //    scripted line and a typed one on the same path.
         let tab = self.tab;
-        self.app.suppress_plugin_dispatch = true;
+        self.app.script_command_rejected = None;
+        self.app.plugin_ui.suppress_plugin_dispatch = true;
         let task = if self.app.tabs[tab].active_cmd.is_some() {
             // A running command owns these tokens: they answer its prompts.
-            let mut queue: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+            // A quoted word is one answer, spaces and all (#5220).
+            let mut queue: Vec<String> = crate::app::command_driver::quoted_words(trimmed)
+                .into_iter()
+                .map(|word| crate::app::command_driver::unquote(word).to_string())
+                .collect();
             if has_newline {
                 queue.push("ENTER".to_string());
             }
             self.app.tabs[tab].pending_pause_tokens = Some(queue);
             self.app.drain_pending_pause_tokens(tab)
         } else {
-            self.app.run_command_line_streaming(trimmed, has_newline)
+            self.app.run_script_command_line(trimmed, has_newline, true)
         };
         let _ = self.app.drive_headless_task(task);
-        self.app.suppress_plugin_dispatch = false;
+        self.app.plugin_ui.suppress_plugin_dispatch = false;
+        let rejected = self.app.script_command_rejected.take().is_some();
 
         self.app.refresh_layer_panel();
         self.publish_document_view();
-        true
+        !rejected
     }
 
     // ── XRecord objects (API v8, additive) ────────────────────────────────────

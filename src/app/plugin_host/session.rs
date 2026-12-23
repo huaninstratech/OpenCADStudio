@@ -1,6 +1,7 @@
 // Undo groups, dirty state, system variables and the output stream.
 
 use super::*;
+use crate::modules::draw::draw::hatch;
 
 impl<'a> HostSession<'a> {
     pub fn push_undo(&mut self, label: &str) {
@@ -13,7 +14,7 @@ impl<'a> HostSession<'a> {
         }
     }
 
-    fn undo_group_open(&self) -> bool {
+    pub(super) fn undo_group_open(&self) -> bool {
         self.app.tabs[self.tab]
             .history
             .pending
@@ -69,6 +70,24 @@ impl<'a> HostSession<'a> {
         }
     }
 
+    /// The tab's undo stack depth. The write ops read it around a request's
+    /// group: the history drops a group that closed without a change, so a
+    /// request whose items all applied but changed nothing answers
+    /// `undo_step: None` instead of naming a step that does not exist.
+    pub(crate) fn undo_stack_len(&self) -> usize {
+        self.app.tabs[self.tab].history.undo_stack.len()
+    }
+
+    /// Whether the open pending history on this tab holds changes against
+    /// the snapshot it took when it opened — the structure half of the
+    /// step-landing comparison, readable without consuming the scope's
+    /// entity before-images. A write request that joined the open group
+    /// asks this beside its entity probe: its answer names the group's step
+    /// when the group will land one.
+    pub(crate) fn op_pending_holds_changes(&mut self) -> bool {
+        self.app.pending_holds_changes(self.tab)
+    }
+
     pub fn set_dirty(&mut self) {
         self.app.tabs[self.tab].dirty = true;
     }
@@ -78,28 +97,97 @@ impl<'a> HostSession<'a> {
             "CLAYER" => Some(HostSettingValue::Text(
                 self.document().header.current_layer_name.clone(),
             )),
-            "SNAPANG" => Some(HostSettingValue::Number(self.app.snap_angle_deg as f64)),
+            "SNAPANG" => Some(HostSettingValue::Number(self.app.prefs.snap_angle_deg as f64)),
+            // What the next HATCH starts with (#5263); HPANG in degrees.
+            "HPNAME" => Some(HostSettingValue::Text(hatch::hpname())),
+            "HPSCALE" => Some(HostSettingValue::Number(hatch::hpscale())),
+            "HPANG" => Some(HostSettingValue::Number(hatch::hpang())),
             "CTAB" => Some(HostSettingValue::Text(
-                self.app.tabs[self.tab].scene.current_layout.clone(),
+                self.app.tabs[self.tab].scene.session.current_layout.clone(),
             )),
             "CTEXTSTYLE" => Some(HostSettingValue::Text(
                 self.document().header.current_text_style_name.clone(),
             )),
+            // The program a routine runs in, for routines that branch on it
+            // (#5223).
+            "PRODUCT" => Some(HostSettingValue::Text("OpenCAD Studio".to_string())),
+            "_VERNUM" => Some(HostSettingValue::Text(env!("CARGO_PKG_VERSION").to_string())),
+            "_PKSER" => Some(HostSettingValue::Text(String::new())),
+            // The drawing's file. A drawing never saved is in the Documents
+            // folder, where a first save offers to put it (#5223).
+            "DWGNAME" | "DWGPREFIX" | "DWGTITLED" => {
+                let path = self
+                    .document()
+                    .source_path
+                    .as_deref()
+                    .filter(|path| !path.is_empty())
+                    .map(std::path::Path::new);
+                Some(match name.to_ascii_uppercase().as_str() {
+                    "DWGTITLED" => HostSettingValue::Number(f64::from(u8::from(path.is_some()))),
+                    "DWGNAME" => HostSettingValue::Text(
+                        path.and_then(|path| path.file_name())
+                            .map(|file| file.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Drawing1.dwg".to_string()),
+                    ),
+                    _ => {
+                        let folder = match path {
+                            Some(path) => path.parent().map(std::path::Path::to_path_buf),
+                            None => crate::sys::documents_dir(),
+                        };
+                        let mut prefix = folder
+                            .map(|folder| folder.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if !prefix.is_empty() && !prefix.ends_with(['/', '\\']) {
+                            prefix.push(std::path::MAIN_SEPARATOR);
+                        }
+                        HostSettingValue::Text(prefix)
+                    }
+                })
+            }
             "CELTYPE" => Some(HostSettingValue::Text(
                 self.document().header.current_linetype_name.clone(),
             )),
+            "CANNOSCALE" => Some(HostSettingValue::Text(
+                self.document().header.current_annotation_scale.clone(),
+            )),
+            "CANNOSCALEVALUE" => Some(HostSettingValue::Number(
+                self.document().header.annotation_scale_value,
+            )),
+            "TILEMODE" => Some(HostSettingValue::Number(f64::from(u8::from(
+                self.app.tabs[self.tab].scene.session.current_layout == "Model",
+            )))),
+            // 1 is the paper of a layout; a viewport answers with its own
+            // number (the VIEWPORT's id), the Model tab with the tiled one
+            // that is current (2, 3, … in pane order) – as the CVPORT command.
+            "CVPORT" => Some(HostSettingValue::Number(f64::from(
+                self.app.tabs[self.tab].scene.current_viewport_number(),
+            ))),
+            // The current view: its height in drawing units, its centre, and
+            // the size of the drawing area in pixels (once it has been drawn).
+            "VIEWSIZE" => {
+                let camera = self.app.tabs[self.tab].scene.view_state.camera.borrow();
+                Some(HostSettingValue::Number(2.0 * f64::from(camera.ortho_size())))
+            }
+            "VIEWCTR" => {
+                let t = self.app.tabs[self.tab].scene.view_state.camera.borrow().target;
+                Some(HostSettingValue::Text(format!("{},{},{}", t.x, t.y, t.z)))
+            }
+            "SCREENSIZE" => {
+                let (w, h) = self.app.tabs[self.tab].scene.selection.borrow().view.vp_size;
+                (w > 0.0 && h > 0.0).then(|| HostSettingValue::Text(format!("{w},{h}")))
+            }
             // Every numeric and point variable `getvar` reads; a point comes
             // as "x,y,z".
             other => {
                 let read = crate::app::quick_calc::sysvars(&self.app.tabs[self.tab]);
                 match (read.0)(&other.to_ascii_lowercase())? {
-                    crate::app::calc::SysVar::Number(value) => {
+                    crate::calc::SysVar::Number(value) => {
                         Some(HostSettingValue::Number(value))
                     }
-                    crate::app::calc::SysVar::Point(p) => {
+                    crate::calc::SysVar::Point(p) => {
                         Some(HostSettingValue::Text(format!("{},{},{}", p.x, p.y, p.z)))
                     }
-                    crate::app::calc::SysVar::Text => None,
+                    crate::calc::SysVar::Text => None,
                 }
             }
         }
@@ -116,13 +204,25 @@ impl<'a> HostSession<'a> {
                 Ok(HostSettingValue::Text(layer))
             }
             ("SNAPANG", HostSettingValue::Number(angle)) if (angle as f32).is_finite() => {
-                self.app.snap_angle_deg = (angle as f32).rem_euclid(360.0);
-                Ok(HostSettingValue::Number(self.app.snap_angle_deg as f64))
+                self.app.prefs.snap_angle_deg = (angle as f32).rem_euclid(360.0);
+                Ok(HostSettingValue::Number(self.app.prefs.snap_angle_deg as f64))
             }
             ("SNAPANG", HostSettingValue::Number(_)) => {
                 Err("SNAPANG: finite number required".to_owned())
             }
-            ("CLAYER", _) | ("SNAPANG", _) => {
+            ("HPNAME", HostSettingValue::Text(pattern)) => {
+                let pattern = hatch::hpname_value(&pattern)
+                    .ok_or_else(|| format!("HPNAME: no hatch pattern named {pattern:?}"))?;
+                hatch::set_hpname(&pattern);
+                Ok(HostSettingValue::Text(pattern))
+            }
+            ("HPSCALE", HostSettingValue::Number(scale)) => hatch::set_hpscale(scale)
+                .then(|| HostSettingValue::Number(hatch::hpscale()))
+                .ok_or_else(|| "HPSCALE: positive number required".to_owned()),
+            ("HPANG", HostSettingValue::Number(angle)) => hatch::set_hpang(angle)
+                .then(|| HostSettingValue::Number(hatch::hpang()))
+                .ok_or_else(|| "HPANG: finite number required".to_owned()),
+            ("CLAYER", _) | ("SNAPANG", _) | ("HPNAME", _) | ("HPSCALE", _) | ("HPANG", _) => {
                 Err(format!("{}: wrong value type", name.to_ascii_uppercase()))
             }
             _ => Err(format!("unsupported system variable {name:?}")),

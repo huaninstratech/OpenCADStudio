@@ -2,6 +2,7 @@ use super::*;
 
 use super::*;
 use crate::app::{HoverDwell, OpenCADStudio, HOVER_DWELL_MS};
+use crate::command::result::DocumentEdit;
 
 fn mtext_size_fixture(rotation: f64) -> (OpenCADStudio, Handle) {
     let mut app = OpenCADStudio::new_for_test();
@@ -10,8 +11,8 @@ fn mtext_size_fixture(rotation: f64) -> (OpenCADStudio, Handle) {
     app.snapper.snap_enabled = false;
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
     let mut text = document::entities::MText::with_value(
         "asd asd asd asd",
@@ -25,14 +26,14 @@ fn mtext_size_fixture(rotation: f64) -> (OpenCADStudio, Handle) {
     let handle = app.tabs[i]
         .scene
         .add_entity(document::EntityType::MText(Box::new(text)));
-    app.tabs[i].scene.selected.insert(handle);
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
     app.refresh_selected_grips();
     (app, handle)
 }
 
 fn mtext_size_value(app: &OpenCADStudio, handle: Handle) -> &document::entities::MText {
     let Some(document::EntityType::MText(text)) =
-        app.tabs[app.active_tab].scene.document.get_entity(handle)
+        app.tabs[app.active_tab].scene.session.document.get_entity(handle)
     else {
         panic!("expected MTEXT")
     };
@@ -50,7 +51,7 @@ fn drag_mtext_size(app: &mut OpenCADStudio, id: usize, points: &[glam::DVec3]) {
         .clone();
     let cursor = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(grip.world, bounds)
         .unwrap();
@@ -64,7 +65,7 @@ fn drag_mtext_size(app: &mut OpenCADStudio, id: usize, points: &[glam::DVec3]) {
     for point in points {
         let cursor = app.tabs[i]
             .scene
-            .camera
+            .view_state.camera
             .borrow()
             .project(*point, bounds)
             .unwrap();
@@ -82,7 +83,7 @@ fn mtext_size_width_drag_rewraps_and_undo_restores() {
         let before = mtext_size_value(&app, handle).clone();
         let line_count = crate::entities::mtext::layout_of(
             &before,
-            &app.tabs[app.active_tab].scene.document,
+            &app.tabs[app.active_tab].scene.session.document,
             false,
         )
         .line_count;
@@ -107,7 +108,7 @@ fn mtext_size_width_drag_rewraps_and_undo_restores() {
         assert!(
             crate::entities::mtext::layout_of(
                 text,
-                &app.tabs[app.active_tab].scene.document,
+                &app.tabs[app.active_tab].scene.session.document,
                 false,
             )
             .line_count
@@ -189,9 +190,9 @@ fn lower_endpoint_drag_previews_connected_tangent_profile_and_keeps_top_fixed() 
     app.snapper.snap_enabled = false;
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
-    app.constraint_solve_mode = true;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
+    app.prefs.constraint_solve_mode = true;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
     let scene = &mut app.tabs[i].scene;
     let [outer, inner, upper, lower] = [
@@ -270,7 +271,7 @@ fn lower_endpoint_drag_previews_connected_tangent_profile_and_keeps_top_fixed() 
         handles.map(|handle| {
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(handle)
                 .unwrap()
                 .clone()
@@ -286,7 +287,7 @@ fn lower_endpoint_drag_previews_connected_tangent_profile_and_keeps_top_fixed() 
         panic!("arc")
     };
     let radius = original_arc.radius;
-    app.tabs[i].scene.selected.insert(inner);
+    app.tabs[i].scene.session.selection_set.selected.insert(inner);
     app.refresh_selected_grips();
     app.tabs[i].active_grip = Some(GripEdit::single(
         inner,
@@ -342,7 +343,7 @@ fn lower_endpoint_drag_previews_connected_tangent_profile_and_keeps_top_fixed() 
         let target = [lower_endpoint.x + offset[0], lower_endpoint.y + offset[1]];
         let cursor = app.tabs[i]
             .scene
-            .camera
+            .view_state.camera
             .borrow()
             .project(
                 glam::DVec3::new(target[0], target[1], 0.0),
@@ -351,7 +352,7 @@ fn lower_endpoint_drag_previews_connected_tangent_profile_and_keeps_top_fixed() 
             .unwrap();
         let _ = app.on_viewport_move(Point::new(cursor.x, cursor.y));
         check_profile(&app);
-        let EntityType::Line(line) = app.tabs[i].scene.document.get_entity(inner).unwrap() else {
+        let EntityType::Line(line) = app.tabs[i].scene.session.document.get_entity(inner).unwrap() else {
             panic!("line")
         };
         assert!((line.start - Vector3::new(target[0], target[1], 0.0)).length() < 1e-5);
@@ -359,7 +360,7 @@ fn lower_endpoint_drag_previews_connected_tangent_profile_and_keeps_top_fixed() 
             assert!(
                 app.tabs[i]
                     .scene
-                    .preview_wires
+                    .previews.preview_wires
                     .iter()
                     .any(|wire| wire.name == handle.value().to_string() && wire.color[3] > 0.9),
                 "connected entity {handle:?} missing from preview"
@@ -391,8 +392,8 @@ fn grip_moves_keep_perpendicular_constraints_live_and_undoable() {
     app.snapper.snap_enabled = false;
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
     let a = app.tabs[i]
         .scene
@@ -406,15 +407,15 @@ fn grip_moves_keep_perpendicular_constraints_live_and_undoable() {
             Vector3::new(15.0, -10.0, 0.0),
             Vector3::new(15.0, 10.0, 0.0),
         )));
-    let _ = app.apply_cmd_result(crate::command::CmdResult::AddParametricConstraint {
+    let _ = app.apply_cmd_result(crate::command::CmdResult::Edit(DocumentEdit::AddParametricConstraint {
         kind: ConstraintKind::Perpendicular,
         refs: vec![ParametricRef::whole(a), ParametricRef::whole(b)],
         driving_param: None,
         label: "Perpendicular constraint",
-    });
+    }));
     let geometry = |app: &OpenCADStudio| {
         [a, b].map(
-            |handle| match app.tabs[i].scene.document.get_entity(handle).unwrap() {
+            |handle| match app.tabs[i].scene.session.document.get_entity(handle).unwrap() {
                 EntityType::Line(line) => [line.start, line.end],
                 _ => panic!("expected line"),
             },
@@ -471,9 +472,9 @@ fn constrained_rectangle_grips_distinguish_perpendicular_corner_and_free_ends() 
     app.snapper.snap_enabled = false;
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
-    app.constraint_solve_mode = true;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
+    app.prefs.constraint_solve_mode = true;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
     let mut rectangle = LwPolyline::from_points(vec![
         Vector2::new(0.0, 0.0),
@@ -527,7 +528,7 @@ fn constrained_rectangle_grips_distinguish_perpendicular_corner_and_free_ends() 
     };
     let vertices = |app: &OpenCADStudio| {
         let EntityType::LwPolyline(polyline) =
-            app.tabs[i].scene.document.get_entity(handle).unwrap()
+            app.tabs[i].scene.session.document.get_entity(handle).unwrap()
         else {
             panic!("expected polyline")
         };
@@ -558,7 +559,7 @@ fn constrained_rectangle_grips_distinguish_perpendicular_corner_and_free_ends() 
             let target = origin + glam::DVec3::new(offset[0], offset[1], 0.0);
             let cursor = app.tabs[i]
                 .scene
-                .camera
+                .view_state.camera
                 .borrow()
                 .project(
                     target,
@@ -632,9 +633,9 @@ fn axis_constrained_line_grip_changes_length_and_translates_normal_to_axis() {
         app.snapper.snap_enabled = false;
         app.snapper.grid_snap_on = false;
         app.snapper.otrack_enabled = false;
-        app.ortho_mode = false;
-        app.polar_mode = false;
-        app.constraint_solve_mode = true;
+        app.drafting_settings.ortho_mode = false;
+        app.prefs.polar = false;
+        app.prefs.constraint_solve_mode = true;
         app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
         let end = if vertical {
             Vector3::new(0.0, 4.0, 0.0)
@@ -663,7 +664,7 @@ fn axis_constrained_line_grip_changes_length_and_translates_normal_to_axis() {
         ] {
             let cursor = app.tabs[i]
                 .scene
-                .camera
+                .view_state.camera
                 .borrow()
                 .project(
                     target,
@@ -671,7 +672,7 @@ fn axis_constrained_line_grip_changes_length_and_translates_normal_to_axis() {
                 )
                 .unwrap();
             let _ = app.on_viewport_move(Point::new(cursor.x, cursor.y));
-            let EntityType::Line(line) = app.tabs[i].scene.document.get_entity(handle).unwrap()
+            let EntityType::Line(line) = app.tabs[i].scene.session.document.get_entity(handle).unwrap()
             else {
                 panic!("line")
             };
@@ -697,7 +698,7 @@ fn a_point_step_takes_the_point_where_the_button_went_down() {
     let cursor = |app: &OpenCADStudio, x: f64, y: f64| {
         let at = app.tabs[i]
             .scene
-            .camera
+            .view_state.camera
             .borrow()
             .project(glam::DVec3::new(x, y, 0.0), bounds);
         let at = at.unwrap();
@@ -715,7 +716,7 @@ fn a_point_step_takes_the_point_where_the_button_went_down() {
     let _ = app.feed_command(crate::command::StepInput::Enter);
     let lines: Vec<_> = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter_map(|entity| match entity {
             EntityType::Line(line) => Some(line.clone()),
@@ -753,7 +754,7 @@ fn xline_direction_grip_drag_changes_direction() {
             Vector3::new(100.0, 50.0, 0.0),
             Vector3::new(0.0, 1.0, 0.0),
         )));
-    app.tabs[i].scene.selected.insert(handle);
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
     app.refresh_selected_grips();
     assert_eq!(app.tabs[i].selected_grips.len(), 2);
     // Press on grip 1 (direction handle) and drag it to point along +X.
@@ -761,7 +762,7 @@ fn xline_direction_grip_drag_changes_direction() {
     let g1world = app.tabs[i].selected_grips[1].world;
     let g1cursor = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(g1world, bounds)
         .unwrap();
@@ -776,12 +777,12 @@ fn xline_direction_grip_drag_changes_direction() {
     let dir_target = glam::DVec3::new(200.0, 50.0, 0.0);
     let dir_cursor = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(dir_target, bounds)
         .unwrap();
     let _ = app.on_viewport_move(iced::Point::new(dir_cursor.x, dir_cursor.y));
-    let EntityType::XLine(moved) = app.tabs[i].scene.document.get_entity(handle).unwrap() else {
+    let EntityType::XLine(moved) = app.tabs[i].scene.session.document.get_entity(handle).unwrap() else {
         panic!("expected xline")
     };
     assert!(
@@ -806,13 +807,13 @@ fn constraint_glyph_tooltip_appears_after_hover_dwell() {
             Vector3::new(-1.0, 0.0, 0.0),
             Vector3::new(1.0, 0.0, 0.0),
         )));
-    app.constraint_bar_display = 3;
-    let _ = app.apply_cmd_result(crate::command::CmdResult::AddParametricConstraint {
+    app.prefs.constraint_bar_display = 3;
+    let _ = app.apply_cmd_result(crate::command::CmdResult::Edit(DocumentEdit::AddParametricConstraint {
         kind: ConstraintKind::Horizontal,
         refs: vec![ParametricRef::whole(handle)],
         driving_param: None,
         label: "Horizontal constraint",
-    });
+    }));
     let anchor = app.tabs[i].scene.constraint_glyph_placements_screen(
         ParametricScope::ModelSpace,
         (800.0, 600.0),
@@ -833,13 +834,13 @@ fn constraint_glyph_tooltip_appears_after_hover_dwell() {
         .expect("projected constraint glyph should be hit-testable");
 
     let _ = app.on_viewport_move(point);
-    assert_eq!(app.constraint_glyph_tooltip, None);
-    app.hover_dwell.as_mut().unwrap().last_move_at =
+    assert_eq!(app.constraint_ui.constraint_glyph_tooltip, None);
+    app.pointer_pulses.hover_dwell.as_mut().unwrap().last_move_at =
         Instant::now() - std::time::Duration::from_millis(crate::app::HOVER_DWELL_MS as u64 + 1);
     let _ = app.on_hover_dwell_tick();
 
     assert_eq!(
-        app.constraint_glyph_tooltip,
+        app.constraint_ui.constraint_glyph_tooltip,
         Some(ConstraintKind::Horizontal)
     );
 }
@@ -857,9 +858,9 @@ fn hyperlink_click_respects_existing_pointer_owners() {
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
-        app.show_ucs_icon = false;
+        app.prefs.show_ucs_icon = false;
         // Keep the browser-opening window task deferred during this test.
-        app.main_window = Some(iced::window::Id::unique());
+        app.windows.main_window = Some(iced::window::Id::unique());
         let mut line =
             Line::from_points(Vector3::new(-10.0, 0.0, 0.0), Vector3::new(10.0, 0.0, 0.0));
         let mut record = ExtendedDataRecord::new("PE_URL");
@@ -870,7 +871,7 @@ fn hyperlink_click_respects_existing_pointer_owners() {
         let _ = app.run_command_line("ZOOM EXTENTS");
         app.tabs[i].scene.selection.borrow_mut().input.last_move_pos =
             Some(Point::new(400.0, 300.0));
-        app.ctrl_down = mode != "plain";
+        app.keys.ctrl_down = mode != "plain";
         match mode {
             "pan" => app.tabs[i].pan_mode = true,
             "orbit" => app.tabs[i].orbit_mode = true,
@@ -909,22 +910,22 @@ fn rollover_hits(preview: u8) -> bool {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
     let i = app.active_tab;
-    app.model_space.selection_preview = preview;
+    app.theme.model_space.selection_preview = preview;
     let _ = app.run_command_line("LINE 0,0 10,10");
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
     let _ = app.run_command_line("ZOOM EXTENTS");
 
     // The pick only runs once the cursor has been still for the dwell
     // window, so the arming timestamp is backdated past it.
-    app.hover_dwell = Some(HoverDwell {
+    app.pointer_pulses.hover_dwell = Some(HoverDwell {
         last_move_at: Instant::now() - std::time::Duration::from_millis(HOVER_DWELL_MS as u64 * 2),
         point: iced::Point::new(400.0, 300.0),
         tile_size: (800.0, 600.0),
         tab: i,
-        camera_generation: app.tabs[i].scene.camera_generation,
+        camera_generation: app.tabs[i].scene.epochs.camera_generation,
     });
     let _ = app.on_hover_dwell_tick();
-    app.tabs[i].scene.hover_highlight.is_some()
+    app.tabs[i].scene.highlights.hover_highlight.is_some()
 }
 
 /// Bit 1 of `SELECTIONPREVIEW` is the rollover that runs with no command
@@ -949,14 +950,6 @@ fn the_idle_rollover_follows_bit_one() {
 /// object on a locked layer is not highlighted, an object on another layer is.
 #[test]
 fn the_rollover_leaves_out_locked_layers_when_picklocked_is_off() {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            crate::scene::set_pick_locked(self.0);
-        }
-    }
-    let _restore = Restore(crate::scene::pick_locked());
-
     for (locked, pick_locked, gathering, lit) in [
         (true, true, false, true),
         (true, false, false, false),
@@ -968,40 +961,40 @@ fn the_rollover_leaves_out_locked_layers_when_picklocked_is_off() {
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
-        app.model_space.selection_preview = 3;
+        app.theme.model_space.selection_preview = 3;
         let _ = app.run_command_line("LINE 0,0 10,10");
         app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
         let _ = app.run_command_line("ZOOM EXTENTS");
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .get_mut("0")
             .expect("the layer of the line exists")
             .flags
             .locked = locked;
-        crate::scene::set_pick_locked(pick_locked);
+        app.set_pick_locked(pick_locked);
         if gathering {
             let _ = app.run_command_line("SELECT");
             assert!(
                 app.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .is_some_and(|command| command.is_selection_gathering()),
+                    .is_some_and(|command| command.selection_gathering().map_or(false, |cap| cap.is_selection_gathering())),
                 "SELECT gathers a selection",
             );
         }
-        app.hover_dwell = Some(HoverDwell {
+        app.pointer_pulses.hover_dwell = Some(HoverDwell {
             last_move_at: Instant::now()
                 - std::time::Duration::from_millis(HOVER_DWELL_MS as u64 * 2),
             point: iced::Point::new(400.0, 300.0),
             tile_size: (800.0, 600.0),
             tab: i,
-            camera_generation: app.tabs[i].scene.camera_generation,
+            camera_generation: app.tabs[i].scene.epochs.camera_generation,
         });
         let _ = app.on_hover_dwell_tick();
         assert_eq!(
-            app.tabs[i].scene.hover_highlight.is_some(),
+            app.tabs[i].scene.highlights.hover_highlight.is_some(),
             lit,
             "locked={locked} PICKLOCKED={pick_locked} gathering={gathering}",
         );
@@ -1021,20 +1014,20 @@ fn quad_hover_poll_skips_the_settled_pick_while_resting() {
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
     let _ = app.run_command_line("LINE 0,0 10,10");
     let _ = app.run_command_line("ZOOM EXTENTS");
-    app.quad = true;
-    app.quad_hover_delay_ms = 700; // past HOVER_DWELL_MS: the poll continues
-    app.hover_dwell = Some(HoverDwell {
+    app.prefs.quad = true;
+    app.prefs.quad_hover_delay_ms = 700; // past HOVER_DWELL_MS: the poll continues
+    app.pointer_pulses.hover_dwell = Some(HoverDwell {
         last_move_at: Instant::now() - std::time::Duration::from_millis(HOVER_DWELL_MS as u64 + 1),
         point: iced::Point::new(400.0, 300.0),
         tile_size: (800.0, 600.0),
         tab: i,
-        camera_generation: app.tabs[i].scene.camera_generation,
+        camera_generation: app.tabs[i].scene.epochs.camera_generation,
     });
     // The first tick picks (the line under the cursor is highlighted)
     // and arms the quad dwell — rest 501 < 700, so the quad is waiting.
     let _ = app.on_hover_dwell_tick();
     assert!(
-        app.tabs[i].scene.hover_highlight.is_some(),
+        app.tabs[i].scene.highlights.hover_highlight.is_some(),
         "the first settled pick ran and highlighted the line"
     );
     assert!(
@@ -1042,7 +1035,7 @@ fn quad_hover_poll_skips_the_settled_pick_while_resting() {
         "the quad dwell is still counting"
     );
     assert!(
-        app.quad_dwell_pick.is_some(),
+        app.quad_menu.quad_dwell_pick.is_some(),
         "the settled pick is recorded"
     );
 
@@ -1050,32 +1043,32 @@ fn quad_hover_poll_skips_the_settled_pick_while_resting() {
     // dropped by hand stays dropped (a re-pick would restore it), and
     // the disqualified counting dwell tears down like the settled tail.
     app.tabs[i].scene.set_hover_highlight(None);
-    app.hover_dwell.as_mut().unwrap().last_move_at =
+    app.pointer_pulses.hover_dwell.as_mut().unwrap().last_move_at =
         Instant::now() - std::time::Duration::from_millis(HOVER_DWELL_MS as u64 + 1);
     let _ = app.on_hover_dwell_tick();
     assert!(
-        app.tabs[i].scene.hover_highlight.is_none(),
+        app.tabs[i].scene.highlights.hover_highlight.is_none(),
         "the resting poll skipped the settled pick"
     );
     assert!(
-        app.quad_hover_since.is_none(),
+        app.quad_menu.quad_hover_since.is_none(),
         "the skipped tick disqualified the counting dwell with the highlight"
     );
 
     // A cursor move back onto the same point (the move count changed)
     // re-runs the pick: the line is highlighted again.
-    app.quad_hover_since = Some(std::time::Instant::now());
-    app.hover_move_seq += 1;
-    app.hover_dwell = Some(HoverDwell {
+    app.quad_menu.quad_hover_since = Some(std::time::Instant::now());
+    app.pointer_pulses.hover_move_seq += 1;
+    app.pointer_pulses.hover_dwell = Some(HoverDwell {
         last_move_at: Instant::now() - std::time::Duration::from_millis(HOVER_DWELL_MS as u64 + 1),
         point: iced::Point::new(400.0, 300.0),
         tile_size: (800.0, 600.0),
         tab: i,
-        camera_generation: app.tabs[i].scene.camera_generation,
+        camera_generation: app.tabs[i].scene.epochs.camera_generation,
     });
     let _ = app.on_hover_dwell_tick();
     assert!(
-        app.tabs[i].scene.hover_highlight.is_some(),
+        app.tabs[i].scene.highlights.hover_highlight.is_some(),
         "a moved cursor re-runs the settled pick"
     );
 }
@@ -1095,8 +1088,8 @@ fn line_snap_to_3d_endpoint_keeps_elevation() {
     app.snapper.enabled.insert(SnapType::Endpoint);
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
     app.tabs[i]
         .scene
@@ -1110,7 +1103,7 @@ fn line_snap_to_3d_endpoint_keeps_elevation() {
 
     let cursor = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(
             glam::DVec3::new(10.0, 0.0, 25.0),
@@ -1152,8 +1145,8 @@ fn line_snaps_to_box_corner() {
     app.snapper.enabled3d.insert(SnapType::Vertex);
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
 
     // In-app BOX equivalent: kernel box committed as a SAT solid.
@@ -1176,7 +1169,7 @@ fn line_snaps_to_box_corner() {
     // A real corner straight from the solid's edge data: the topmost
     // one, since coincident corners resolve to the nearer eye.
     let target = {
-        let set = app.tabs[i].scene.meshes.get(&h).expect("box mesh");
+        let set = app.tabs[i].scene.models.meshes.get(&h).expect("box mesh");
         let (edges, lows) = set.geometry_edges();
         assert!(edges.len() >= 2, "box mesh has no B-rep edges");
         let at = |index: usize| {
@@ -1199,7 +1192,7 @@ fn line_snaps_to_box_corner() {
     assert!(app.tabs[i].active_cmd.is_some(), "LINE did not start");
     let cursor = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(
             target,
@@ -1246,8 +1239,8 @@ fn box_corner_answers_2d_endpoint_with_3d_master_off() {
     app.snapper.enabled3d.insert(SnapType::Vertex);
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
 
     let base = crate::scene::model::solid_model::box_solid([0.0, 0.0, 2.5], 10.0, 10.0, 5.0)
@@ -1267,7 +1260,7 @@ fn box_corner_answers_2d_endpoint_with_3d_master_off() {
     let h = app.tabs[i].scene.add_entity(EntityType::Solid3D(entity));
 
     let target = {
-        let set = app.tabs[i].scene.meshes.get(&h).expect("box mesh");
+        let set = app.tabs[i].scene.models.meshes.get(&h).expect("box mesh");
         let (edges, lows) = set.geometry_edges();
         let hi = edges[0];
         let lo = lows.first().copied().unwrap_or([0.0; 3]);
@@ -1282,7 +1275,7 @@ fn box_corner_answers_2d_endpoint_with_3d_master_off() {
     let _ = app.run_command_line("LINE");
     let cursor = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(
             target,
@@ -1313,8 +1306,8 @@ fn line_snaps_to_box_face_center() {
     app.snapper.enabled3d.insert(SnapType::FaceCenter);
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
 
     let base = crate::scene::model::solid_model::box_solid([0.0, 0.0, 2.5], 10.0, 10.0, 5.0)
@@ -1339,7 +1332,7 @@ fn line_snaps_to_box_face_center() {
     let _ = app.run_command_line("LINE");
     let cursor = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(
             target,
@@ -1379,8 +1372,8 @@ fn line_snaps_to_box_face_nearest() {
     app.snapper.enabled3d.insert(SnapType::NearestFace);
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
 
     let base = crate::scene::model::solid_model::box_solid([0.0, 0.0, 2.5], 10.0, 10.0, 5.0)
@@ -1406,7 +1399,7 @@ fn line_snaps_to_box_face_nearest() {
     let _ = app.run_command_line("LINE");
     let cursor = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(
             target,
@@ -1462,7 +1455,7 @@ fn face_perpendicular_needs_base_and_interior_foot() {
 
     let scene = &app.tabs[i].scene;
     let bounds = iced::Rectangle::with_size(iced::Size::new(800.0, 600.0));
-    let cam = scene.camera.borrow();
+    let cam = scene.view_state.camera.borrow();
     let view_rot = cam.view_proj_rte(bounds);
     let eye = cam.eye();
     let foot = glam::DVec3::new(2.0, 3.0, 5.0);
@@ -1523,8 +1516,8 @@ fn line_snaps_to_box_edge_midpoint() {
     app.snapper.enabled3d.insert(SnapType::EdgeMidpoint);
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
 
     let base = crate::scene::model::solid_model::box_solid([0.0, 0.0, 2.5], 10.0, 10.0, 5.0)
@@ -1546,7 +1539,7 @@ fn line_snaps_to_box_edge_midpoint() {
     // Midpoint of a top edge (both ends at max z): bottom edges project
     // onto the same pixels, and coincident points resolve to the eye.
     let target = {
-        let set = app.tabs[i].scene.meshes.get(&h).expect("box mesh");
+        let set = app.tabs[i].scene.models.meshes.get(&h).expect("box mesh");
         let (edges, lows) = set.geometry_edges();
         assert!(edges.len() >= 2, "box mesh has no B-rep edges");
         let at = |index: usize| {
@@ -1573,7 +1566,7 @@ fn line_snaps_to_box_edge_midpoint() {
     let _ = app.run_command_line("LINE");
     let cursor = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(
             target,
@@ -1597,4 +1590,49 @@ fn line_snaps_to_box_edge_midpoint() {
         "snap missed the edge midpoint: {:?} vs {target:?}",
         hit.world
     );
+}
+
+/// With Ctrl held and no command, the rollover over a solid rings the face a
+/// Ctrl+click there would pick, not the whole solid; without Ctrl the whole
+/// solid is highlighted as before.
+#[test]
+fn ctrl_rollover_over_a_solid_rings_one_face() {
+    use document::entities::{AcisData, Solid3D};
+    let hover = |ctrl: bool| {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        app.theme.model_space.selection_preview = 1;
+        let body = crate::scene::model::solid_model::box_solid([0.0; 3], 20.0, 10.0, 15.0).expect("box");
+        let sat = crate::scene::convert::acis_export::solid_to_sat(&body).expect("sat");
+        let mut solid = Solid3D::new();
+        solid.acis_data = AcisData::from_sat(&sat.to_sat_string());
+        let handle = app.tabs[i].scene.add_entity(document::EntityType::Solid3D(solid));
+        app.tabs[i].scene.populate_meshes_from_document();
+        app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
+        let _ = app.run_command_line("ZOOM EXTENTS");
+        app.keys.ctrl_down = ctrl;
+        app.pointer_pulses.hover_dwell = Some(HoverDwell {
+            last_move_at: Instant::now() - std::time::Duration::from_millis(HOVER_DWELL_MS as u64 * 2),
+            point: iced::Point::new(400.0, 300.0),
+            tile_size: (800.0, 600.0),
+            tab: i,
+            camera_generation: app.tabs[i].scene.epochs.camera_generation,
+        });
+        let _ = app.on_hover_dwell_tick();
+        let scene = &app.tabs[i].scene;
+        (handle, scene.highlights.hover_highlight, scene.part_hover_wires().to_vec())
+    };
+    let (handle, whole, ring) = hover(true);
+    assert_eq!(whole, None, "Ctrl: the whole solid is not highlighted");
+    // The top face's outline: its four edges, all on top.
+    assert_eq!(ring.len(), 4, "Ctrl: the top face's four edges");
+    let top = 7.5_f32;
+    for wire in &ring {
+        assert!(wire.is_halo());
+        assert!(wire.points.iter().filter(|p| p[0].is_finite()).all(|p| (p[2] - top).abs() < 1e-3));
+    }
+    let (_, whole, ring) = hover(false);
+    assert_eq!(whole, Some(handle), "no Ctrl: the solid itself");
+    assert!(ring.is_empty());
 }

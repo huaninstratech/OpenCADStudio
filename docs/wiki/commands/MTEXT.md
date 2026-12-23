@@ -24,5 +24,16 @@ At the opposite-corner prompt:
 | **Columns** (`COLUMNS`) | **Dynamic** (`D`): column width, gutter and height, with columns added as text flows. **Static** (`S`): total width, number of columns, gutter and height. **No columns** (`N`) turns columns off. |
 
 ## Notes
+- `-MTEXT` asks for the same box and options, then reads the text on the command line, one line after the other. An empty line ends the text. Scripts use this form; in LISP, `(command "MTEXT" ...)` uses it too, unless `(initdia 1)` was called before.
 - The default height comes from the current text style. With an annotative style, the height is scaled by the current annotation scale.
 - After an option you return to the corner prompt, so you can set several options before you pick the box.
+
+### Typed values in the text editor
+- The **height**, the **box width**, the column **height**, **width** and **gutter**, and the distances of the **Paragraph** window (tab stops, indents, spacing, and an exact or at-least line spacing) are lengths in the drawing unit. A unit name converts (`25cm` in a metre drawing), and arithmetic works (`=3/2`).
+- The **width factor**, **tracking**, **line spacing factor**, **border offset factor** and the **stack size** are numbers: arithmetic works, a unit name does not. A multiple line spacing may end in `x` (`1.5x`).
+- The **oblique angle** and the **rotation** are in degrees, whatever angle unit the drawing shows. A unit name converts (`50g` is 45°).
+- The column **count** and the **highlight colour** channels are whole numbers.
+- The indents and the spacing in the **Paragraph** menu are in text heights: they are numbers, not lengths.
+- When the text in a box does not read, the box shows a red edge. Put the pointer on the box to see the reason.
+- The defaults in angle brackets use the drawing's units: the heights and widths use the length format ([`LUNITS`](LUNITS-System-Variable), [`LUPREC`](LUPREC-System-Variable)), the rotation uses the angle format ([`AUNITS`](AUNITS-System-Variable), [`AUPREC`](AUPREC-System-Variable)), and the line spacing factor is a decimal number with [`LUPREC`](LUPREC-System-Variable) places.
+- The height in the settings line uses the same length format.

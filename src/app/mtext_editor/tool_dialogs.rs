@@ -11,6 +11,7 @@ use crate::ui::window::mtext_tool_dialogs::{
     StackDraft, StyleChangeDraft,
 };
 use iced::Task;
+use crate::ui::messages::MTextMsg;
 
 /// Reads an Import Text file into MTEXT source.
 pub(in crate::app) type ImportReader = fn(&str) -> Result<String, String>;
@@ -33,7 +34,7 @@ impl OpenCADStudio {
             }),
             "DICTIONARIES" => MTextDialog::Dictionaries(self.dictionaries_draft()),
             "SPELLSETTINGS" => MTextDialog::SpellSettings(SpellSettingsDraft {
-                options: self.spell_prefs.options,
+                options: self.prefs.spell.options,
             }),
             "HIGHLIGHT" => {
                 let [r, g, b] = prefs().highlight.unwrap_or([16, 62, 112]);
@@ -75,7 +76,7 @@ impl OpenCADStudio {
     }
 
     fn dictionaries_draft(&self) -> DictionariesDraft {
-        let p = &self.spell_prefs;
+        let p = &self.prefs.spell;
         let languages = crate::app::commands::dictionary_languages();
         let language = if p.language.is_empty() {
             languages.first().map(|(tag, _)| tag.clone()).unwrap_or_default()
@@ -95,28 +96,28 @@ impl OpenCADStudio {
 
     /// The words of a custom dictionary (None: the profile's word list).
     fn dictionary_words(&self, source: Option<usize>) -> Vec<String> {
-        match source.and_then(|n| self.spell_prefs.custom_files.get(n)) {
+        match source.and_then(|n| self.prefs.spell.custom_files.get(n)) {
             Some(path) => crate::app::commands::read_word_file(path),
-            None => self.spell_prefs.custom.clone(),
+            None => self.prefs.spell.custom.clone(),
         }
     }
 
     /// Keep a custom dictionary's words: in its file, or in the profile.
     pub(super) fn store_dictionary_words(&mut self, source: Option<usize>, words: &[String]) {
-        match source.and_then(|n| self.spell_prefs.custom_files.get(n).cloned()) {
+        match source.and_then(|n| self.prefs.spell.custom_files.get(n).cloned()) {
             Some(path) => {
                 if let Err(error) = crate::app::commands::write_word_file(&path, words) {
                     self.command_line.push_error(&error.to_string());
                 }
             }
-            None => self.spell_prefs.custom = words.to_vec(),
+            None => self.prefs.spell.custom = words.to_vec(),
         }
         self.save_config();
     }
 
     /// A message of one of this file's windows.
     pub(super) fn on_mtext_tool_dialog(&mut self, message: M) -> Task<Message> {
-        let Some(dialog) = self.mtext_dialog.as_mut() else {
+        let Some(dialog) = self.mtext_ui.mtext_dialog.as_mut() else {
             return Task::none();
         };
         match (dialog, message) {
@@ -127,7 +128,7 @@ impl OpenCADStudio {
             (MTextDialog::ListsToggle(d), M::ListsAlways(on)) => d.always = on,
             (MTextDialog::ListsToggle(d), M::ListsContinue) => {
                 let always = d.always;
-                self.mtext_dialog = None;
+                self.mtext_ui.mtext_dialog = None;
                 self.close_active_modal();
                 update_prefs(|p| {
                     p.allow_lists = !p.allow_lists;
@@ -140,15 +141,15 @@ impl OpenCADStudio {
                 match message {
                     M::DictLanguage(tag) => {
                         d.language = tag.clone();
-                        self.spell_prefs.language = tag;
+                        self.prefs.spell.language = tag;
                         self.save_config();
                     }
                     M::DictSource(n) => {
                         d.current = n;
                         d.selected = None;
-                        self.spell_prefs.current_custom = n;
+                        self.prefs.spell.current_custom = n;
                         let words = self.dictionary_words(n);
-                        if let Some(MTextDialog::Dictionaries(d)) = self.mtext_dialog.as_mut() {
+                        if let Some(MTextDialog::Dictionaries(d)) = self.mtext_ui.mtext_dialog.as_mut() {
                             d.words = words;
                         }
                         self.save_config();
@@ -156,7 +157,7 @@ impl OpenCADStudio {
                     M::DictWord(word) => d.word = word,
                     M::DictAdd => {
                         let word = d.word.trim().to_string();
-                        if !word.is_empty() && !d.words.iter().any(|w| *w == word) {
+                        if !word.is_empty() && !d.words.contains(&word) {
                             d.words.push(word);
                             d.words.sort_by_key(|w| w.to_lowercase());
                         }
@@ -198,7 +199,7 @@ impl OpenCADStudio {
                             d.files.push(path);
                         }
                         d.manage_selected = Some(d.files.len() - 1);
-                        self.spell_prefs.custom_files = d.files.clone();
+                        self.prefs.spell.custom_files = d.files.clone();
                         self.save_config();
                     }
                     M::DictRemoveFile => {
@@ -206,12 +207,12 @@ impl OpenCADStudio {
                             d.files.remove(n);
                             if d.current == Some(n) {
                                 d.current = None;
-                                d.words = self.spell_prefs.custom.clone();
+                                d.words = self.prefs.spell.custom.clone();
                             } else if let Some(c) = d.current.filter(|c| *c > n) {
                                 d.current = Some(c - 1);
                             }
-                            self.spell_prefs.custom_files = d.files.clone();
-                            self.spell_prefs.current_custom = d.current;
+                            self.prefs.spell.custom_files = d.files.clone();
+                            self.prefs.spell.current_custom = d.current;
                             self.save_config();
                         }
                     }
@@ -240,7 +241,7 @@ impl OpenCADStudio {
                 M::HighlightTheme => {
                     update_prefs(|p| p.highlight = None);
                     self.save_config();
-                    self.mtext_dialog = None;
+                    self.mtext_ui.mtext_dialog = None;
                     self.close_active_modal();
                 }
                 _ => {}
@@ -272,7 +273,7 @@ impl OpenCADStudio {
                 M::AutoStackOpen => {
                     let p = prefs();
                     let back = d.clone();
-                    self.mtext_dialog = Some(MTextDialog::AutoStack(AutoStackDraft {
+                    self.mtext_ui.mtext_dialog = Some(MTextDialog::AutoStack(AutoStackDraft {
                         enabled: p.auto_stack,
                         diagonal: p.auto_stack_diagonal,
                         trim: p.auto_stack_trim_blank,
@@ -287,7 +288,7 @@ impl OpenCADStudio {
                 M::AutoTrim(on) => d.trim = on,
                 M::AutoBack => {
                     if let Some(back) = d.back.take() {
-                        self.mtext_dialog = Some(MTextDialog::Stack(back));
+                        self.mtext_ui.mtext_dialog = Some(MTextDialog::Stack(back));
                     }
                 }
                 _ => {}
@@ -302,7 +303,7 @@ impl OpenCADStudio {
         match dialog {
             MTextDialog::Charset(d) => self.mtext_charset(d.charset),
             MTextDialog::SpellSettings(d) => {
-                self.spell_prefs.options = d.options;
+                self.prefs.spell.options = d.options;
                 self.save_config();
             }
             MTextDialog::Highlight(d) => {
@@ -332,7 +333,7 @@ impl OpenCADStudio {
                 self.save_config();
                 // Back to the Stack Properties window it was opened from.
                 if let Some(back) = d.back {
-                    self.mtext_dialog = Some(MTextDialog::Stack(back));
+                    self.mtext_ui.mtext_dialog = Some(MTextDialog::Stack(back));
                     self.active_modal = Some(ModalKind::MTextDialog);
                 }
             }
@@ -348,7 +349,7 @@ impl OpenCADStudio {
             return;
         };
         if ed.selected_range().is_empty() && !prefs().always_change_style {
-            self.mtext_dialog = Some(MTextDialog::StyleChange(StyleChangeDraft {
+            self.mtext_ui.mtext_dialog = Some(MTextDialog::StyleChange(StyleChangeDraft {
                 style: name,
                 always: false,
             }));
@@ -367,13 +368,13 @@ impl OpenCADStudio {
             self.save_config();
             return;
         }
-        self.mtext_dialog = Some(MTextDialog::ListsToggle(Default::default()));
+        self.mtext_ui.mtext_dialog = Some(MTextDialog::ListsToggle(Default::default()));
         self.active_modal = Some(ModalKind::MTextDialog);
     }
 
     /// The style question answered: Yes (and Esc) changes the style.
     fn answer_style_change(&mut self, yes: bool) -> Task<Message> {
-        let Some(MTextDialog::StyleChange(d)) = self.mtext_dialog.take() else {
+        let Some(MTextDialog::StyleChange(d)) = self.mtext_ui.mtext_dialog.take() else {
             return Task::none();
         };
         self.close_active_modal();
@@ -398,7 +399,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn mtext_import_pick(&mut self) -> Task<Message> {
         Task::perform(
             async {
-                rfd::AsyncFileDialog::new()
+                crate::sys::FileDialog::new()
                     .set_title(crate::t!("Select File").into_owned())
                     .add_filter(crate::t!("Text/Template/Extract File (*.txt)").into_owned(), &["txt"])
                     .add_filter(crate::t!("Rich Text files (*.rtf)").into_owned(), &["rtf"])
@@ -407,7 +408,7 @@ impl OpenCADStudio {
                     .map(|h| crate::sys::handle_path(&h))
             },
             |path| match path {
-                Some(path) => Message::MTextImport(path.to_string_lossy().into_owned()),
+                Some(path) => Message::MText(MTextMsg::Import(path.to_string_lossy().into_owned())),
                 None => Message::Noop,
             },
         )
@@ -432,7 +433,7 @@ impl OpenCADStudio {
         crate::app::update::background_task(
             crate::t!("Import Text"),
             move || reader(&path),
-            move |read| Message::MTextImportRead(opened, read),
+            move |read| Message::MText(MTextMsg::ImportRead(opened, read)),
         )
     }
 
@@ -474,19 +475,19 @@ impl OpenCADStudio {
             .collect();
         let key = format!(
             "{on}\u{1}{}\u{1}{:?}\u{1}{:?}\u{1}{}",
-            self.spell_prefs.language,
-            self.spell_prefs.current_custom,
-            self.spell_prefs.options,
-            self.spell_prefs.custom.len()
+            self.prefs.spell.language,
+            self.prefs.spell.current_custom,
+            self.prefs.spell.options,
+            self.prefs.spell.custom.len()
         ) + "\u{2}"
             + &text;
         if ed.spell_key == key {
             return;
         }
         let marks = if on {
-            let mut custom = crate::app::commands::custom_words(&self.spell_prefs);
+            let mut custom = crate::app::commands::custom_words(&self.prefs.spell);
             custom.extend(ed.spell_ignored.iter().cloned());
-            crate::app::commands::misspelled(&text, &self.spell_prefs, &custom)
+            crate::app::commands::misspelled(&text, &self.prefs.spell, &custom)
         } else {
             Vec::new()
         };
@@ -502,7 +503,7 @@ impl OpenCADStudio {
 fn pick_word_file(new: bool, file: bool) -> Task<Message> {
     Task::perform(
         async move {
-            let dialog = rfd::AsyncFileDialog::new().add_filter(
+            let dialog = crate::sys::FileDialog::new().add_filter(
                 crate::t!("Custom dictionary file (*.cus)").into_owned(),
                 &["cus"],
             );

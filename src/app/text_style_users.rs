@@ -15,6 +15,7 @@ use document::tables::TextStyle;
 use document::types::Handle;
 use document::Document;
 use rustc_hash::{FxHashMap, FxHashSet};
+pub use crate::ui::style::textstyle::{TextKind, Usage};
 
 /// A style value an Apply can carry over to the texts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,15 +48,6 @@ enum Held {
     Own,
 }
 
-/// What kind of text uses the style, as "Where used" counts them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextKind {
-    Text,
-    MText,
-    AttributeDefinition,
-    Attribute,
-}
-
 /// One text that uses the style.
 #[derive(Debug, Clone)]
 pub(super) struct TextUser {
@@ -68,33 +60,22 @@ pub(super) struct TextUser {
     oblique: Held,
 }
 
-/// How many texts of each kind use a style, and how many of them sit inside
-/// how many block definitions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub kinds: Vec<(TextKind, usize)>,
-    pub in_blocks: usize,
-    pub blocks: usize,
-}
-
-impl Usage {
-    pub(super) fn of(users: &[TextUser]) -> Self {
-        let kinds = [
-            TextKind::Text,
-            TextKind::MText,
-            TextKind::AttributeDefinition,
-            TextKind::Attribute,
-        ]
-        .into_iter()
-        .map(|kind| (kind, users.iter().filter(|u| u.kind == kind).count()))
-        .filter(|(_, count)| *count > 0)
-        .collect();
-        let blocks: FxHashSet<Handle> = users.iter().filter_map(|u| u.block).collect();
-        Usage {
-            kinds,
-            in_blocks: users.iter().filter(|u| u.in_block).count(),
-            blocks: blocks.len(),
-        }
+pub(super) fn usage_of(users: &[TextUser]) -> Usage {
+    let kinds = [
+        TextKind::Text,
+        TextKind::MText,
+        TextKind::AttributeDefinition,
+        TextKind::Attribute,
+    ]
+    .into_iter()
+    .map(|kind| (kind, users.iter().filter(|u| u.kind == kind).count()))
+    .filter(|(_, count)| *count > 0)
+    .collect();
+    let blocks: FxHashSet<Handle> = users.iter().filter_map(|u| u.block).collect();
+    Usage {
+        kinds,
+        in_blocks: users.iter().filter(|u| u.in_block).count(),
+        blocks: blocks.len(),
     }
 }
 

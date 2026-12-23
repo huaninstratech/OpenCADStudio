@@ -26,10 +26,10 @@ const DEPTH_QUANTA: f32 = 16_777_216.0; // 2^24 (Depth24Plus)
 fn block_text_depth_composes_through_the_instance_path() {
     let mut scene = Scene::new();
 
-    let br_h = document::Handle::new(scene.document.next_handle());
+    let br_h = document::Handle::new(scene.session.document.next_handle());
     let mut br = BlockRecord::new("MARK");
     br.handle = br_h;
-    scene.document.block_records.add(br).unwrap();
+    scene.session.document.block_records.add(br).unwrap();
 
     // Child 0: the wipeout the text is drawn after (the text must win).
     let mut wipe = Wipeout::new();
@@ -38,7 +38,7 @@ fn block_text_depth_composes_through_the_instance_path() {
     wipe.v_vector = Vector3::new(0.0, 20.0, 0.0);
     let mut wipe_e = EntityType::Wipeout(wipe);
     wipe_e.common_mut().owner_handle = br_h;
-    let wipe_handle = scene.document.add_entity(wipe_e).unwrap();
+    let wipe_handle = scene.session.document.add_entity(wipe_e).unwrap();
 
     // Child 1: a spacer so the text sits two sibling steps above the wipe,
     // the same gap as the real BS33-11 mark blocks.
@@ -47,7 +47,7 @@ fn block_text_depth_composes_through_the_instance_path() {
     spacer.end = Vector3::new(10.0, 10.0, 0.0);
     let mut spacer_e = EntityType::Line(spacer);
     spacer_e.common_mut().owner_handle = br_h;
-    let _ = scene.document.add_entity(spacer_e).unwrap();
+    let _ = scene.session.document.add_entity(spacer_e).unwrap();
 
     // Child 2: the text.
     let mut txt = Text::new();
@@ -56,7 +56,7 @@ fn block_text_depth_composes_through_the_instance_path() {
     txt.insertion_point = Vector3::new(0.0, 0.0, 0.0);
     let mut txt_e = EntityType::Text(txt);
     txt_e.common_mut().owner_handle = br_h;
-    let text_handle = scene.document.add_entity(txt_e).unwrap();
+    let text_handle = scene.session.document.add_entity(txt_e).unwrap();
 
     // A large model space, so the insert's child band compresses to the
     // fine granularity real drawings have (~600 top-level entities puts the
@@ -66,7 +66,7 @@ fn block_text_depth_composes_through_the_instance_path() {
         let mut line = document::entities::Line::default();
         line.start = Vector3::new(f64::from(i) * 10.0 - 3000.0, -50.0, 0.0);
         line.end = Vector3::new(f64::from(i) * 10.0 - 3000.0, 50.0, 0.0);
-        let _ = scene.document.add_entity(EntityType::Line(line));
+        let _ = scene.session.document.add_entity(EntityType::Line(line));
     }
 
     let ins = Insert::new("MARK", Vector3::new(0.0, 0.0, 0.0));
@@ -87,16 +87,17 @@ fn block_text_depth_composes_through_the_instance_path() {
     );
 
     let cache = BlockCache::build(
-        &scene.document,
+        &scene.session.document,
         1.0,
         None,
         true,
         [0.0, 0.0, 0.0, 1.0],
         None,
         &depths,
+        Default::default(),
     );
     let wires = expand_insert(
-        &scene.document,
+        &scene.session.document,
         &cache,
         &Insert::new("MARK", Vector3::new(0.0, 0.0, 0.0)),
         ins_handle,
@@ -110,6 +111,7 @@ fn block_text_depth_composes_through_the_instance_path() {
             pat_len: 0.0,
             pat: [0.0; 8],
             lw_px: 1.0,
+            off: false,
         },
         0,
         false,
@@ -123,6 +125,7 @@ fn block_text_depth_composes_through_the_instance_path() {
         OpenCADStudio::scene::BlockScalePolicy::FromInsert,
         false,
         1.0,
+        Default::default(),
     )
     .expect("block defn cached");
 
@@ -141,7 +144,7 @@ fn block_text_depth_composes_through_the_instance_path() {
             "glyph vertices must stay at neutral depth; the instance path owns it"
         );
         assert_eq!(
-            w.depth_override,
+            w.depth_override(),
             Some(text_label),
             "the wire must carry the text's child rank as its depth override"
         );
@@ -150,7 +153,7 @@ fn block_text_depth_composes_through_the_instance_path() {
             .parse::<u64>()
             .ok()
             .and_then(|h| depths.get(&h).copied());
-        let instance = match (resolved, w.depth_override) {
+        let instance = match (resolved, w.depth_override()) {
             (Some([d, half]), Some(local)) => d + local * half,
             (Some([d, _]), None) => d,
             _ => 0.0,

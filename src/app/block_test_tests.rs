@@ -2,6 +2,14 @@ use super::{Message, ModalKind, OpenCADStudio};
 use document::entities::{Insert, Line};
 use document::types::Vector3;
 use document::{EntityType, Handle};
+use crate::ui::window::shortcuts::ShortcutMsg;
+use crate::ui::ribbon::RibbonMsg;
+use crate::ui::properties::PropMsg;
+use crate::ui::messages::DocTabMsg;
+use crate::ui::messages::SaveMsg;
+use crate::ui::messages::BlockEditMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::BlockStatePickMsg;
 
 fn fixture() -> (OpenCADStudio, usize, Handle) {
     let mut app = OpenCADStudio::new_for_test();
@@ -17,14 +25,14 @@ fn fixture() -> (OpenCADStudio, usize, Handle) {
     );
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get_mut("SAMPLE")
         .unwrap()
         .base_point = Vector3::new(10.0, 20.0, 0.0);
     let reference = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new(
             "SAMPLE",
             Vector3::new(100.0, 200.0, 0.0),
@@ -42,9 +50,9 @@ fn block_test_uses_unsaved_definition_and_preserves_editor_history_and_view() {
         true
     );
     app.finish_pending_history(source);
-    let document = app.tabs[source].scene.document.clone();
+    let document = app.tabs[source].scene.session.document.clone();
     let depth = app.tabs[source].history.undo_stack.len();
-    let camera = app.tabs[source].scene.camera.borrow().clone();
+    let camera = app.tabs[source].scene.view_state.camera.borrow().clone();
     let source_id = app.tabs[source].id;
     assert_eq!(
         app.automation_op(r#"{"op":"run","cmd":"BTESTBLOCK"}"#)["ok"],
@@ -54,17 +62,17 @@ fn block_test_uses_unsaved_definition_and_preserves_editor_history_and_view() {
     assert_ne!(app.tabs[test].id, source_id);
     assert!(app.tabs[test].active_block_edit.is_none());
     assert_eq!(
-        app.tabs[test].scene.document.block_records.get("SAMPLE"),
+        app.tabs[test].scene.session.document.block_records.get("SAMPLE"),
         document.block_records.get("SAMPLE")
     );
     let model = app.tabs[test]
         .scene
-        .document
+        .session.document
         .header
         .model_space_block_handle;
     let top: Vec<_> = app.tabs[test]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|e| {
             e.common().owner_handle == model
@@ -87,15 +95,15 @@ fn block_test_uses_unsaved_definition_and_preserves_editor_history_and_view() {
         true
     );
     assert_eq!(app.active_tab, source);
-    assert_eq!(app.tabs[source].scene.document, document);
+    assert_eq!(app.tabs[source].scene.session.document, document);
     assert_eq!(app.tabs[source].history.undo_stack.len(), depth);
-    assert_eq!(app.tabs[source].scene.camera.borrow().target, camera.target);
+    assert_eq!(app.tabs[source].scene.view_state.camera.borrow().target, camera.target);
     assert!(app.active_modal.is_none());
     app.undo_steps(1);
     assert_eq!(
         app.tabs[source]
             .scene
-            .document
+            .session.document
             .entities_in_block("SAMPLE")
             .count(),
         1
@@ -113,12 +121,12 @@ fn block_test_initial_extents_include_dynamic_action_grips() {
         .br_handle;
     let line = app.tabs[source]
         .scene
-        .document
+        .session.document
         .block_records
         .get("SAMPLE")
         .unwrap()
         .entity_handles[0];
-    let document = &mut app.tabs[source].scene.document;
+    let document = &mut app.tabs[source].scene.session.document;
     let parameter_handle = distance::create(
         document,
         definition,
@@ -143,26 +151,26 @@ fn block_test_initial_extents_include_dynamic_action_grips() {
     let session = app.tabs[test].block_test.as_ref().unwrap();
     let EntityType::Insert(insert) = app.tabs[test]
         .scene
-        .document
+        .session.document
         .get_entity(session.insert)
         .unwrap()
     else {
         panic!("Test Block reference missing")
     };
     let transform =
-        crate::scene::render_graph::insert_transform(&app.tabs[test].scene.document, insert);
-    let p = block_actions::all_parameters(&app.tabs[test].scene.document, definition)
+        crate::scene::render_graph::insert_transform(&app.tabs[test].scene.session.document, insert);
+    let p = block_actions::all_parameters(&app.tabs[test].scene.session.document, definition)
         .into_iter()
         .find(|parameter| parameter.handle == parameter_handle)
         .expect("authored parameter missing");
-    let value = block_actions::value(&app.tabs[test].scene.document, &p).unwrap();
+    let value = block_actions::value(&app.tabs[test].scene.session.document, &p).unwrap();
     let grip = block_actions::v(transform.apply(block_actions::native(
         block_actions::grip_position(&p, value),
     )));
     let bounds = iced::Rectangle::with_size(iced::Size::new(1600., 900.));
     let projected = app.tabs[test]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(grip, bounds)
         .expect("dynamic grip should project");
@@ -203,7 +211,7 @@ fn block_test_keytips_follow_context_and_offer_close() {
     };
     assert!(matches!(
         &close,
-        Message::RibbonToolClick { event: crate::modules::ModuleEvent::Command(command), .. }
+        Message::Ribbon(RibbonMsg::ToolClick { event: crate::modules::ModuleEvent::Command(command), .. })
             if command == "BCLOSETESTBLOCK"
     ));
     let _ = app.ribbon.hide_keytips();
@@ -236,7 +244,7 @@ fn block_test_close_x_discards_dirty_edits_and_repeated_test_refreshes() {
     app.tabs[i].dirty = true;
     let _ = app.on_tab_close(i);
     assert_eq!(app.active_tab, source);
-    assert!(app.pending_close.is_none());
+    assert!(app.pending.pending_close.is_none());
     assert!(app.active_modal.is_none());
 }
 
@@ -267,15 +275,15 @@ fn block_test_refuses_persistence_and_replacing_the_scratch_drawing() {
         false
     );
     assert_eq!(app.automation_op(r#"{"op":"new"}"#)["ok"], false);
-    let _ = app.update(Message::SaveFile);
-    let _ = app.update(Message::SaveAs);
+    let _ = app.update(Message::Save(SaveMsg::File));
+    let _ = app.update(Message::Save(SaveMsg::As));
     assert!(app.active_modal.is_none());
     assert_eq!(app.active_tab, test);
     assert!(app.tabs[test].current_path.is_none());
-    assert!(app.active_save_jobs.is_empty());
+    assert!(app.file_jobs.active_save_jobs.is_empty());
     app.tabs[test].dirty = true;
     let _ = app.update(Message::AutoSave);
-    assert!(app.active_save_jobs.is_empty());
+    assert!(app.file_jobs.active_save_jobs.is_empty());
 }
 
 #[test]
@@ -286,10 +294,10 @@ fn block_test_parent_close_cancel_keeps_test_and_discard_removes_it() {
     let test_id = app.tabs[app.active_tab].id;
     let _ = app.on_tab_close(source);
     assert_eq!(app.active_modal, Some(ModalKind::BlockEditChanges));
-    let _ = app.update(Message::BlockEditChangesCancel);
+    let _ = app.update(Message::BlockEdit(BlockEditMsg::ChangesCancel));
     assert!(app.tabs.iter().any(|tab| tab.id == test_id));
     let _ = app.on_tab_close(source);
-    let _ = app.update(Message::BlockEditChangesDiscard);
+    let _ = app.update(Message::BlockEdit(BlockEditMsg::ChangesDiscard));
     assert!(!app.tabs.iter().any(|tab| tab.id == test_id));
     assert!(!app.tabs.iter().any(|tab| tab.block_test.is_some()));
 }
@@ -322,7 +330,7 @@ fn block_test_reordering_before_its_source_keeps_close_targets_stable() {
 #[test]
 fn block_test_unsaved_visibility_states_work_without_changing_the_editor() {
     let (mut app, source, _) = fixture();
-    let doc = &mut app.tabs[source].scene.document;
+    let doc = &mut app.tabs[source].scene.session.document;
     let owner = doc.block_records.get("SAMPLE").unwrap().handle;
     let first = doc.block_records.get("SAMPLE").unwrap().entity_handles[0];
     let mut line = Line::from_points(Vector3::new(10.0, 23.0, 0.0), Vector3::new(15.0, 23.0, 0.0));
@@ -332,10 +340,10 @@ fn block_test_unsaved_visibility_states_work_without_changing_the_editor() {
     crate::scene::block_visibility::add_state(doc, parameter, "Alternative", 0).unwrap();
     crate::scene::block_visibility::set_visible(doc, parameter, 0, &[second], false);
     crate::scene::block_visibility::set_visible(doc, parameter, 1, &[first], false);
-    let original = app.tabs[source].scene.document.clone();
+    let original = app.tabs[source].scene.session.document.clone();
     let _ = app.open_block_test(source);
     let test = app.active_tab;
-    let doc = &app.tabs[test].scene.document;
+    let doc = &app.tabs[test].scene.session.document;
     let model = doc.header.model_space_block_handle;
     let reference = doc
         .entities()
@@ -346,7 +354,7 @@ fn block_test_unsaved_visibility_states_work_without_changing_the_editor() {
     assert!(doc.dynamic_visibility_for_insert(reference).is_some());
     app.apply_visibility_state(reference, 1);
     app.finish_pending_history(test);
-    let doc = &app.tabs[test].scene.document;
+    let doc = &app.tabs[test].scene.session.document;
     let EntityType::Insert(insert) = doc.get_entity(reference).unwrap() else {
         unreachable!()
     };
@@ -360,16 +368,16 @@ fn block_test_unsaved_visibility_states_work_without_changing_the_editor() {
         panic!("expected the alternative line")
     };
     assert_eq!(line.start.y, 23.0);
-    assert_eq!(app.tabs[source].scene.document, original);
-    app.visibility_popup = Some(super::visibility::VisibilityPopup {
+    assert_eq!(app.tabs[source].scene.session.document, original);
+    app.block_dialogs.visibility_popup = Some(super::visibility::VisibilityPopup {
         insert_handle: reference,
         anchor: iced::Point::ORIGIN,
         items: vec!["Alternative".into()],
         current: Some(1),
     });
     let _ = app.close_block_test(test);
-    assert!(app.visibility_popup.is_none());
-    assert_eq!(app.tabs[source].scene.document, original);
+    assert!(app.block_dialogs.visibility_popup.is_none());
+    assert_eq!(app.tabs[source].scene.session.document, original);
 }
 
 /// A door, a window frame and a cat in `SAMPLE`, edited in a block test, with
@@ -377,7 +385,7 @@ fn block_test_unsaved_visibility_states_work_without_changing_the_editor() {
 /// its model-space reference and the hidden state's index.
 fn visibility_reference() -> (OpenCADStudio, usize, Handle, usize) {
     let (mut app, source, _) = fixture();
-    let doc = &mut app.tabs[source].scene.document;
+    let doc = &mut app.tabs[source].scene.session.document;
     let owner = doc.block_records.get("SAMPLE").unwrap().handle;
     let mut frame = Line::from_points(Vector3::new(10.0, 21.0, 0.0), Vector3::new(15.0, 21.0, 0.0));
     frame.common.owner_handle = owner;
@@ -394,12 +402,12 @@ fn visibility_reference() -> (OpenCADStudio, usize, Handle, usize) {
     let test = app.active_tab;
     let model = app.tabs[test]
         .scene
-        .document
+        .session.document
         .header
         .model_space_block_handle;
     let reference = app.tabs[test]
         .scene
-        .document
+        .session.document
         .entities()
         .find(|e| e.common().owner_handle == model && matches!(e, EntityType::Insert(_)))
         .unwrap()
@@ -446,7 +454,7 @@ fn block_visibility_state_leaves_a_definition_hidden_member_hidden() {
     use crate::scene::block_visibility;
     let (mut app, source, _) = fixture();
     let (shutter, hidden) = {
-        let doc = &mut app.tabs[source].scene.document;
+        let doc = &mut app.tabs[source].scene.session.document;
         let owner = doc.block_records.get("SAMPLE").unwrap().handle;
         let mut shutter =
             Line::from_points(Vector3::new(10.0, 24.0, 0.0), Vector3::new(15.0, 24.0, 0.0));
@@ -473,7 +481,7 @@ fn block_visibility_state_leaves_a_definition_hidden_member_hidden() {
     let _ = app.open_block_test(source);
     let test = app.active_tab;
     let reference = {
-        let doc = &app.tabs[test].scene.document;
+        let doc = &app.tabs[test].scene.session.document;
         let model = doc.header.model_space_block_handle;
         doc.entities()
             .find(|entity| {
@@ -486,7 +494,7 @@ fn block_visibility_state_leaves_a_definition_hidden_member_hidden() {
     app.apply_visibility_state(reference, hidden);
     app.finish_pending_history(test);
 
-    let doc = &app.tabs[test].scene.document;
+    let doc = &app.tabs[test].scene.session.document;
     let EntityType::Insert(insert) = doc.get_entity(reference).unwrap() else {
         unreachable!()
     };
@@ -524,7 +532,7 @@ fn block_test_visibility_state_hides_only_the_controlled_member() {
     app.apply_visibility_state(reference, hidden);
     app.finish_pending_history(test);
 
-    let doc = &app.tabs[test].scene.document;
+    let doc = &app.tabs[test].scene.session.document;
     let EntityType::Insert(insert) = doc.get_entity(reference).unwrap() else {
         unreachable!()
     };
@@ -617,12 +625,12 @@ fn block_test_lookup_choice_evaluates_temporary_reference_only() {
         .br_handle;
     let line = app.tabs[source]
         .scene
-        .document
+        .session.document
         .block_records
         .get("SAMPLE")
         .unwrap()
         .entity_handles[0];
-    let doc = &mut app.tabs[source].scene.document;
+    let doc = &mut app.tabs[source].scene.session.document;
     let parameter = distance::create(
         doc,
         definition,
@@ -659,11 +667,11 @@ fn block_test_lookup_choice_evaluates_temporary_reference_only() {
     table.expressions = vec!["2".into(), "Small".into(), "4".into(), "Large".into()];
     block_lookup::apply_table(doc, definition, lookup_parameter, table).unwrap();
 
-    let source_before = app.tabs[source].scene.document.clone();
+    let source_before = app.tabs[source].scene.session.document.clone();
     let _ = app.open_block_test(source);
     let test = app.active_tab;
     let insert = app.tabs[test].block_test.as_ref().unwrap().insert;
-    app.tabs[test].scene.selected.insert(insert);
+    app.tabs[test].scene.session.selection_set.selected.insert(insert);
     app.tabs[test].selected_handle = Some(insert);
     app.refresh_properties();
     let lookup_property = app.tabs[test]
@@ -686,27 +694,27 @@ fn block_test_lookup_choice_evaluates_temporary_reference_only() {
     assert_eq!(options, &["Small", "Large"]);
 
     let key = *key;
-    let _ = app.update(super::Message::PropBlockChoice { key, index: 1 });
-    let EntityType::Insert(evaluated) = app.tabs[test].scene.document.get_entity(insert).unwrap()
+    let _ = app.update(super::Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
+    let EntityType::Insert(evaluated) = app.tabs[test].scene.session.document.get_entity(insert).unwrap()
     else {
         panic!("expected the temporary Test Block reference")
     };
     assert_ne!(evaluated.block_name, "SAMPLE");
     let member = app.tabs[test]
         .scene
-        .document
+        .session.document
         .block_records
         .get(&evaluated.block_name)
         .unwrap()
         .entity_handles[0];
-    let EntityType::Line(line) = app.tabs[test].scene.document.get_entity(member).unwrap() else {
+    let EntityType::Line(line) = app.tabs[test].scene.session.document.get_entity(member).unwrap() else {
         panic!("expected the materialized line")
     };
     assert_eq!(line.start, Vector3::new(12.0, 20.0, 0.0));
     assert_eq!(line.end, Vector3::new(17.0, 20.0, 0.0));
-    assert_eq!(app.tabs[source].scene.document, source_before);
+    assert_eq!(app.tabs[source].scene.session.document, source_before);
     assert!(matches!(
-        block_lookup::table(&app.tabs[test].scene.document, definition, lookup_parameter).unwrap(),
+        block_lookup::table(&app.tabs[test].scene.session.document, definition, lookup_parameter).unwrap(),
         Some((_, BlockLookupAction { row_count: 2, .. }))
     ));
 }
@@ -725,12 +733,12 @@ fn window_widgets_apply_visibility_and_lookup_to_the_reference() {
         .br_handle;
     let line = app.tabs[source]
         .scene
-        .document
+        .session.document
         .block_records
         .get("SAMPLE")
         .unwrap()
         .entity_handles[0];
-    let doc = &mut app.tabs[source].scene.document;
+    let doc = &mut app.tabs[source].scene.session.document;
     let mut frame = Line::from_points(Vector3::new(10.0, 21.0, 0.0), Vector3::new(15.0, 21.0, 0.0));
     frame.common.owner_handle = definition;
     let frame = doc.add_entity(EntityType::Line(frame)).unwrap();
@@ -774,7 +782,7 @@ fn window_widgets_apply_visibility_and_lookup_to_the_reference() {
     table.expressions = vec!["2".into(), "Small".into(), "4".into(), "Large".into()];
     block_lookup::apply_table(doc, definition, lookup, table).unwrap();
 
-    let original = app.tabs[source].scene.document.clone();
+    let original = app.tabs[source].scene.session.document.clone();
     let _ = app.open_block_test(source);
     let test = app.active_tab;
     let reference = app.tabs[test].block_test.as_ref().unwrap().insert;
@@ -793,7 +801,7 @@ fn window_widgets_apply_visibility_and_lookup_to_the_reference() {
     assert_eq!(lookup_widget.items, ["Small", "Large"]);
     assert_eq!(lookup_widget.current, Some(0));
 
-    let _ = app.update(Message::TestVisibilityPick(hidden));
+    let _ = app.update(Message::BlockStatePick(BlockStatePickMsg::TestVisibilityPick(hidden)));
     assert_eq!(
         app.test_block_widgets(test)
             .unwrap()
@@ -802,9 +810,9 @@ fn window_widgets_apply_visibility_and_lookup_to_the_reference() {
             .current,
         Some(hidden)
     );
-    assert_eq!(app.tabs[source].scene.document, original);
+    assert_eq!(app.tabs[source].scene.session.document, original);
 
-    let _ = app.update(Message::TestLookupPick(1));
+    let _ = app.update(Message::BlockStatePick(BlockStatePickMsg::TestLookupPick(1)));
     assert_eq!(
         app.test_block_widgets(test)
             .unwrap()
@@ -813,18 +821,18 @@ fn window_widgets_apply_visibility_and_lookup_to_the_reference() {
             .current,
         Some(1)
     );
-    let EntityType::Insert(insert) = app.tabs[test].scene.document.get_entity(reference).unwrap()
+    let EntityType::Insert(insert) = app.tabs[test].scene.session.document.get_entity(reference).unwrap()
     else {
         panic!("expected the temporary Test Block reference")
     };
     let member = app.tabs[test]
         .scene
-        .document
+        .session.document
         .block_records
         .get(&insert.block_name)
         .unwrap()
         .entity_handles[0];
-    let EntityType::Line(line) = app.tabs[test].scene.document.get_entity(member).unwrap() else {
+    let EntityType::Line(line) = app.tabs[test].scene.session.document.get_entity(member).unwrap() else {
         panic!("expected the materialized line")
     };
     assert_eq!(line.start, Vector3::new(12.0, 20.0, 0.0));
@@ -832,23 +840,23 @@ fn window_widgets_apply_visibility_and_lookup_to_the_reference() {
     assert_eq!(
         app.tabs[test]
             .scene
-            .document
+            .session.document
             .entities_in_block(&insert.block_name)
             .filter(|entity| entity.common().invisible)
             .count(),
         1,
         "the lookup pick keeps the hidden member hidden"
     );
-    assert_eq!(app.tabs[source].scene.document, original);
+    assert_eq!(app.tabs[source].scene.session.document, original);
 
     // Picks routed while a drawing tab is in front must not touch either the
     // source drawing or the Test Block window.
-    let test_before = app.tabs[test].scene.document.clone();
+    let test_before = app.tabs[test].scene.session.document.clone();
     app.active_tab = source;
-    let _ = app.update(Message::TestVisibilityPick(0));
-    let _ = app.update(Message::TestLookupPick(0));
-    assert_eq!(app.tabs[test].scene.document, test_before);
-    assert_eq!(app.tabs[source].scene.document, original);
+    let _ = app.update(Message::BlockStatePick(BlockStatePickMsg::TestVisibilityPick(0)));
+    let _ = app.update(Message::BlockStatePick(BlockStatePickMsg::TestLookupPick(0)));
+    assert_eq!(app.tabs[test].scene.session.document, test_before);
+    assert_eq!(app.tabs[source].scene.session.document, original);
     app.active_tab = test;
 
     // The floating lists live in the active viewport, so laying the whole
@@ -885,10 +893,10 @@ fn window_widgets_apply_visibility_and_lookup_to_the_reference() {
 #[test]
 fn widget_picks_on_a_drawing_tab_do_nothing() {
     let (mut app, source, _) = fixture();
-    let before = app.tabs[source].scene.document.clone();
-    let _ = app.update(Message::TestVisibilityPick(0));
-    let _ = app.update(Message::TestLookupPick(0));
-    assert_eq!(app.tabs[source].scene.document, before);
+    let before = app.tabs[source].scene.session.document.clone();
+    let _ = app.update(Message::BlockStatePick(BlockStatePickMsg::TestVisibilityPick(0)));
+    let _ = app.update(Message::BlockStatePick(BlockStatePickMsg::TestLookupPick(0)));
+    assert_eq!(app.tabs[source].scene.session.document, before);
     assert!(app.tabs[source].block_test.is_none());
 }
 
@@ -896,7 +904,7 @@ fn widget_picks_on_a_drawing_tab_do_nothing() {
 fn block_test_attributes_use_defaults_and_the_stored_base_point() {
     use document::entities::AttributeDefinition;
     let (mut app, source, _) = fixture();
-    let doc = &mut app.tabs[source].scene.document;
+    let doc = &mut app.tabs[source].scene.session.document;
     let owner = doc.block_records.get("SAMPLE").unwrap().handle;
     let mut attribute = AttributeDefinition::new("TAG".into(), "Value".into(), "default".into());
     attribute.insertion_point = Vector3::new(12.0, 23.0, 0.0);
@@ -911,7 +919,7 @@ fn block_test_attributes_use_defaults_and_the_stored_base_point() {
     doc.add_entity(EntityType::AttributeDefinition(fixed))
         .unwrap();
     let _ = app.open_block_test(source);
-    let doc = &app.tabs[app.active_tab].scene.document;
+    let doc = &app.tabs[app.active_tab].scene.session.document;
     let model = doc.header.model_space_block_handle;
     let insert = doc
         .entities()
@@ -949,7 +957,7 @@ fn block_test_close_others_discards_the_test_without_prompting() {
     let _ = app.open_block_test(source);
     app.tabs[app.active_tab].dirty = true;
     let test = app.tabs[app.active_tab].id;
-    let _ = app.update(Message::DocTabCloseOthers(source));
+    let _ = app.update(Message::DocTab(DocTabMsg::CloseOthers(source)));
     assert!(!app.tabs.iter().any(|tab| tab.id == test));
     assert!(app.active_modal.is_none());
     assert!(app.tabs[source].active_block_edit.is_some());
@@ -966,12 +974,12 @@ fn lookup_choice_tab() -> (OpenCADStudio, usize) {
         .br_handle;
     let line = app.tabs[source]
         .scene
-        .document
+        .session.document
         .block_records
         .get("SAMPLE")
         .unwrap()
         .entity_handles[0];
-    let doc = &mut app.tabs[source].scene.document;
+    let doc = &mut app.tabs[source].scene.session.document;
     let parameter = distance::create(
         doc,
         definition,
@@ -1011,7 +1019,7 @@ fn lookup_choice_tab() -> (OpenCADStudio, usize) {
     let _ = app.open_block_test(source);
     let test = app.active_tab;
     let insert = app.tabs[test].block_test.as_ref().unwrap().insert;
-    app.tabs[test].scene.selected.insert(insert);
+    app.tabs[test].scene.session.selection_set.selected.insert(insert);
     app.tabs[test].selected_handle = Some(insert);
     app.refresh_properties();
     (app, test)
@@ -1039,7 +1047,7 @@ fn open_lookup_list(
     tab: usize,
 ) -> crate::scene::model::object::BlockParameterKey {
     let key = lookup_choice_key(app, tab);
-    let _ = app.update(Message::PropBlockPickerToggle { key, quick: false });
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerToggle { key, quick: false }));
     assert_eq!(
         app.tabs[tab].properties.open_block_picker,
         Some((key, false))
@@ -1062,7 +1070,7 @@ fn dynamic_value_list_stays_open_across_a_rebuild_of_the_same_rows() {
 fn dynamic_value_list_closes_when_its_row_leaves_the_panel() {
     let (mut app, test) = lookup_choice_tab();
     open_lookup_list(&mut app, test);
-    app.tabs[test].scene.selected.clear();
+    app.tabs[test].scene.session.selection_set.selected.clear();
     app.tabs[test].selected_handle = None;
     app.refresh_properties();
     assert_eq!(app.tabs[test].properties.open_block_picker, None);
@@ -1077,7 +1085,7 @@ fn switching_tabs_closes_the_dynamic_value_list() {
     );
     open_lookup_list(&mut app, test);
     let other = (test + 1) % app.tabs.len();
-    let _ = app.update(Message::TabSwitch(other));
+    let _ = app.update(Message::Tab(TabMsg::Switch(other)));
     assert_eq!(app.tabs[test].properties.open_block_picker, None);
 }
 
@@ -1091,10 +1099,10 @@ fn a_list_whose_row_is_gone_closes_even_when_other_choices_remain() {
         parameter: document::Handle::new(0x7fff),
         ..real
     };
-    let _ = app.update(Message::PropBlockPickerToggle {
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerToggle {
         key: stale,
         quick: false,
-    });
+    }));
     app.refresh_properties();
     assert_eq!(app.tabs[test].properties.open_block_picker, None);
 }
@@ -1105,7 +1113,7 @@ fn a_list_whose_row_is_gone_closes_even_when_other_choices_remain() {
 fn choosing_a_row_closes_the_list() {
     let (mut app, test) = lookup_choice_tab();
     let key = open_lookup_list(&mut app, test);
-    let _ = app.update(Message::PropBlockChoice { key, index: 1 });
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
     assert_eq!(app.tabs[test].properties.open_block_picker, None);
     let value = app.tabs[test]
         .properties
@@ -1128,10 +1136,10 @@ fn choosing_a_row_closes_the_list() {
 fn the_overlay_escape_is_not_repeated_onto_the_selection() {
     let (mut app, test) = lookup_choice_tab();
     let key = open_lookup_list(&mut app, test);
-    let _ = app.update(Message::PropBlockPickerDismiss { key, quick: false });
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerDismiss { key, quick: false }));
     assert_eq!(app.tabs[test].properties.open_block_picker, None);
-    let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
-    assert!(!app.tabs[test].scene.selected.is_empty());
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())));
+    assert!(!app.tabs[test].scene.session.selection_set.selected.is_empty());
 }
 
 /// A list whose panel is hidden is not on screen; its guard must let the keys
@@ -1140,9 +1148,9 @@ fn the_overlay_escape_is_not_repeated_onto_the_selection() {
 fn a_hidden_properties_panel_does_not_swallow_escape() {
     let (mut app, test) = lookup_choice_tab();
     open_lookup_list(&mut app, test);
-    app.show_properties = false;
-    let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
-    assert!(app.tabs[test].scene.selected.is_empty());
+    app.panels_shown.show_properties = false;
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())));
+    assert!(app.tabs[test].scene.session.selection_set.selected.is_empty());
 }
 
 /// The same rule for the Quick Properties copy, whose visibility is its own
@@ -1151,14 +1159,14 @@ fn a_hidden_properties_panel_does_not_swallow_escape() {
 fn a_hidden_quick_properties_copy_does_not_swallow_escape() {
     let (mut app, test) = lookup_choice_tab();
     let key = lookup_choice_key(&app, test);
-    let _ = app.update(Message::PropBlockPickerToggle { key, quick: true });
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerToggle { key, quick: true }));
     assert_eq!(
         app.tabs[test].properties.open_block_picker,
         Some((key, true))
     );
-    assert!(!app.quick_properties);
-    let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
-    assert!(app.tabs[test].scene.selected.is_empty());
+    assert!(!app.prefs.quick_properties);
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())));
+    assert!(app.tabs[test].scene.session.selection_set.selected.is_empty());
 }
 
 /// A pallet on a collapsed auto-hiding edge is not painted; its open list
@@ -1171,16 +1179,16 @@ fn a_collapsed_auto_hiding_edge_does_not_swallow_escape() {
     let (mut app, test) = lookup_choice_tab();
     open_lookup_list(&mut app, test);
     let _ = app.on_dock(DockMsg::AutoCollapseToggle(PanelId::Properties));
-    assert!(app.dock.edge_auto_hide(DockSide::Left));
-    assert_eq!(app.dock_peek, None);
+    assert!(app.dock_ui.dock.edge_auto_hide(DockSide::Left));
+    assert_eq!(app.dock_ui.dock_peek, None);
     assert!(!app.dock_edge_expanded(DockSide::Left));
     assert!(
         app.tabs[test].properties.open_block_picker.is_some(),
         "the list is still open, so the guard is what lets the key through"
     );
 
-    let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
-    assert!(app.tabs[test].scene.selected.is_empty());
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())));
+    assert!(app.tabs[test].scene.session.selection_set.selected.is_empty());
 }
 
 /// The same edge, expanded by a hover, draws its pallet again; its open list
@@ -1193,12 +1201,12 @@ fn an_expanded_auto_hiding_edge_still_owns_its_list_keys() {
     open_lookup_list(&mut app, test);
     let _ = app.on_dock(DockMsg::AutoCollapseToggle(PanelId::Properties));
     let _ = app.on_dock(DockMsg::Hover(PanelId::Properties));
-    let _ = app.on_dock(DockMsg::HoverSettled(app.dock_hover_gen));
-    assert_eq!(app.dock_peek, Some(PanelId::Properties));
+    let _ = app.on_dock(DockMsg::HoverSettled(app.dock_ui.dock_hover_gen));
+    assert_eq!(app.dock_ui.dock_peek, Some(PanelId::Properties));
 
-    let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())));
     assert_eq!(app.tabs[test].properties.open_block_picker, None);
-    assert!(!app.tabs[test].scene.selected.is_empty());
+    assert!(!app.tabs[test].scene.session.selection_set.selected.is_empty());
 }
 
 /// A docked group behind another group's tab is not painted either, so its
@@ -1210,14 +1218,14 @@ fn a_list_behind_another_group_tab_does_not_swallow_escape() {
 
     let (mut app, test) = lookup_choice_tab();
     open_lookup_list(&mut app, test);
-    app.show_block_palette = true;
-    app.dock.left.push(DockGroup::single(PanelId::BlockPalette));
-    assert!(app.dock.show_group(DockSide::Left, 1));
+    app.panels_shown.show_block_palette = true;
+    app.dock_ui.dock.left.push(DockGroup::single(PanelId::BlockPalette));
+    assert!(app.dock_ui.dock.show_group(DockSide::Left, 1));
     assert!(app.dock_panel_visible(PanelId::Properties));
     assert!(!app.dock_panel_on_screen(PanelId::Properties));
 
-    let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
-    assert!(app.tabs[test].scene.selected.is_empty());
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())));
+    assert!(app.tabs[test].scene.session.selection_set.selected.is_empty());
 }
 
 /// A floating pallet collapsed by its own toggle is not painted; its open
@@ -1228,7 +1236,7 @@ fn a_collapsed_floating_properties_pallet_does_not_swallow_escape() {
 
     let (mut app, test) = lookup_choice_tab();
     open_lookup_list(&mut app, test);
-    assert!(app.dock.float(FloatPanel::new(
+    assert!(app.dock_ui.dock.float(FloatPanel::new(
         PanelId::Properties,
         40.0,
         40.0,
@@ -1236,12 +1244,12 @@ fn a_collapsed_floating_properties_pallet_does_not_swallow_escape() {
         400.0
     )));
     let _ = app.on_dock(DockMsg::AutoCollapseToggle(PanelId::Properties));
-    assert!(app.dock.auto_collapse(PanelId::Properties));
-    assert_eq!(app.dock_peek, None);
+    assert!(app.dock_ui.dock.auto_collapse(PanelId::Properties));
+    assert_eq!(app.dock_ui.dock_peek, None);
     assert!(!app.dock_panel_on_screen(PanelId::Properties));
 
-    let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
-    assert!(app.tabs[test].scene.selected.is_empty());
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())));
+    assert!(app.tabs[test].scene.session.selection_set.selected.is_empty());
 }
 
 /// Quick Properties switched off in Drafting Settings takes its list with it,
@@ -1249,29 +1257,29 @@ fn a_collapsed_floating_properties_pallet_does_not_swallow_escape() {
 /// open before the panel went away.
 #[test]
 fn drafting_settings_drops_a_quick_properties_list_with_the_panel() {
-    use crate::ui::window::drafting_settings::DraftingSettingsState;
+    
 
     let (mut app, test) = lookup_choice_tab();
-    app.quick_properties = true;
+    app.prefs.quick_properties = true;
     let key = lookup_choice_key(&app, test);
-    let _ = app.update(Message::PropBlockPickerToggle { key, quick: true });
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerToggle { key, quick: true }));
     assert_eq!(
         app.tabs[test].properties.open_block_picker,
         Some((key, true))
     );
 
-    let mut state = DraftingSettingsState::from_app(&app);
+    let mut state = crate::app::drafting_settings::drafting_settings_from_app(&app);
     state.quick_props_on = false;
-    app.drafting_settings_state = Some(state);
+    app.drafting_settings.drafting_settings_state = Some(state);
     assert!(app.apply_drafting_settings());
     assert_eq!(
         app.tabs[test].properties.open_block_picker, None,
         "the list goes with the panel that showed it"
     );
 
-    let mut state = DraftingSettingsState::from_app(&app);
+    let mut state = crate::app::drafting_settings::drafting_settings_from_app(&app);
     state.quick_props_on = true;
-    app.drafting_settings_state = Some(state);
+    app.drafting_settings.drafting_settings_state = Some(state);
     assert!(app.apply_drafting_settings());
     assert_eq!(
         app.tabs[test].properties.open_block_picker, None,
@@ -1283,22 +1291,22 @@ fn drafting_settings_drops_a_quick_properties_list_with_the_panel() {
 /// the same way as a block picker.
 #[test]
 fn drafting_settings_drops_a_quick_choice_list_with_the_panel() {
-    use crate::ui::window::drafting_settings::DraftingSettingsState;
+    
 
     let (mut app, test) = lookup_choice_tab();
-    app.quick_properties = true;
-    let _ = app.update(Message::PropChoiceToggle {
+    app.prefs.quick_properties = true;
+    let _ = app.update(Message::Prop(PropMsg::ChoiceToggle {
         field: "bedit_units",
         quick: true,
-    });
+    }));
     assert_eq!(
         app.tabs[test].properties.open_choice,
         Some(("bedit_units", true))
     );
 
-    let mut state = DraftingSettingsState::from_app(&app);
+    let mut state = crate::app::drafting_settings::drafting_settings_from_app(&app);
     state.quick_props_on = false;
-    app.drafting_settings_state = Some(state);
+    app.drafting_settings.drafting_settings_state = Some(state);
     assert!(app.apply_drafting_settings());
     assert_eq!(
         app.tabs[test].properties.open_choice, None,
@@ -1310,15 +1318,15 @@ fn drafting_settings_drops_a_quick_choice_list_with_the_panel() {
 /// so a list open there stays open.
 #[test]
 fn drafting_settings_keeps_the_docked_list_when_quick_properties_goes_off() {
-    use crate::ui::window::drafting_settings::DraftingSettingsState;
+    
 
     let (mut app, test) = lookup_choice_tab();
     let key = open_lookup_list(&mut app, test);
-    app.quick_properties = true;
+    app.prefs.quick_properties = true;
 
-    let mut state = DraftingSettingsState::from_app(&app);
+    let mut state = crate::app::drafting_settings::drafting_settings_from_app(&app);
     state.quick_props_on = false;
-    app.drafting_settings_state = Some(state);
+    app.drafting_settings.drafting_settings_state = Some(state);
     assert!(app.apply_drafting_settings());
     assert_eq!(
         app.tabs[test].properties.open_block_picker,

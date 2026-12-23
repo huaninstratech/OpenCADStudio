@@ -32,7 +32,9 @@ for worker-thread access. A panic in the callback fails plugin loading.
 `HostApi::document_path(tab_id)` returns the saved path for a document tab.
 
 V6 adds a typed system-variable interface. This fork currently implements
-`CLAYER` (current drawing layer) and `SNAPANG` (snap-angle degrees). Unknown
+`CLAYER` (current drawing layer), `SNAPANG` (snap-angle degrees) and the
+pattern, scale and angle the next `HATCH` starts with (`HPNAME`, `HPSCALE`,
+`HPANG` in degrees). Unknown
 variables return an error rather than silently accepting a value.
 
 ### High-level layout
@@ -168,6 +170,9 @@ useful when the plugin spawns a background worker (for example, the Python REPL'
 mutation thread) that needs to read the document snapshot or apply mutations
 without blocking the runner loop. Obtain it from `HostApi::plugin_request_sender()`;
 it is only available when the plugin is hosted out-of-process by a V4 runner.
+A sender acts on the tab it was taken on; after a successful
+`TableOperation::DrawingOpen` sent through it, it acts on the opened drawing, so a
+worker that opens a drawing and then runs a command (`PAGESETUP`) runs it there.
 
 ```rust
 use ocs_plugin_api::host::{

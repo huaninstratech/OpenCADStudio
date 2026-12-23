@@ -13,6 +13,9 @@ rust-version = "1.86"
 # Deploy: one static binary plus the web bundle and a folder of drawings
 # (see crates/ocs_web/README.md).
 
+[lints]
+workspace = true
+
 [dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs"] }

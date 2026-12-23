@@ -4,6 +4,8 @@
 use super::*;
 use crate::app::{Message, OpenCADStudio};
 use iced::Task;
+pub use crate::ui::messages::ContextGroup;
+use crate::ui::messages::MTextMsg;
 
 /// A tag under text the editor just changed by itself: the stack AutoStack
 /// made, or the marker of the list item a typed marker made. The index is
@@ -12,21 +14,6 @@ use iced::Task;
 pub enum SmartTag {
     Stack(usize),
     List(usize),
-}
-
-/// The submenus of the right-click menu; one is open at a time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContextGroup {
-    Suggestions,
-    PasteSpecial,
-    Symbol,
-    Alignment,
-    Lists,
-    Columns,
-    Case,
-    Charset,
-    RemoveFormatting,
-    Settings,
 }
 
 /// The right-click menu while it is open: where, the open submenu, and the
@@ -58,7 +45,7 @@ impl OpenCADStudio {
     /// Right-click on the text at visible offset `offset`: the caret goes
     /// there unless it is inside the selection, and the menu opens.
     pub(in crate::app) fn mtext_context_open(&mut self, at: iced::Point, offset: usize) {
-        let language = self.spell_prefs.language.clone();
+        let language = self.prefs.spell.language.clone();
         let Some(ed) = self.mtext_editor.as_mut() else {
             return;
         };
@@ -117,7 +104,7 @@ impl OpenCADStudio {
             Some(ed) => ed.selected_range().start,
             None => return,
         };
-        match self.mtext_clipboard.clone() {
+        match self.mtext_ui.mtext_clipboard.clone() {
             Some((plain, fragment)) if plain.replace('\r', "") == text => {
                 self.raw_paste_fragment(&fragment)
             }
@@ -174,10 +161,10 @@ impl OpenCADStudio {
             })
             .collect();
         if add {
-            let source = self.spell_prefs.current_custom;
-            let mut words = match source.and_then(|n| self.spell_prefs.custom_files.get(n)) {
+            let source = self.prefs.spell.current_custom;
+            let mut words = match source.and_then(|n| self.prefs.spell.custom_files.get(n)) {
                 Some(path) => crate::app::commands::read_word_file(path),
-                None => self.spell_prefs.custom.clone(),
+                None => self.prefs.spell.custom.clone(),
             };
             if !words.iter().any(|w| w.eq_ignore_ascii_case(&word)) {
                 words.push(word);
@@ -233,7 +220,7 @@ impl OpenCADStudio {
                 }
             }
             "REDO" => {
-                let _ = self.update(Message::MTextUndo);
+                let _ = self.update(Message::MText(MTextMsg::Undo));
                 if let Some(ed) = self.mtext_editor.as_mut() {
                     ed.list_tag_removed = false;
                     ed.smart_tag = Some(SmartTag::List(at));

@@ -3,14 +3,79 @@ use super::super::util::*;
 
 impl OpenCADStudio {
     pub(in crate::app) fn on_viewport_move_inner(&mut self, p: Point) -> Task<Message> {
+        self.with_entered_viewport_snap_clip(|app| app.move_viewport_pointer(p))
+    }
+
+    /// The end that stays put while a plain line's other end is stretched by
+    /// its grip alone: where the line's perpendicular and tangent feet drop
+    /// from. `None` for any other grip edit.
+    fn stretched_line_fixed_end(
+        &self,
+        grip: &crate::scene::pick::grip::GripEdit,
+    ) -> Option<glam::DVec3> {
+        let [target] = grip.targets.as_slice() else {
+            return None;
+        };
+        if grip.mode != crate::scene::pick::grip::GripEditMode::Stretch || target.is_translate {
+            return None;
+        }
+        // The line as it was before the drag: the document copy follows the
+        // cursor.
+        let Some((_, document::EntityType::Line(line))) = self
+            .grip_edit
+            .grip_originals
+            .iter()
+            .find(|(handle, _)| *handle == grip.handle)
+        else {
+            return None;
+        };
+        let start = glam::DVec3::new(line.start.x, line.start.y, line.start.z);
+        let end = glam::DVec3::new(line.end.x, line.end.y, line.end.z);
+        let tolerance = 1e-9 * (1.0 + start.distance(end));
+        if grip.origin_world.distance(start) <= tolerance {
+            Some(end)
+        } else if grip.origin_world.distance(end) <= tolerance {
+            Some(start)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::app) fn plain_point_preview_allowed(&self, i: usize, viewport_editing: bool) -> bool {
+        (self.tabs[i].scene.session.current_layout == "Model" || viewport_editing)
+            && self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
+                !command.needs_entity_pick()
+                    && !command.object_point_pick().is_some_and(|c| c.needs_structure_point_pick())
+                    && !command.tangent_input().is_some_and(|c| c.needs_tangent_pick())
+                    && !command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering())
+                    && !command.drag_selection().is_some_and(|c| c.window_corner_pick())
+                    && !command.point_step_details().is_some_and(|cap| cap.wants_raw_point())
+                    && command.cursor_constraint().and_then(|c| c.cursor_axis()).is_none()
+            })
+            && !self.keys.shift_down
+            && self.keys.angle_override.is_none()
+            && self.keys.axis_lock_dir.is_none()
+            && !(self.snapper.grid_snap()
+                || !self.snapper.tracking_points.is_empty()
+                || self.snapper.parallel_ref.is_some()
+                || (self.snapper.snap_enabled
+                    && self.snapper.is_on(crate::snap::SnapType::Parallel)))
+    }
+
+    fn move_viewport_pointer(&mut self, p: Point) -> Task<Message> {
         crate::perf::note_pointer_move();
         // A ribbon dropdown is open over the viewport. Its backdrop
         // cannot swallow cursor motion — in iced 0.14 mouse_area/opaque
         // capture only button presses, never CursorMoved — so the move
         // leaks through the stack to the pane mouse_area beneath and
         // would track the crosshair over the dropdown's empty areas.
-        // Drop the move here instead. (#227)
-        if self.ribbon.open_dropdown.is_some() || self.color_picker.is_some() {
+        // Drop the move here instead. (#227) Its position is still kept: a
+        // middle press over the dropdown closes it and starts a pan from
+        // there, and a stale position made the view jump by the distance
+        // the cursor had travelled meanwhile (#5098).
+        if self.ribbon.open_dropdown.is_some() || self.colors.color_picker.is_some() {
+            let i = self.active_tab;
+            self.tabs[i].scene.selection.borrow_mut().input.last_move_pos = Some(p);
             return Task::none();
         }
         let i = self.active_tab;
@@ -18,11 +83,13 @@ impl OpenCADStudio {
         let move_started = Instant::now();
         self.tabs[i].measurement.live_visible = true;
         self.tabs[i].scene.selection.borrow_mut().input.pointer_away = false;
+        // Geometry Cleanup: a marker under the pointer opens its menu.
+        self.geometry_cleanup_pointer(i, p);
         self.nav_pointer_moved(i, p);
         if let Some(task) = self.start_drag_move(i, p) {
             return Task::batch([task, self.on_viewport_move(p)]);
         }
-        self.constraint_glyph_tooltip = None;
+        self.constraint_ui.constraint_glyph_tooltip = None;
         if self.tabs[i].active_cmd.is_none() {
             let constraint_hover = self
                 .constraint_glyph_under(i, p)
@@ -42,7 +109,7 @@ impl OpenCADStudio {
         if self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|command| command.selection_path().is_some())
+            .is_some_and(|command| command.selection_options().and_then(|c| c.selection_path()).is_some())
         {
             let world = self.cursor_world_at(i, p);
             self.refresh_path_selection_preview(i, world);
@@ -50,14 +117,14 @@ impl OpenCADStudio {
         // Modifier-driven selection must be known before cursor_plane/axis and
         // drafting constraints are read, not merely before the final callback.
         if let Some(command) = self.tabs[i].active_cmd.as_mut() {
-            command.set_ctrl(self.ctrl_down);
-            command.set_shift(self.shift_down);
+            if let Some(c) = command.modifier_keys_mut() { c.set_ctrl(self.keys.ctrl_down) }
+            if let Some(c) = command.modifier_keys_mut() { c.set_shift(self.keys.shift_down) }
         }
         let pre_grip_ms = crate::perf::elapsed_ms(perf_move.then_some(move_started));
 
         // UCS icon grip drag: map the cursor onto the UCS plane and
         // slide the origin / rotate the axis. Short-circuits pan & snap.
-        if let Some(kind) = self.ucs_grip_drag {
+        if let Some(kind) = self.ucs_icon_ui.ucs_grip_drag {
             self.drag_ucs_grip(i, kind, p);
             self.tabs[i]
                 .scene
@@ -75,14 +142,14 @@ impl OpenCADStudio {
         let (svw, svh) = self.tabs[i].scene.selection.borrow().view.vp_size;
         let cube_tile = match self.tabs[i]
             .scene
-            .active_viewport
+            .session.active_viewport
             .and_then(|h| self.tabs[i].scene.viewport_screen_rect(h, (svw, svh)))
         {
             Some(rect) => rect,
             None => self.tabs[i].scene.active_model_tile_bounds(svw, svh),
         };
         let cam_rot = self.tabs[i].scene.active_view_rotation_mat();
-        self.tabs[i].scene.viewcube_hover.set(hover_id(
+        self.tabs[i].scene.view_state.viewcube_hover.set(hover_id(
             p.x - cube_tile.x,
             p.y - cube_tile.y,
             cube_tile.width,
@@ -90,12 +157,12 @@ impl OpenCADStudio {
             cam_rot,
             VIEWCUBE_PX,
         ));
-        self.tabs[i].scene.viewcube_opacity.set(
+        self.tabs[i].scene.view_state.viewcube_opacity.set(
             crate::scene::pipeline::viewcube::viewcube_opacity(
                 p.x - cube_tile.x,
                 p.y - cube_tile.y,
                 cube_tile.width,
-                self.navvcube_opacity,
+                self.prefs.navvcube_opacity,
             ),
         );
 
@@ -110,7 +177,7 @@ impl OpenCADStudio {
             self.update_grip_hover(i, p);
 
             // UCS icon hover highlight (suppressed mid grip-drag).
-            self.ucs_icon_hover = self.ucs_grip_drag.is_none()
+            self.ucs_icon_ui.ucs_icon_hover = self.ucs_icon_ui.ucs_grip_drag.is_none()
                 && !self.custom_block_grip_at_cursor(i, p, svw, svh)
                 && self
                     .ucs_icon_hit_info(i, svw, svh)
@@ -135,9 +202,9 @@ impl OpenCADStudio {
                 // mostly moved along; the orbit Shift brings is for a drag
                 // that starts with it (#2155).
                 let constrained_from = sel.input.middle_pan_from.filter(|_| {
-                    self.shift_down
+                    self.keys.shift_down
                         && !self.tabs[i].orbit_mode
-                        && self.navigation_style == crate::app::settings::NavigationStyle::Cad
+                        && self.prefs.navigation_style == crate::app::settings::NavigationStyle::Cad
                 });
                 if let Some(from) = constrained_from {
                     if (p.x - from.x).abs() >= (p.y - from.y).abs() {
@@ -161,8 +228,8 @@ impl OpenCADStudio {
                     } else {
                         0.0
                     };
-                    if self.tabs[i].scene.active_viewport.is_some()
-                        && !self.tabs[i].scene.navigation_locked()
+                    if self.tabs[i].scene.session.active_viewport.is_some()
+                        && !self.tabs[i].scene.session.navigation_locked()
                     {
                         self.tabs[i].scene.pan_active_viewport(dx, 0.0, bounds);
                         self.tabs[i].scene.zoom_active_viewport(zoom_delta, None);
@@ -177,11 +244,11 @@ impl OpenCADStudio {
                             width: bounds.width,
                             height: bounds.height,
                         };
-                        let mut camera = self.tabs[i].scene.camera.borrow_mut();
+                        let mut camera = self.tabs[i].scene.view_state.camera.borrow_mut();
                         camera.pan_screen(dx, 0.0, bounds.height);
                         camera.zoom_about_point(local, local_bounds, zoom_delta);
                     }
-                    self.tabs[i].scene.camera_generation += 1;
+                    self.tabs[i].scene.epochs.camera_generation += 1;
                     self.tabs[i]
                         .scene
                         .record_nav_perf(crate::scene::NavPerfOp::Zoom, move_started);
@@ -202,9 +269,9 @@ impl OpenCADStudio {
                 if action == NavAction::Roll {
                     drop(sel);
                     let scene = &self.tabs[i].scene;
-                    if scene.active_viewport.is_none() && scene.current_layout == "Model" {
-                        scene.camera.borrow_mut().roll_by(dx * 0.005);
-                        self.tabs[i].scene.camera_generation += 1;
+                    if scene.session.active_viewport.is_none() && scene.session.current_layout == "Model" {
+                        scene.view_state.camera.borrow_mut().roll_by(dx * 0.005);
+                        self.tabs[i].scene.epochs.camera_generation += 1;
                     }
                     self.tabs[i]
                         .scene
@@ -215,11 +282,11 @@ impl OpenCADStudio {
                     return Task::none();
                 }
                 if action == NavAction::Orbit && constrained_from.is_none() {
-                    if self.tabs[i].scene.active_viewport.is_some() {
+                    if self.tabs[i].scene.session.active_viewport.is_some() {
                         // Orbit the floating viewport's own model view.
                         drop(sel);
                         self.tabs[i].scene.orbit_active_viewport(dx, dy);
-                        self.tabs[i].scene.camera_generation += 1;
+                        self.tabs[i].scene.epochs.camera_generation += 1;
                         self.tabs[i]
                             .scene
                             .record_nav_perf(crate::scene::NavPerfOp::Rotate, move_started);
@@ -230,8 +297,8 @@ impl OpenCADStudio {
                             .input
                             .middle_last_pos = Some(p);
                         return Task::none();
-                    } else if self.tabs[i].scene.current_layout == "Model"
-                        && self.navigation_style == crate::app::settings::NavigationStyle::Catia
+                    } else if self.tabs[i].scene.session.current_layout == "Model"
+                        && self.prefs.navigation_style == crate::app::settings::NavigationStyle::Catia
                         && !self.tabs[i].orbit_mode
                     {
                         // CATIA turns the view about the screen centre: an
@@ -249,14 +316,14 @@ impl OpenCADStudio {
                         let (ax, ay) = (last.x - center.x, last.y - center.y);
                         let (bx, by) = (p.x - center.x, p.y - center.y);
                         {
-                            let mut camera = self.tabs[i].scene.camera.borrow_mut();
+                            let mut camera = self.tabs[i].scene.view_state.camera.borrow_mut();
                             if ax.hypot(ay) <= ring {
                                 camera.trackball(dx, dy);
                             } else {
                                 camera.roll_by((ax * by - ay * bx).atan2(ax * bx + ay * by));
                             }
                         }
-                        self.tabs[i].scene.camera_generation += 1;
+                        self.tabs[i].scene.epochs.camera_generation += 1;
                         self.tabs[i]
                             .scene
                             .record_nav_perf(crate::scene::NavPerfOp::Rotate, move_started);
@@ -267,7 +334,7 @@ impl OpenCADStudio {
                             .input
                             .middle_last_pos = Some(p);
                         return Task::none();
-                    } else if self.tabs[i].scene.current_layout == "Model" {
+                    } else if self.tabs[i].scene.session.current_layout == "Model" {
                         if sel.orbit.pivot.is_none() {
                             let scene = &self.tabs[i].scene;
                             let bounds = scene.active_model_tile_bounds(vp_size.0, vp_size.1);
@@ -281,14 +348,14 @@ impl OpenCADStudio {
                                     .surface_pivot_at(bounds, grabbed)
                                     .or_else(|| scene.orbit_pivot())
                                     .or_else(|| scene.view_center_surface_pivot(bounds))
-                                    .unwrap_or_else(|| scene.camera.borrow().target),
+                                    .unwrap_or_else(|| scene.view_state.camera.borrow().target),
                             );
                         }
                         let pivot = sel.orbit.pivot;
                         drop(sel);
                         self.tabs[i].scene.refresh_projection_bounds();
-                        self.tabs[i].scene.camera.borrow_mut().orbit(dx, dy, pivot);
-                        self.tabs[i].scene.camera_generation += 1;
+                        self.tabs[i].scene.view_state.camera.borrow_mut().orbit(dx, dy, pivot);
+                        self.tabs[i].scene.epochs.camera_generation += 1;
                         self.tabs[i]
                             .scene
                             .record_nav_perf(crate::scene::NavPerfOp::Rotate, move_started);
@@ -337,6 +404,9 @@ impl OpenCADStudio {
         // the active pane. `p_full` keeps the canvas-space cursor
         // for screen overlays (cursor marker, snap glyph).
         let p_full = p;
+        // Idle moves too: a command started without moving the mouse places
+        // its dynamic input here.
+        self.tabs[i].last_cursor_screen = p_full;
         // Inside a floating viewport (MSPACE) the active "pane" is the
         // viewport's own screen rectangle and its own camera — the very
         // camera the GPU draws the content with. Routing picking / snap
@@ -395,19 +465,33 @@ impl OpenCADStudio {
             let raw = match &edit_cam {
                 Some(cam) => pick(cam),
                 None => {
-                    let paper = pick(&self.tabs[i].scene.camera.borrow());
+                    let paper = pick(&self.tabs[i].scene.view_state.camera.borrow());
                     self.tabs[i].scene.paper_to_model(paper)
                 }
             };
             let (view_rot, eye) = match &edit_cam {
                 Some(cam) => (cam.view_proj_rte(bounds), cam.eye()),
                 None => {
-                    let cam = self.tabs[i].scene.camera.borrow();
+                    let cam = self.tabs[i].scene.view_state.camera.borrow();
                     (cam.view_proj_rte(bounds), cam.eye())
                 }
             };
+            // Dragged with the button down, even a short way, it follows at once.
+            if self
+                .grip_edit
+                .grip_engage_press
+                .is_some_and(|press| p_full.distance(press) > 1.0)
+            {
+                self.grip_edit.grip_held = false;
+            }
+            if self.grip_still_held(p, active.origin_world, view_rot, eye, bounds) {
+                self.tabs[i].last_cursor_world = active.origin_world;
+                self.tabs[i].last_cursor_screen = p_full;
+                self.tabs[i].snap_result = None;
+                return Task::none();
+            }
             let all_wires =
-                if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.active_viewport) {
+                if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.session.active_viewport) {
                     self.tabs[i]
                         .scene
                         .model_wires_for_viewport_arc(h, bounds.height)
@@ -428,7 +512,8 @@ impl OpenCADStudio {
                     crate::scene::Scene::handle_from_wire_name(&wire.name) == Some(anchor)
                 });
             }
-            let base = active.origin_world;
+            // API v70: the drafting aids measure from the declared base.
+            let base = active.drafting_base.unwrap_or(active.origin_world);
             self.snapper.from_point = Some(base);
             let (go, gr) = self.drafting_grid_basis(i);
             let construction_ray =
@@ -476,9 +561,9 @@ impl OpenCADStudio {
             };
             let drafting_guide = construction_ray
                 .and_then(|(base, target)| Some((base, (target - base).try_normalize()?)));
-            self.otrack_active = otrack_hit.map(|hit| (hit.base, hit.dir)).or(drafting_guide);
-            self.otrack_cross = otrack_hit.and_then(|hit| hit.cross);
-            self.otrack_kind = otrack_hit.map(|hit| hit.kind);
+            self.otrack.otrack_active = otrack_hit.map(|hit| (hit.base, hit.dir)).or(drafting_guide);
+            self.otrack.otrack_cross = otrack_hit.and_then(|hit| hit.cross);
+            self.otrack.otrack_kind = otrack_hit.map(|hit| hit.kind);
 
             let mut point = if let Some(dir) = axis_lock {
                 axis_lock_apply(snap_hit.map(|hit| hit.world).unwrap_or(raw), base, dir)
@@ -510,10 +595,11 @@ impl OpenCADStudio {
                     || snap_hit.is_some_and(|hit| hit.snap_type != crate::snap::SnapType::Grid);
                 if acquired_point {
                     if let Some(axis) = axis.try_normalize() {
-                        point = base + axis * (point - base).dot(axis);
+                        let origin = active.origin_world;
+                        point = origin + axis * (point - origin).dot(axis);
                     }
                 } else {
-                    point = cursor_on_projected_axis(p, bounds, view_rot, eye, base, axis)
+                    point = cursor_on_projected_axis(p, bounds, view_rot, eye, active.origin_world, axis)
                         .unwrap_or(point);
                 }
             }
@@ -584,14 +670,14 @@ impl OpenCADStudio {
             let raw = match &edit_cam {
                 Some(cam) => pick(cam),
                 None => {
-                    let paper = pick(&self.tabs[i].scene.camera.borrow());
+                    let paper = pick(&self.tabs[i].scene.view_state.camera.borrow());
                     self.tabs[i].scene.paper_to_model(paper)
                 }
             };
             let (view_rot, eye) = match &edit_cam {
                 Some(cam) => (cam.view_proj_rte(bounds), cam.eye()),
                 None => {
-                    let cam = self.tabs[i].scene.camera.borrow();
+                    let cam = self.tabs[i].scene.view_state.camera.borrow();
                     (cam.view_proj_rte(bounds), cam.eye())
                 }
             };
@@ -606,7 +692,7 @@ impl OpenCADStudio {
 
             // Initialize once: constraint solves may add neighbors to this gesture.
             // Wire entities use the overlay; solid meshes stay visible and move live.
-            if self.grip_preview_handles.is_empty() {
+            if self.grip_edit.grip_preview_handles.is_empty() {
                 let init_started = crate::perf::enabled().then(Instant::now);
                 let init_mark = |stage: &str| {
                     if let Some(started) = init_started {
@@ -622,19 +708,19 @@ impl OpenCADStudio {
                     true,
                 );
                 init_mark("connected-handles");
-                if self.grip_dirty_before.is_none() {
-                    self.grip_dirty_before = Some(self.tabs[i].dirty);
+                if self.grip_edit.grip_dirty_before.is_none() {
+                    self.grip_edit.grip_dirty_before = Some(self.tabs[i].dirty);
                 }
                 // Interactive Add Vertex seeds this with the entity from
                 // before insertion so append + placement is one undo step.
                 // Normal grip drags still snapshot their current entities here.
-                if self.grip_originals.is_empty() {
-                    self.grip_originals = preview_handles
+                if self.grip_edit.grip_originals.is_empty() {
+                    self.grip_edit.grip_originals = preview_handles
                         .iter()
                         .filter_map(|&handle| {
                             self.tabs[i]
                                 .scene
-                                .document
+                                .session.document
                                 .get_entity(handle)
                                 .cloned()
                                 .map(|entity| (handle, entity))
@@ -644,8 +730,8 @@ impl OpenCADStudio {
                 self.capture_grip_history_originals(i, &edited_handles);
                 init_mark("history-originals");
                 for &handle in &preview_handles {
-                    if !self.tabs[i].scene.meshes.contains_key(&handle) {
-                        self.tabs[i].scene.preview_hidden.insert(handle);
+                    if !self.tabs[i].scene.models.meshes.contains_key(&handle) {
+                        self.tabs[i].scene.previews.preview_hidden.insert(handle);
                     }
                 }
                 let changes: Vec<_> = preview_handles
@@ -656,7 +742,7 @@ impl OpenCADStudio {
                     .scene
                     .bump_entities_after_parametric_solve(&changes);
                 init_mark("bump-after-solve");
-                self.grip_preview_handles = preview_handles;
+                self.grip_edit.grip_preview_handles = preview_handles;
                 // Snapshot the entity's glyph quads once so each move can
                 // slide the already-shaped text rather than re-shaping it
                 // (issue #316). The fast slide path only runs for a rigid
@@ -666,19 +752,19 @@ impl OpenCADStudio {
                 // the re-wrap is exact).
                 let snap = self.tabs[i]
                     .scene
-                    .wire_models_for(&self.grip_preview_handles);
+                    .wire_models_for(&self.grip_edit.grip_preview_handles);
                 init_mark("wire-models-for");
 
                 // Preserve the exact geometry from the instant the grip drag began.
                 // This snapshot is visual/reference-only: do NOT append it to
                 // `snap_candidates`, otherwise phantom self-snapping can return.
-                self.grip_reference_wires = snap.clone();
+                self.grip_edit.grip_reference_wires = snap.clone();
 
                 // The engaged grip is always an intentional OTRACK reference.
                 self.snapper
-                    .acquire_grip_tracking_point(grip.origin_world, &self.grip_reference_wires);
+                    .acquire_grip_tracking_point(grip.origin_world, &self.grip_edit.grip_reference_wires);
 
-                self.grip_text_verts = snap
+                self.grip_edit.grip_text_verts = snap
                     .iter()
                     .flat_map(|w| w.text_verts.iter().copied())
                     .collect();
@@ -692,17 +778,79 @@ impl OpenCADStudio {
                         grip_def.shape == crate::scene::model::object::GripShape::Square
                     })
                     .unwrap_or(false);
-                self.grip_text_slide = self.grip_preview_handles.len() == 1
+                self.grip_edit.grip_text_slide = self.grip_edit.grip_preview_handles.len() == 1
                     && grip.targets.len() == 1
-                    && !self.grip_text_verts.is_empty()
+                    && !self.grip_edit.grip_text_verts.is_empty()
                     && snap.iter().all(|w| w.points.is_empty())
                     && square_grip
                     // An INSERT can contain several text attributes. A grip
                     // moves only one of them, so its glyphs need live tessellation.
-                    && !self.grip_originals.iter().any(|(handle, entity)| {
+                    && !self.grip_edit.grip_originals.iter().any(|(handle, entity)| {
                         *handle == grip.handle
                             && matches!(entity, document::EntityType::Insert(_))
                     });
+                // A group centre grip translates every member rigidly, so the
+                // preview can slide the drag-start snapshot like MOVE does.
+                self.grip_edit.grip_rigid_translate = !self.grip_edit.grip_text_slide
+                    && !grip.targets.is_empty()
+                    && !self.grip_edit.grip_reference_wires.is_empty()
+                    && grip
+                        .targets
+                        .iter()
+                        .all(|target| target.grip_id == crate::scene::GROUP_GRIP_ID)
+                    && self.grip_edit.grip_preview_handles.iter().all(|handle| {
+                        grip.targets.iter().any(|target| target.handle == *handle)
+                    });
+                // Members that are only curves, text, fills, pictures and block
+                // references are wholly hidden from the base for the drag and
+                // drawn by that sliding snapshot, so the document can wait for
+                // the placement: the base frame stays cached on every move.
+                // Fills (hatches, solids, fills inside block references) are
+                // built once here and their copies slid with the wires.
+                self.grip_edit.grip_rigid_hatches = std::sync::Arc::new(Vec::new());
+                self.grip_edit.grip_rigid_deferred = self.grip_edit.grip_rigid_translate
+                    && self.grip_edit.grip_preview_handles.iter().all(|handle| {
+                        !self.tabs[i].scene.models.meshes.contains_key(handle)
+                            && self.tabs[i].scene.previews.preview_hidden.contains(handle)
+                    })
+                    && self.grip_edit.grip_originals.iter().all(|(_, entity)| {
+                        matches!(
+                            entity,
+                            document::EntityType::Line(_)
+                                | document::EntityType::Arc(_)
+                                | document::EntityType::Circle(_)
+                                | document::EntityType::Ellipse(_)
+                                | document::EntityType::LwPolyline(_)
+                                | document::EntityType::Polyline(_)
+                                | document::EntityType::Polyline2D(_)
+                                | document::EntityType::Polyline3D(_)
+                                | document::EntityType::Spline(_)
+                                | document::EntityType::Text(_)
+                                | document::EntityType::MText(_)
+                                | document::EntityType::Insert(_)
+                                | document::EntityType::Point(_)
+                                | document::EntityType::Dimension(_)
+                                | document::EntityType::Leader(_)
+                                | document::EntityType::MultiLeader(_)
+                                | document::EntityType::Ray(_)
+                                | document::EntityType::XLine(_)
+                                | document::EntityType::Hatch(_)
+                                | document::EntityType::Solid(_)
+                                // Pictures are hidden for the drag either
+                                // way (their frame wires slide); placing
+                                // them once on release keeps the base cached.
+                                | document::EntityType::Ole2Frame(_)
+                                | document::EntityType::RasterImage(_)
+                        )
+                    });
+                if self.grip_edit.grip_rigid_deferred {
+                    self.tabs[i]
+                        .scene
+                        .set_preview_hatches(&self.grip_edit.grip_preview_handles);
+                    self.grip_edit.grip_rigid_hatches =
+                        std::sync::Arc::clone(&self.tabs[i].scene.previews.preview_hatches);
+                }
+                self.grip_edit.grip_rigid_doc_world = grip.last_world;
             }
             let setup_ms = grip_started.elapsed().as_secs_f64() * 1000.0;
             let snap_started = Instant::now();
@@ -711,7 +859,7 @@ impl OpenCADStudio {
             // `hit_test_wires` — snap against the set directly, no clone
             // and no self-snap.
             let all_wires =
-                if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.active_viewport) {
+                if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.session.active_viewport) {
                     self.tabs[i]
                         .scene
                         .model_wires_for_viewport_arc(h, bounds.height)
@@ -729,7 +877,7 @@ impl OpenCADStudio {
             // A solid stays drawn while its grip moves, so its own edges are
             // still in the set: the grip would snap back onto the shape it is
             // reshaping (a cone's base radius landed on its own side, #1033).
-            let edited = &self.grip_preview_handles;
+            let edited = &self.grip_edit.grip_preview_handles;
             if !edited.is_empty() {
                 snap_candidates.exclude_wires(|wire| {
                     crate::scene::Scene::handle_from_wire_name(&wire.name)
@@ -738,8 +886,12 @@ impl OpenCADStudio {
             }
             // The engaged grip is the rubber-band origin. Perpendicular
             // snapping must drop its foot from this point, including when a
-            // hot-grip set is moved by the same drag vector.
-            self.snapper.from_point = Some(grip.origin_world);
+            // hot-grip set is moved by the same drag vector. A line's end
+            // stretched on its own is the exception: the foot drops from its
+            // fixed end, so the edited line itself lands perpendicular (or
+            // tangent) to the object snapped to.
+            self.snapper.from_point =
+                Some(self.stretched_line_fixed_end(&grip).unwrap_or(grip.origin_world));
             let (go, gr) = self.drafting_grid_basis(i);
             let base = grip.origin_world;
             let construction_ray =
@@ -768,13 +920,17 @@ impl OpenCADStudio {
             // of its own edge, or acquired for OTRACK, while nearest/tangent-
             // style snaps can never pull the point back onto the old shape.
             // The grip's own starting point is skipped so it does not stick
-            // where the drag began.
-            let reference_snap_hit = if !self.grip_reference_wires.is_empty() {
+            // where the drag began. The rest of the drawing rides along so a
+            // crossing of the old shape with another object is an Intersection
+            // (a rectangle corner dropped where an XLINE crosses its edge, #3680).
+            let reference_snap_hit = if !self.grip_edit.grip_reference_wires.is_empty() {
+                let reference_candidates =
+                    ChainedWireSource::new(&snap_candidates, &self.grip_edit.grip_reference_wires);
                 self.snapper
                     .snap(
                         raw,
                         p,
-                        &self.grip_reference_wires,
+                        &reference_candidates,
                         view_rot,
                         eye,
                         bounds,
@@ -799,11 +955,14 @@ impl OpenCADStudio {
                 None
             };
 
-            // A real object snap on the rest of the drawing wins; otherwise the
+            // The two passes compete by the snap ordering (a coincident real
+            // snap on the rest of the drawing keeps the tie); otherwise the
             // reference point both shows and places the grip, so the marker is
             // always the point the grip lands on.
             let snap_hit = match snap_hit {
-                Some(hit) if hit.snap_type != crate::snap::SnapType::Grid => Some(hit),
+                Some(hit) if hit.snap_type != crate::snap::SnapType::Grid => {
+                    crate::snap::merge_snap(Some(hit), reference_snap_hit, p)
+                }
                 _ => reference_snap_hit.or(snap_hit),
             };
 
@@ -818,7 +977,7 @@ impl OpenCADStudio {
             // Zero-copy: chains the near-cursor candidates with the frozen
             // reference wires instead of deep-cloning both every pointer move.
             let tracking_candidates =
-                ChainedWireSource::new(&snap_candidates, &self.grip_reference_wires);
+                ChainedWireSource::new(&snap_candidates, &self.grip_edit.grip_reference_wires);
 
             // Prefer a genuine drawing snap when it is an acquisition-capable point.
             // Otherwise let the frozen-reference snap drive the dwell acquisition.
@@ -866,10 +1025,10 @@ impl OpenCADStudio {
                 let dir = (target - base).try_normalize()?;
                 Some((base, dir))
             });
-            self.otrack_active = otrack_hit.map(|hit| (hit.base, hit.dir)).or(drafting_guide);
-            self.otrack_cross = otrack_hit.and_then(|hit| hit.cross);
+            self.otrack.otrack_active = otrack_hit.map(|hit| (hit.base, hit.dir)).or(drafting_guide);
+            self.otrack.otrack_cross = otrack_hit.and_then(|hit| hit.cross);
 
-            self.otrack_kind = otrack_hit.map(|hit| hit.kind);
+            self.otrack.otrack_kind = otrack_hit.map(|hit| hit.kind);
 
             let mut snapped = if let Some(dir) = axis_lock {
                 axis_lock_apply(snap_hit.map(|hit| hit.world).unwrap_or(raw), base, dir)
@@ -902,12 +1061,12 @@ impl OpenCADStudio {
             // A table fill drag reaches the cell under the cursor: object
             // snaps on the table's own lines, tracking and polar would pull it
             // to an edge or a far corner.
-            if table_fill_follows_cursor(&self.grip_originals, grip.handle, grip.grip_id) {
+            if table_fill_follows_cursor(&self.grip_edit.grip_originals, grip.handle, grip.grip_id) {
                 snapped = raw;
                 self.tabs[i].snap_result = None;
-                self.otrack_active = None;
-                self.otrack_cross = None;
-                self.otrack_kind = None;
+                self.otrack.otrack_active = None;
+                self.otrack.otrack_cross = None;
+                self.otrack.otrack_kind = None;
             }
 
             if let Some(axis) = grip.axis {
@@ -950,6 +1109,17 @@ impl OpenCADStudio {
                 };
                 snapped -= grab;
             }
+            // The click itself moves nothing: a press beside the grip's centre
+            // would otherwise stretch the object by that distance.
+            if table_fill_follows_cursor(&self.grip_edit.grip_originals, grip.handle, grip.grip_id) {
+                self.grip_edit.grip_held = false;
+            } else if self.grip_still_held(p, grip.origin_world, view_rot, eye, bounds) {
+                snapped = grip.origin_world;
+                self.tabs[i].snap_result = None;
+                self.otrack.otrack_active = None;
+                self.otrack.otrack_cross = None;
+                self.otrack.otrack_kind = None;
+            }
 
             let snap_ms = snap_started.elapsed().as_secs_f64() * 1000.0;
             // The overlay builds the active tracking guide from `otrack_active.base`
@@ -971,8 +1141,15 @@ impl OpenCADStudio {
             self.tabs[i].last_cursor_screen = p_full;
 
             // Project the grip's original position into full-canvas coordinates.
-            // Dynamic Input uses this as the polar Distance/Angle anchor.
-            let anchor_ndc = view_rot.project_point3((grip.origin_world - eye).as_vec3());
+            // Dynamic Input uses this as the polar Distance/Angle anchor; a
+            // line's end grip measures from the line's other end, a polyline's
+            // vertex from the one before or after it, an arc's grip from its centre.
+            let measured = self.grip_dimension_anchor(i);
+            if measured.is_some() {
+                self.tabs[i].dyn_anchor = measured;
+            }
+            let anchor = measured.unwrap_or(grip.origin_world);
+            let anchor_ndc = view_rot.project_point3((anchor - eye).as_vec3());
 
             self.tabs[i].last_point_screen = Some(Point::new(
                 (anchor_ndc.x + 1.0) * 0.5 * bounds.width + tile_b.x,
@@ -988,7 +1165,7 @@ impl OpenCADStudio {
                     let Some(buffer) = field.buffer.as_ref() else {
                         continue;
                     };
-                    let Some(value) = crate::app::expr_eval::eval_number(buffer) else {
+                    let Some(value) = crate::entities::common::parse_typed_length(buffer) else {
                         continue;
                     };
                     match field.role {
@@ -1011,7 +1188,7 @@ impl OpenCADStudio {
             // corner too: dragged past the opposite edge, the rebased frame
             // would take the cursor as its fixed corner and fold flat (#3327).
             let table_targets: rustc_hash::FxHashSet<Handle> = self
-                .grip_originals
+                .grip_edit.grip_originals
                 .iter()
                 .filter(|(_, entity)| {
                     matches!(
@@ -1041,7 +1218,10 @@ impl OpenCADStudio {
                 GripEditMode::RectangleResize => None,
                 GripEditMode::Stretch => None,
             };
-            let actions: Vec<_> = if matches!(grip.mode, GripEditMode::RectangleResize) {
+            let actions: Vec<_> = if self.grip_edit.grip_rigid_deferred {
+                // Placed by `flush_rigid_grip_drag`.
+                Vec::new()
+            } else if matches!(grip.mode, GripEditMode::RectangleResize) {
                 let Some((opposite, width_axis, height_axis)) = grip.rectangle_frame else {
                     return Task::none();
                 };
@@ -1089,21 +1269,23 @@ impl OpenCADStudio {
                     .collect()
             };
             if let Some(action) = menu_action {
+                // Borrow the original for the read-only value probes; the
+                // single clone below is the candidate that gets edited.
                 let original = self
-                    .grip_originals
+                    .grip_edit.grip_originals
                     .iter()
                     .find(|(handle, _)| *handle == grip.handle)
-                    .map(|(_, entity)| entity.clone());
+                    .map(|(_, entity)| entity);
                 if let Some(original) = original {
                     let value = crate::scene::view::dispatch::grip_menu_point_value(
-                        &original,
+                        original,
                         grip.grip_id,
                         action,
                         snapped,
                     );
                     if let Some(value) = value {
                         let origin_value = crate::scene::view::dispatch::grip_menu_point_value(
-                            &original,
+                            original,
                             grip.grip_id,
                             action,
                             grip.origin_world,
@@ -1120,7 +1302,7 @@ impl OpenCADStudio {
                                 <= 1.0e-9 * value.abs().max(origin_value.abs()).max(1.0)
                         });
                         if let Some(current) =
-                            self.tabs[i].scene.document.get_entity_mut(grip.handle)
+                            self.tabs[i].scene.session.document.get_entity_mut(grip.handle)
                         {
                             // Some radius/parallel positions have no geometric
                             // solution. Their entity edit is deliberately a
@@ -1128,7 +1310,7 @@ impl OpenCADStudio {
                             // flashing back to the drag-start geometry. The
                             // exact origin remains reachable when the cursor
                             // moves back there.
-                            if candidate != original || returns_to_origin {
+                            if candidate != *original || returns_to_origin {
                                 *current = candidate;
                             }
                         }
@@ -1152,20 +1334,7 @@ impl OpenCADStudio {
             }
             let mut rebuilt_arcs = rustc_hash::FxHashSet::default();
             for (handle, edits) in arc_grip_edits {
-                let original = self
-                    .grip_originals
-                    .iter()
-                    .find(|(original_handle, _)| *original_handle == handle)
-                    .map(|(_, entity)| entity.clone());
-                let Some(original) = original else {
-                    continue;
-                };
-                let Some(current) = self.tabs[i].scene.document.get_entity_mut(handle) else {
-                    continue;
-                };
-                if crate::scene::view::dispatch::refit_arc_grips(current, &original, &edits)
-                    .is_some()
-                {
+                if self.refit_picked_arc(i, handle, edits) {
                     rebuilt_arcs.insert(handle);
                 }
             }
@@ -1174,28 +1343,28 @@ impl OpenCADStudio {
                 .iter()
                 .filter_map(|target| {
                     let original = self
-                        .grip_originals
+                        .grip_edit.grip_originals
                         .iter()
                         .find(|(handle, _)| *handle == target.handle)
                         .map(|(_, entity)| entity)?;
-                    let current = self.tabs[i].scene.document.get_entity(target.handle)?;
+                    let current = self.tabs[i].scene.session.document.get_entity(target.handle)?;
                     added_arc_bulge(original, current, target.grip_id)
                         .map(|bulge| (target.handle, target.grip_id, bulge))
                 })
                 .collect();
             for &handle in &table_targets {
                 let original = self
-                    .grip_originals
+                    .grip_edit.grip_originals
                     .iter()
                     .find(|(original_handle, _)| *original_handle == handle)
                     .map(|(_, entity)| entity.clone());
                 if let (Some(original), Some(current)) =
-                    (original, self.tabs[i].scene.document.get_entity_mut(handle))
+                    (original, self.tabs[i].scene.session.document.get_entity_mut(handle))
                 {
                     *current = original;
                 }
             }
-            self.tabs[i].scene.table_fill_drag = None;
+            self.tabs[i].scene.table_edit.table_fill_drag = None;
             for (handle, grip_id, apply) in actions {
                 let fill_point = match &apply {
                     GripApply::Absolute(point) => Some(*point),
@@ -1212,7 +1381,7 @@ impl OpenCADStudio {
                     crate::entities::table::prop_cell_range(),
                 ) {
                     if let Some((_, document::EntityType::Table(original))) = self
-                        .grip_originals
+                        .grip_edit.grip_originals
                         .iter()
                         .find(|(original_handle, _)| *original_handle == handle)
                     {
@@ -1225,12 +1394,12 @@ impl OpenCADStudio {
                                 anchor: (r0, c0),
                                 end: (r1, c1),
                             });
-                        self.tabs[i].scene.table_fill_drag = Some(handle);
+                        self.tabs[i].scene.table_edit.table_fill_drag = Some(handle);
                     }
                 }
             }
             for (handle, vertex_id, original_bulge) in refit_arc_targets {
-                if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
+                if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
                     crate::entities::lwpolyline::refit_added_arc_vertex(
                         entity,
                         vertex_id,
@@ -1238,12 +1407,14 @@ impl OpenCADStudio {
                     );
                 }
             }
-            self.solve_grip_constraints(i, &grip);
+            if !self.grip_edit.grip_rigid_deferred {
+                self.solve_grip_constraints(i, &grip);
+            }
             let mesh_changes: Vec<_> = self
-                .grip_preview_handles
+                .grip_edit.grip_preview_handles
                 .iter()
                 .copied()
-                .filter(|handle| self.tabs[i].scene.meshes.contains_key(handle))
+                .filter(|handle| self.tabs[i].scene.models.meshes.contains_key(handle))
                 .map(|handle| (handle, crate::scene::ChangeKind::Modified))
                 .collect();
             if !mesh_changes.is_empty() {
@@ -1252,15 +1423,27 @@ impl OpenCADStudio {
                     .bump_entities_after_parametric_solve(&mesh_changes);
             }
             let hatch_preview_started = crate::perf::enabled().then(Instant::now);
-            self.tabs[i]
-                .scene
-                .set_preview_hatches(&self.grip_preview_handles);
+            if !self.grip_edit.grip_rigid_deferred {
+                self.tabs[i]
+                    .scene
+                    .set_preview_hatches(&self.grip_edit.grip_preview_handles);
+            } else if !self.grip_edit.grip_rigid_hatches.is_empty() {
+                // Slide the drag-start fills by the same offset as the wires.
+                let d = snapped - grip.origin_world;
+                let slid = self
+                    .grip_edit
+                    .grip_rigid_hatches
+                    .iter()
+                    .map(|model| translated_hatch_model(model, d))
+                    .collect();
+                self.tabs[i].scene.set_command_preview_hatches(slid);
+            }
             let hatch_preview_ms = crate::perf::elapsed_ms(hatch_preview_started);
             if hatch_preview_ms >= 1.0 {
                 crate::perf_record!(
                     "[perf] grip-hatch-preview build={hatch_preview_ms:.1}ms handles={} models={}",
-                    self.grip_preview_handles.len(),
-                    self.tabs[i].scene.preview_hatches.len(),
+                    self.grip_edit.grip_preview_handles.len(),
+                    self.tabs[i].scene.previews.preview_hatches.len(),
                 );
             }
             self.tabs[i].dirty = true;
@@ -1278,19 +1461,29 @@ impl OpenCADStudio {
             // grip that reshapes text) is re-tessellated for an exact
             // preview; either way the glyphs ride the preview-text buffer
             // so dragged text never vanishes mid-drag (issue #316).
-            if self.grip_text_slide {
+            if self.grip_edit.grip_text_slide {
                 let d = snapped - grip.origin_world;
                 let slid = crate::scene::pipeline::text_gpu::translate_verts(
-                    &self.grip_text_verts,
+                    &self.grip_edit.grip_text_verts,
                     [d.x, d.y, d.z],
                 );
                 self.tabs[i].scene.set_preview_text(slid);
                 self.tabs[i].scene.set_preview_wires(Vec::new());
             } else {
-                // Current deformed geometry.
-                let mut preview = self.tabs[i]
-                    .scene
-                    .grip_wire_models_for(&self.grip_preview_handles);
+                // Current deformed geometry. A rigid group move just slides
+                // the drag-start wires (glyphs included) by the drag offset.
+                let mut preview = if self.grip_edit.grip_rigid_translate {
+                    let d = snapped - grip.origin_world;
+                    self.grip_edit
+                        .grip_reference_wires
+                        .iter()
+                        .map(|wire| wire.mapped_preserving_style(|p| p + d))
+                        .collect()
+                } else {
+                    self.tabs[i]
+                        .scene
+                        .grip_wire_models_for(&self.grip_edit.grip_preview_handles)
+                };
 
                 // Also show the drag-start geometry as a faint ghost.
                 //
@@ -1299,9 +1492,9 @@ impl OpenCADStudio {
                 // reintroduce self-snapping.
                 let keep_reference_overlay = edited_handles
                     .iter()
-                    .any(|handle| self.tabs[i].scene.preview_hidden.contains(handle));
+                    .any(|handle| self.tabs[i].scene.previews.preview_hidden.contains(handle));
                 let mut reference = if keep_reference_overlay {
-                    self.grip_reference_wires.clone()
+                    self.grip_edit.grip_reference_wires.clone()
                 } else {
                     Vec::new()
                 };
@@ -1323,7 +1516,11 @@ impl OpenCADStudio {
             }
             let preview_ms = preview_started.elapsed().as_secs_f64() * 1000.0;
             let geometry_ms = grip_started.elapsed().as_secs_f64() * 1000.0;
-            self.refresh_selected_grips();
+            // The grips are drawn where the drag started; a deferred drag
+            // has not moved the document, so there is nothing to refresh.
+            if !self.grip_edit.grip_rigid_deferred {
+                self.refresh_selected_grips();
+            }
             // A history rebuild can clamp a requested value or move a derived
             // construction handle non-linearly. Rebase each active target onto
             // the freshly rebuilt grip so the hot arrow remains attached to the
@@ -1331,15 +1528,28 @@ impl OpenCADStudio {
             // Only history-driven targets: a plain curve grip need not sit at
             // the cursor (a circle quadrant is rebuilt at the new radius on its
             // own axis), and rebasing it would drop the cursor offset (#3187).
-            let document = &self.tabs[i].scene.document;
+            let document = &self.tabs[i].scene.session.document;
+            // edit_operand materializes the history tree and clones the
+            // operation per call; grips of one solid are consecutive, so
+            // memoize the last handle's verdict (document is unchanged here).
+            let mut last_history: Option<(document::Handle, bool)> = None;
             let refreshed_targets: Vec<_> = self.tabs[i]
                 .selected_grip_handles
                 .iter()
                 .copied()
                 .zip(self.tabs[i].selected_grips.iter())
-                .filter(|(handle, _)| {
-                    crate::scene::model::solid_history::edit_operand(document, *handle).is_some()
-                        || document.solid_history_operation(*handle).is_some()
+                .filter(|(handle, _)| match last_history {
+                    Some((last, verdict)) if last == *handle => verdict,
+                    _ => {
+                        let verdict = crate::scene::model::solid_history::edit_operand(
+                            document,
+                            *handle,
+                        )
+                        .is_some()
+                            || document.solid_history_operation(*handle).is_some();
+                        last_history = Some((*handle, verdict));
+                        verdict
+                    }
                 })
                 .map(|(handle, grip)| ((handle, grip.id), grip.world))
                 .collect();
@@ -1404,7 +1614,8 @@ impl OpenCADStudio {
                 height: vp_size.1,
             };
             let cursor_world = self.cursor_model_point(i, &edit_cam, p, bounds);
-            let (gx, gy, adaptive) = (self.grid_spacing_x, self.grid_spacing_y, self.grid_adaptive);
+            let [gx, gy] = self.drafting_settings.spacing.grid.map(|step| step as f32);
+            let adaptive = self.prefs.grid_adaptive;
             let visible_step = |distance: f32, fov_y: f32| {
                 let (sx, sy) = crate::ui::overlay::compute_grid_steps(
                     gx, gy, distance, fov_y, bounds, adaptive,
@@ -1418,7 +1629,7 @@ impl OpenCADStudio {
                     visible_step(cam.distance, cam.fov_y),
                 ),
                 None => {
-                    let cam = self.tabs[i].scene.camera.borrow();
+                    let cam = self.tabs[i].scene.view_state.camera.borrow();
                     (
                         cam.view_proj_rte(bounds),
                         cam.eye(),
@@ -1428,7 +1639,7 @@ impl OpenCADStudio {
             };
             self.snapper.grid_spacing = grid_spacing;
             let all_wires =
-                if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.active_viewport) {
+                if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.session.active_viewport) {
                     self.tabs[i]
                         .scene
                         .model_wires_for_viewport_arc(h, bounds.height)
@@ -1470,9 +1681,9 @@ impl OpenCADStudio {
         let is_gathering_cmd = self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|c| c.is_selection_gathering());
+            .is_some_and(|c| c.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()));
         let deferred_command_hover = self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
-            command.needs_entity_pick() && command.entity_pick_deferred_hover()
+            command.needs_entity_pick() && command.presspull().is_some_and(|c| c.entity_pick_deferred_hover())
         });
         if !dragging
             && (self.tabs[i].active_cmd.is_none() || deferred_command_hover || is_gathering_cmd)
@@ -1482,18 +1693,18 @@ impl OpenCADStudio {
             // A cursor move is the strongest "the pick's inputs changed"
             // signal for the quad dwell poll: bump the move count first so
             // the recorded (or pending) settled pick is disqualified.
-            self.hover_move_seq += 1;
-            self.hover_dwell = Some(crate::app::HoverDwell {
+            self.pointer_pulses.hover_move_seq += 1;
+            self.pointer_pulses.hover_dwell = Some(crate::app::HoverDwell {
                 last_move_at: Instant::now(),
                 point: p,
                 tile_size: vp_size,
                 tab: i,
-                camera_generation: self.tabs[i].scene.camera_generation,
+                camera_generation: self.tabs[i].scene.epochs.camera_generation,
             });
         } else {
             // Suppress the rollover during a command or a drag.
             self.tabs[i].scene.set_hover_highlight(None);
-            self.hover_dwell = None;
+            self.pointer_pulses.hover_dwell = None;
         }
         // The quad cursor menu's hover dwell (docs/quad-menu.md §3.4) rides
         // the same settled-rollover machinery: a move restarts nothing on its
@@ -1503,34 +1714,17 @@ impl OpenCADStudio {
         self.quad_hover_step(i, p, 0);
 
         // Throttle: while a plain point pick is active and the cursor is still
-        // settling, defer continuous / pairwise snap modes to SnapDwellTick.
-        // Keep discrete feature snaps (Endpoint, Node, Midpoint, etc.) live so
-        // the marker and rubber-band can still attach to geometry while moving.
+        // settling, defer the full snap pass to SnapDwellTick. Keep discrete
+        // features, Nearest, and bounded geometric Intersection live so the
+        // marker and rubber band can still attach while moving.
         // Entity/structure/tangent picks, selection windows, grid snap,
         // active tracking/parallel guides, explicit angle overrides, active
         // Shift axis locks, and custom command cursor axes take the full pass
         // below to preserve their authoritative constraint resolution. Ortho
         // and Polar constraints take the fast path when none of those special
         // constraints are active.
-        let fast_point = (self.tabs[i].scene.current_layout == "Model" || edit_cam.is_some())
-            && self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
-                !command.needs_entity_pick()
-                    && !command.needs_structure_point_pick()
-                    && !command.needs_tangent_pick()
-                    && !command.is_selection_gathering()
-                    && !command.window_corner_pick()
-                    && !command.wants_raw_point()
-                    && command.cursor_axis().is_none()
-            })
-            && !self.shift_down
-            && self.angle_override.is_none()
-            && self.axis_lock_dir.is_none()
-            && !(self.snapper.grid_snap()
-                || !self.snapper.tracking_points.is_empty()
-                || self.snapper.parallel_ref.is_some()
-                || (self.snapper.snap_enabled
-                    && self.snapper.is_on(crate::snap::SnapType::Parallel)));
-        if fast_point && self.snap_dwell.is_some() {
+        let fast_point = self.plain_point_preview_allowed(i, edit_cam.is_some());
+        if fast_point && self.snap_ui.snap_dwell.is_some() {
             let throttle_started = crate::perf::enabled().then(Instant::now);
             let (vw, vh) = vp_size;
             let bounds = iced::Rectangle {
@@ -1543,40 +1737,39 @@ impl OpenCADStudio {
             let (view_rot, eye) = match &edit_cam {
                 Some(cam) => (cam.view_proj_rte(bounds), cam.eye()),
                 None => {
-                    let camera = self.tabs[i].scene.camera.borrow();
+                    let camera = self.tabs[i].scene.view_state.camera.borrow();
                     (camera.view_proj_rte(bounds), camera.eye())
                 }
             };
-            // Large drawings can spend more time finding discrete snap
-            // candidates than updating the cursor. Keep the crosshair and
+            // On large drawings, finding snap candidates can cost more
+            // than updating the cursor. Keep the crosshair and
             // rubber-band current for every event, but cap this expensive
-            // preview pass at 60 Hz. Click and settled-dwell paths still run
+            // preview pass at 60 Hz or less when queries are slow. Click and settled-dwell paths still run
             // the authoritative full snap at the exact pointer position.
-            let discrete_preview_enabled = self.snapper.has_discrete_preview_enabled();
-            let run_discrete_preview = discrete_preview_enabled
+            let live_preview_enabled = self.snapper.has_live_preview_enabled();
+            let run_live_preview = live_preview_enabled
                 && self
-                    .snap_dwell
+                    .snap_ui.snap_dwell
                     .as_ref()
                     .is_some_and(|dwell| dwell.discrete_preview_due_at(Instant::now()));
-            // A command that hides its resident sources (STRETCH) must keep
+            let sample_started = run_live_preview.then(Instant::now);
+            // A command that hides its resident sources must keep
             // its edited geometry updating during the lightweight mouse path,
             // unlike a point-only rubber band. Cap it to the same 60 Hz
             // preview budget rather than running full snapping each event.
-            let refresh_stretch_preview = self.tabs[i]
-                .active_cmd
-                .as_ref()
-                .is_some_and(|cmd| !cmd.preview_hidden_handles().is_empty())
-                && (run_discrete_preview
-                    || self
-                        .snap_dwell
-                        .as_ref()
-                        .is_some_and(|dwell| dwell.discrete_preview_due_at(Instant::now())));
-            // F3 off (or only continuous modes configured) means this live
+            let refresh_replacement_preview = self.tabs[i].active_cmd.as_ref().is_some_and(|cmd| {
+                !cmd.preview_extras().map_or(&[][..], |c| c.preview_hidden_handles()).is_empty() || cmd.block_parameter_test().and_then(|c| c.block_parameter_target()).is_some()
+            }) && (run_live_preview
+                || self
+                    .snap_ui.snap_dwell
+                    .as_ref()
+                    .is_some_and(|dwell| dwell.discrete_preview_due_at(Instant::now())));
+            // With no supported snap modes enabled, this live
             // pass cannot produce a snap. Avoid even querying the large scene
             // index; the full settled/click pass remains authoritative.
-            let snap = if run_discrete_preview {
+            let snap = if run_live_preview {
                 let all_wires = if let (Some(_), Some(handle)) =
-                    (&edit_cam, self.tabs[i].scene.active_viewport)
+                    (&edit_cam, self.tabs[i].scene.session.active_viewport)
                 {
                     self.tabs[i]
                         .scene
@@ -1584,14 +1777,21 @@ impl OpenCADStudio {
                 } else {
                     self.tabs[i].scene.hit_test_wires()
                 };
+                let intersections = self.snapper.has_live_intersection_enabled();
+                let nearest = self.snapper.snap_enabled
+                    && self.snapper.is_on(crate::snap::SnapType::Nearest);
+                let nearest_wires = nearest.then(|| all_wires.clone());
                 let candidate_started = crate::perf::enabled().then(Instant::now);
-                let snap_candidates = self.tabs[i].scene.interaction_snap_preview_candidates_near(
+                let (snap_candidates, intersections_ready) = self.tabs[i]
+                    .scene
+                    .interaction_snap_preview_candidates_near(
                     all_wires,
                     cursor_world,
                     view_rot,
                     eye,
                     bounds,
                     self.snapper.osnap_radius_px,
+                    intersections,
                 );
                 let candidate_ms = crate::perf::elapsed_ms(candidate_started);
                 let evaluation_started = crate::perf::enabled().then(Instant::now);
@@ -1602,6 +1802,61 @@ impl OpenCADStudio {
                     eye,
                     bounds,
                     self.tabs[i].snap_result,
+                );
+                let snap = if intersections_ready {
+                    let intersection = self.snapper.snap_intersection_preview(
+                        cursor_world,
+                        p,
+                        &snap_candidates,
+                        view_rot,
+                        eye,
+                        bounds,
+                        self.tabs[i].snap_result,
+                    );
+                    crate::snap::merge_stable_preview(
+                        snap,
+                        intersection,
+                        p,
+                        self.tabs[i].snap_result,
+                    )
+                } else {
+                    snap
+                };
+                let snap = if nearest {
+                    // Nearest uses its own query when Intersection deferred
+                    // and the preview candidates omit segments.
+                    let near_candidates = nearest_wires
+                        .filter(|_| !intersections_ready)
+                        .map(|wires| {
+                            self.tabs[i].scene.interaction_snap_hover_candidates_near(
+                                wires,
+                                cursor_world,
+                                view_rot,
+                                eye,
+                                bounds,
+                                self.snapper.osnap_radius_px,
+                                true,
+                            )
+                        });
+                    let near = self.snapper.snap_nearest_preview(
+                        cursor_world,
+                        p,
+                        near_candidates.as_ref().unwrap_or(&snap_candidates),
+                        view_rot,
+                        eye,
+                        bounds,
+                    );
+                    crate::snap::merge_snap(snap, near, p)
+                } else {
+                    snap
+                };
+                self.snapper.update_centre_cue(
+                    cursor_world,
+                    p,
+                    &snap_candidates,
+                    view_rot,
+                    eye,
+                    bounds,
                 );
                 // Feed live point candidates into the OTRACK acquisition
                 // timer even while the expensive full snap pass is deferred.
@@ -1641,32 +1896,79 @@ impl OpenCADStudio {
                         );
                     }
                 }
-                snap
-            } else if discrete_preview_enabled {
+                // An Apparent Intersection, PER or TAN marker, and the hovered
+                // object's offer (#1914), come only from the settled pass: keep
+                // them while they still hold instead of blinking off on every
+                // moved pixel. The cached hit is in canvas pixels; this pass
+                // works in pane pixels.
+                let previous = self.tabs[i].snap_result.map(|mut hit| {
+                    hit.screen.x -= tile_b.x;
+                    hit.screen.y -= tile_b.y;
+                    hit
+                });
+                let radius = self.snapper.osnap_radius_px;
+                crate::snap::keep_settled_only(snap, previous, p, radius, |hit| {
+                    crate::snap::hovers_source(
+                        hit,
+                        &snap_candidates,
+                        cursor_world,
+                        p,
+                        view_rot,
+                        eye,
+                        bounds,
+                        radius,
+                    )
+                })
+            } else if live_preview_enabled {
                 // Keep the last sample's marker until the next sample decides.
                 // The object under the cursor offers its nearest point from
                 // anywhere along it (#1914), so that marker is often outside
                 // the aperture; dropping it here made the point jump between
                 // the snap and the cursor on every other move (#2882).
-                self.tabs[i].snap_result
+                self.tabs[i]
+                    .snap_result
+                    .filter(|hit| {
+                        hit.snap_type != crate::snap::SnapType::Intersection
+                            || (self.snapper.has_live_intersection_enabled()
+                                && tile_b.contains(hit.screen)
+                                && crate::snap::pulling_snap(
+                                    Some(*hit),
+                                    p_full,
+                                    self.snapper.osnap_radius_px,
+                                )
+                                .is_some())
+                    })
+                    .map(|mut hit| {
+                        // This cached hit is in canvas pixels. The new hit is
+                        // published with the pane offset after local evaluation.
+                        hit.screen.x -= tile_b.x;
+                        hit.screen.y -= tile_b.y;
+                        hit
+                    })
+                    .filter(|hit| self.snapper.snap_visible_in_viewport(hit.screen, bounds))
             } else {
                 None
             };
             // Keep the pale, stationary STRETCH reference snappable in the
             // capped fast path, without restoring its hidden resident wires or
             // feeding its geometry into the main drawing interaction index.
-            let original_snap = if run_discrete_preview || refresh_stretch_preview {
+            let original_snap = if run_live_preview || refresh_replacement_preview {
                 self.command_original_snap_hit(i, p, view_rot, eye, bounds)
             } else {
                 None
             };
             let snap = crate::snap::merge_snap(snap, original_snap, p);
             // An unsampled move far off the dwelt point still ends that dwell.
-            if !run_discrete_preview && self.snapper.tracking_active() {
-                let wires = self.tabs[i].scene.hit_test_wires();
+            if let (false, true, Some(dwelt)) = (
+                run_live_preview,
+                self.snapper.tracking_active(),
+                self.snapper.last_snap_world,
+            ) {
+                let wires =
+                    self.tabs[i].scene.hit_test_wires().near(dwelt, 1.0, view_rot, eye, bounds);
                 self.snapper.note_unsampled_move(
                     p,
-                    wires.as_slice(),
+                    &wires,
                     view_rot,
                     eye,
                     bounds,
@@ -1680,11 +1982,23 @@ impl OpenCADStudio {
                     let uses_command_cursor_plane = self.tabs[i]
                         .active_cmd
                         .as_ref()
-                        .and_then(|command| command.cursor_plane())
+                        .and_then(|command| command.cursor_constraint().and_then(|c| c.cursor_plane()))
                         .is_some();
+                    let drafting_base = if uses_command_cursor_plane {
+                        self.command_drafting_base(i)
+                    } else {
+                        self.point_input.last_point
+                    };
+                    if let Some(base) = drafting_base.filter(|_| uses_command_cursor_plane) {
+                        if let Some((point, _)) =
+                            self.drafting_point(i, p, pt, base, view_rot, eye, bounds)
+                        {
+                            pt = point;
+                        }
+                    }
                     if !uses_command_cursor_plane {
                         let mut drafted_elevation = false;
-                        if let Some(base) = self.last_point {
+                        if let Some(base) = drafting_base {
                             // Match the authoritative Ortho/Polar path, including
                             // elevated drafting planes and the UCS Z direction.
                             if let Some((point, on_z)) =
@@ -1694,9 +2008,9 @@ impl OpenCADStudio {
                                 drafted_elevation = true;
                                 let up = (point - base).dot(self.tabs[i].ucs_xform().axes().3);
                                 if on_z && up != 0.0 {
-                                    self.otrack_active = Some((base, (point - base).normalize()));
-                                    self.otrack_cross = None;
-                                    self.otrack_kind = Some(if up > 0.0 {
+                                    self.otrack.otrack_active = Some((base, (point - base).normalize()));
+                                    self.otrack.otrack_cross = None;
+                                    self.otrack.otrack_kind = Some(if up > 0.0 {
                                         crate::snap::TrackingKind::PlusZ
                                     } else {
                                         crate::snap::TrackingKind::MinusZ
@@ -1705,7 +2019,7 @@ impl OpenCADStudio {
                             }
                         }
                         if self.tabs[i].active_ucs.is_none() && !drafted_elevation {
-                            pt.z = 0.0;
+                            pt.z = self.drafting_elevation(i);
                         }
                     }
                     pt
@@ -1719,12 +2033,11 @@ impl OpenCADStudio {
                 hit.screen.y += tile_b.y;
             }
             self.tabs[i].snap_result = snap;
-            if refresh_stretch_preview
-                || self.tabs[i]
-                    .active_cmd
-                    .as_ref()
-                    .is_some_and(|cmd| matches!(cmd.name(), "FROM" | "MTP" | "POINTFILTER" | "TRACKING"))
-            {
+            let refresh_preview = refresh_replacement_preview
+                || self.tabs[i].active_cmd.as_ref().is_some_and(|cmd| {
+                    matches!(cmd.name(), "FROM" | "MTP" | "POINTFILTER" | "TRACKING")
+                });
+            if refresh_preview {
                 // Rebuild only the command overlay, not the resident drawing;
                 // the full snap pass still waits for the normal dwell tick.
                 self.refresh_active_cmd_preview(i);
@@ -1736,14 +2049,17 @@ impl OpenCADStudio {
             // A sampled absence / change is handled by update_otrack_dwell;
             // unsampled frames keep the last verified observation untouched.
             // Re-arm the dwell — tick fires SNAP_DWELL_MS after the last move.
-            if let Some(dwell) = self.snap_dwell.as_mut() {
+            if let Some(dwell) = self.snap_ui.snap_dwell.as_mut() {
                 dwell.last_move_at = Instant::now();
                 dwell.point = p_full;
                 dwell.tab = i;
-                dwell.preview_dirty = true;
+                dwell.preview_dirty = !refresh_preview;
                 dwell.snap_resolved = false;
-                if run_discrete_preview || refresh_stretch_preview {
+                if run_live_preview || refresh_replacement_preview {
                     dwell.last_preview_snap_at = Instant::now();
+                    if let Some(started) = sample_started {
+                        dwell.preview_snap_interval = crate::app::SnapDwell::sample_interval(started.elapsed());
+                    }
                 }
             }
             let throttle_ms = crate::perf::elapsed_ms(throttle_started);
@@ -1757,7 +2073,7 @@ impl OpenCADStudio {
         // Command finished between the last move and now — clear any stale
         // deferred snap so the next command starts with a clean slate.
         if self.tabs[i].active_cmd.is_none() {
-            self.snap_dwell = None;
+            self.snap_ui.snap_dwell = None;
         }
 
         if self.tabs[i].active_cmd.is_some() {
@@ -1773,7 +2089,8 @@ impl OpenCADStudio {
             // content), so snap / hit-test / preview run exactly like the
             // main model view — no paper projection, tracks pan/zoom/twist.
             let cursor_world = self.cursor_model_point(i, &edit_cam, p, bounds);
-            let (gx, gy, adaptive) = (self.grid_spacing_x, self.grid_spacing_y, self.grid_adaptive);
+            let [gx, gy] = self.drafting_settings.spacing.grid.map(|step| step as f32);
+            let adaptive = self.prefs.grid_adaptive;
             let visible_step = |distance: f32, fov_y: f32| {
                 let (sx, sy) = crate::ui::overlay::compute_grid_steps(
                     gx, gy, distance, fov_y, bounds, adaptive,
@@ -1787,7 +2104,7 @@ impl OpenCADStudio {
                     visible_step(cam.distance, cam.fov_y),
                 ),
                 None => {
-                    let cam = self.tabs[i].scene.camera.borrow();
+                    let cam = self.tabs[i].scene.view_state.camera.borrow();
                     (
                         cam.view_proj_rte(bounds),
                         cam.eye(),
@@ -1804,7 +2121,7 @@ impl OpenCADStudio {
 
             let hit_test_started = perf_move.then(Instant::now);
             let all_wires =
-                if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.active_viewport) {
+                if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.session.active_viewport) {
                     self.tabs[i]
                         .scene
                         .model_wires_for_viewport_arc(h, bounds.height)
@@ -1814,14 +2131,16 @@ impl OpenCADStudio {
             let hit_test_ms = crate::perf::elapsed_ms(hit_test_started);
             let all_wire_count = all_wires.len();
             let candidate_started = perf_move.then(Instant::now);
-            let snap_candidates = self.tabs[i].scene.interaction_candidates_near(
+            let snap_candidates = self.tabs[i].scene.interaction_snap_hover_candidates_near(
                 all_wires,
                 snap_cursor,
                 view_rot,
                 eye,
                 bounds,
                 self.snapper.osnap_radius_px,
+                fast_point,
             );
+            let snap_pending = snap_candidates.is_pending();
             let candidate_ms = crate::perf::elapsed_ms(candidate_started);
             if perf_move && (hit_test_ms >= 1.0 || candidate_ms >= 1.0) {
                 crate::perf_record!(
@@ -1838,12 +2157,12 @@ impl OpenCADStudio {
             let needs_structure = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .map(|c| c.needs_structure_point_pick())
+                .map(|c| c.object_point_pick().is_some_and(|c| c.needs_structure_point_pick()))
                 .unwrap_or(false);
             let is_gathering = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .map(|c| c.is_selection_gathering())
+                .map(|c| c.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()))
                 .unwrap_or(false);
             // A selection-window corner (STRETCH crossing window) is a
             // free point — Ortho/Polar must not pin it to an axis through
@@ -1852,19 +2171,19 @@ impl OpenCADStudio {
             let is_window_corner = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .map(|c| c.window_corner_pick())
+                .map(|c| c.drag_selection().is_some_and(|c| c.window_corner_pick()))
                 .unwrap_or(false);
             // An internal-point pick (HATCH/BOUNDARY) takes the bare cursor:
             // no object snap, tracking or Ortho/Polar (#2009).
             let raw_pick = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|c| c.wants_raw_point());
+                .is_some_and(|c| c.point_step_details().is_some_and(|cap| cap.wants_raw_point()));
             let free_point = is_window_corner || raw_pick;
             let needs_tan = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .map(|c| c.needs_tangent_pick())
+                .map(|c| c.tangent_input().is_some_and(|c| c.needs_tangent_pick()))
                 .unwrap_or(false);
             // An entity pick that also takes points (constraint point picks)
             // keeps object snap: the point is only recognised when the pick
@@ -1873,18 +2192,18 @@ impl OpenCADStudio {
                 && self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .is_some_and(|command| command.entity_pick_accepts_points());
+                    .is_some_and(|command| command.entity_pick_options().is_some_and(|c| c.entity_pick_accepts_points()));
             let wants_point = self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
                 !command.needs_entity_pick()
-                    && !command.needs_tangent_pick()
-                    && !command.is_selection_gathering()
+                    && !command.tangent_input().is_some_and(|c| c.needs_tangent_pick())
+                    && !command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering())
             });
             let uses_command_cursor_plane = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .and_then(|command| command.cursor_plane())
+                .and_then(|command| command.cursor_constraint().and_then(|c| c.cursor_plane()))
                 .is_some();
-            let axis_lock = if let Some(base) = self.last_point {
+            let axis_lock = if let Some(base) = self.point_input.last_point {
                 self.active_axis_lock(
                     i,
                     cursor_world,
@@ -1892,7 +2211,7 @@ impl OpenCADStudio {
                     wants_point && !free_point && !uses_command_cursor_plane,
                 )
             } else {
-                self.axis_lock_dir = None;
+                self.keys.axis_lock_dir = None;
                 None
             };
             let tracking_probe = (axis_lock.is_none() && !free_point)
@@ -1901,7 +2220,7 @@ impl OpenCADStudio {
                         i,
                         cursor_world,
                         None,
-                        self.last_point,
+                        self.point_input.last_point,
                         true,
                         view_rot,
                         eye,
@@ -1910,6 +2229,8 @@ impl OpenCADStudio {
                 })
                 .flatten();
             let snap_started = perf_move.then(Instant::now);
+            // OSNAPZ follows the tab's UCS and elevation (#5366).
+            self.sync_osnap_z_plane(i);
             self.tabs[i].snap_result = if (needs_entity && !entity_pick_takes_points)
                 || is_gathering
                 || needs_structure
@@ -1929,16 +2250,21 @@ impl OpenCADStudio {
                 let (go, gr) = self.drafting_grid_basis(i);
                 // Construction anchor for perpendicular and tangent snaps
                 // in full f64 precision.
-                self.snapper.from_point = self.last_point;
+                self.snapper.from_point = self.point_input.last_point;
                 self.snapper.tangent_lines = self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .is_some_and(|c| c.tangent_to_lines());
+                    .is_some_and(|c| c.tangent_input().is_some_and(|c| c.tangent_to_lines()));
+                // Deferred TAN / PER only where the step resolves them.
+                let tangent_input = self.tabs[i].active_cmd.as_ref().and_then(|c| c.tangent_input());
+                self.snapper.deferred_tangent = tangent_input.is_some();
+                self.snapper.deferred_perpendicular =
+                    tangent_input.is_some_and(|c| c.deferred_perpendicular());
 
                 let construction_ray = if free_point {
                     None
                 } else {
-                    self.last_point.and_then(|base| {
+                    self.point_input.last_point.and_then(|base| {
                         self.active_construction_ray(i, p, snap_cursor, base, view_rot, eye, bounds)
                     })
                 };
@@ -1978,7 +2304,7 @@ impl OpenCADStudio {
             // arrives already projected onto the sheet, so everything
             // downstream keeps working in paper coordinates — LINE still draws
             // at the projected paper point.
-            self.vp_snap_frame = None;
+            self.point_input.vp_snap_frame = None;
             if edit_cam.is_none()
                 && !needs_entity
                 && !is_gathering
@@ -1992,36 +2318,32 @@ impl OpenCADStudio {
                     let merged =
                         crate::snap::merge_snap(self.tabs[i].snap_result, Some(vp_hit), p_full);
                     if merged.is_some_and(|hit| hit.viewport.is_some()) {
-                        self.vp_snap_frame = Some(frame);
+                        self.point_input.vp_snap_frame = Some(frame);
                     }
                     self.tabs[i].snap_result = merged;
                 }
             }
 
-            // Solid-face snaps (Nearest/Perpendicular to face): live
-            // mesh-triangle evaluation merged priority-aware with the wire
-            // snap above. Gated like ordinary point picks; the helper itself
-            // no-ops unless a face mode is on.
+            // Solid mesh snaps (Nearest/Perpendicular to face, and Nearest,
+            // Perpendicular and rim Centre on drawn solid edges): live mesh
+            // evaluation merged priority-aware with the wire snap above.
+            // Gated like ordinary point picks.
             if !needs_entity
                 && !is_gathering
                 && !needs_structure
                 && !needs_tan
                 && !free_point
-                && (self
-                    .snapper
-                    .is_on_3d(crate::snap::SnapType::FacePerpendicular)
-                    || self.snapper.is_on_3d(crate::snap::SnapType::NearestFace))
+                && self.snapper.solid_mesh_modes().any()
             {
-                let face_hit = self.tabs[i].scene.solid_face_snaps(
+                let face_hit = self.tabs[i].scene.solid_mesh_snaps(
                     p,
                     view_rot,
                     eye,
                     bounds,
                     self.snapper.osnap_radius_px,
-                    self.last_point,
-                    self.snapper
-                        .is_on_3d(crate::snap::SnapType::FacePerpendicular),
-                    self.snapper.is_on_3d(crate::snap::SnapType::NearestFace),
+                    self.point_input.last_point,
+                    self.snapper.solid_mesh_modes(),
+                    self.snapper.viewport_clip(),
                 );
                 if face_hit.is_some() {
                     self.tabs[i].snap_result =
@@ -2049,12 +2371,19 @@ impl OpenCADStudio {
                 bounds,
                 Instant::now(),
             );
+            self.snapper.update_apparent_ref(
+                cursor_world,
+                &snap_candidates,
+                view_rot,
+                eye,
+                bounds,
+            );
             let otrack_hit = if axis_lock.is_none() && !is_gathering {
                 self.active_otrack_hit(
                     i,
                     cursor_world,
                     self.tabs[i].snap_result,
-                    self.last_point,
+                    self.point_input.last_point,
                     !free_point,
                     view_rot,
                     eye,
@@ -2063,9 +2392,9 @@ impl OpenCADStudio {
             } else {
                 None
             };
-            self.otrack_active = otrack_hit.map(|h| (h.base, h.dir));
-            self.otrack_cross = otrack_hit.and_then(|h| h.cross);
-            self.otrack_kind = otrack_hit.map(|h| h.kind);
+            self.otrack.otrack_active = otrack_hit.map(|h| (h.base, h.dir));
+            self.otrack.otrack_cross = otrack_hit.and_then(|h| h.cross);
+            self.otrack.otrack_kind = otrack_hit.map(|h| h.kind);
 
             // Parallel snap: with nothing else snapped or tracked, lock
             // the point onto the line through last_point parallel to the
@@ -2079,16 +2408,33 @@ impl OpenCADStudio {
             {
                 if let Some(par) =
                     self.snapper
-                        .parallel_snap(cursor_world, self.last_point, view_rot, eye, bounds)
+                        .parallel_snap(cursor_world, self.point_input.last_point, view_rot, eye, bounds)
                 {
                     if let (Some(base), Some((dir, _))) =
-                        (self.last_point, self.snapper.parallel_ref)
+                        (self.point_input.last_point, self.snapper.parallel_ref)
                     {
-                        self.otrack_active = Some((base, dir));
-                        self.otrack_cross = None;
+                        self.otrack.otrack_active = Some((base, dir));
+                        self.otrack.otrack_cross = None;
                     }
                     self.tabs[i].snap_result = Some(par);
                 }
+            }
+            // Extended Apparent Intersection: the first line hovered and the
+            // one under the cursor, met where both would run if extended.
+            // (#5311)
+            if axis_lock.is_none()
+                && !raw_pick
+                && !is_gathering
+                && self.tabs[i].snap_result.is_none()
+                && otrack_hit.is_none()
+            {
+                self.tabs[i].snap_result = self.snapper.extended_apparent_snap(
+                    cursor_world,
+                    &snap_candidates,
+                    view_rot,
+                    eye,
+                    bounds,
+                );
             }
             let snap_tracking_ms = crate::perf::elapsed_ms(snap_tracking_started);
             if perf_move && snap_tracking_ms >= 1.0 {
@@ -2107,7 +2453,7 @@ impl OpenCADStudio {
                 // Ortho / polar from the last point keep its elevation.
                 let mut drafted_elevation = false;
                 let mut pt: glam::DVec3 = if let (Some(dir), Some(base)) =
-                    (axis_lock, self.last_point)
+                    (axis_lock, self.point_input.last_point)
                 {
                     let point = pull.map(|snap| snap.world).unwrap_or(cursor_world);
                     axis_lock_apply(point, base, dir)
@@ -2129,8 +2475,14 @@ impl OpenCADStudio {
                     let mut pt = pull.map(|s| s.world).unwrap_or(cursor_world);
                     let osnap_locked =
                         pull.is_some_and(|s| s.snap_type != crate::snap::SnapType::Grid);
-                    let drafted = (!osnap_locked && !free_point && !uses_command_cursor_plane)
-                        .then_some(self.last_point)
+                    let drafted = (!osnap_locked && !free_point)
+                        .then(|| {
+                            if uses_command_cursor_plane {
+                                self.command_drafting_base(i)
+                            } else {
+                                self.point_input.last_point
+                            }
+                        })
                         .flatten()
                         .and_then(|base| {
                             let hit = self.drafting_point(i, p, pt, base, view_rot, eye, bounds)?;
@@ -2144,9 +2496,9 @@ impl OpenCADStudio {
                         // guide, and the tip reads +Z / -Z (#2000).
                         let up = (point - base).dot(self.tabs[i].ucs_xform().axes().3);
                         if on_z && up != 0.0 {
-                            self.otrack_active = Some((base, (point - base).normalize()));
-                            self.otrack_cross = None;
-                            self.otrack_kind = Some(if up > 0.0 {
+                            self.otrack.otrack_active = Some((base, (point - base).normalize()));
+                            self.otrack.otrack_cross = None;
+                            self.otrack.otrack_kind = Some(if up > 0.0 {
                                 crate::snap::TrackingKind::PlusZ
                             } else {
                                 crate::snap::TrackingKind::MinusZ
@@ -2165,7 +2517,7 @@ impl OpenCADStudio {
                     && !drafted_elevation
                     && !snap_keeps_elevation(pull.map(|s| s.snap_type))
                 {
-                    pt.z = 0.0;
+                    pt.z = self.drafting_elevation(i);
                 }
                 pt
             };
@@ -2173,14 +2525,14 @@ impl OpenCADStudio {
                 && self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .is_some_and(|command| command.entity_pick_accepts_points())
+                    .is_some_and(|command| command.entity_pick_options().is_some_and(|c| c.entity_pick_accepts_points()))
             {
                 cursor_world
             } else {
                 self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .and_then(|command| command.cursor_axis())
+                    .and_then(|command| command.cursor_constraint().and_then(|c| c.cursor_axis()))
                     .and_then(|(origin, direction)| {
                         command_axis_point(pull, p, bounds, view_rot, eye, origin, direction)
                     })
@@ -2204,6 +2556,34 @@ impl OpenCADStudio {
             };
             self.tabs[i].last_cursor_world = effective;
             self.tabs[i].last_cursor_screen = p_full;
+            // Unsnapped fallback used when a curved Tangent snap has no valid
+            // contact on the visible linework (prevents sticking to Nearest).
+            let unsnapped_effective = {
+                let mut pt = if let (Some(dir), Some(base)) =
+                    (axis_lock, self.point_input.last_point)
+                {
+                    axis_lock_apply(cursor_world, base, dir)
+                } else if let Some(h) = otrack_hit {
+                    h.aligned
+                } else {
+                    cursor_world
+                };
+                if self.tabs[i].active_cmd.is_some()
+                    && self.tabs[i].active_ucs.is_none()
+                    && !uses_command_cursor_plane
+                {
+                    pt.z = self.drafting_elevation(i);
+                }
+                let locked = !needs_entity
+                    && self.tabs[i].active_cmd.is_some()
+                    && self.tabs[i].dyn_fields.iter().any(|f| f.buffer.is_some());
+                if locked {
+                    self.dyn_resolve_point().unwrap_or(pt)
+                } else {
+                    pt
+                }
+            };
+            let nearest_snap_on = self.snapper.is_on(crate::snap::SnapType::Nearest);
             // Project the step anchor (an explicit `dyn_anchor` or the
             // last point) so the dynamic-input overlay can place its
             // guide geometry and labels.
@@ -2222,7 +2602,7 @@ impl OpenCADStudio {
             // eye) is the model→screen view — the viewport camera inside
             // a viewport, the model/paper camera otherwise — so feed them
             // straight through; no paper mapping needed.
-            let anchor = self.tabs[i].dyn_anchor.or(self.last_point);
+            let anchor = self.tabs[i].dyn_anchor.or(self.point_input.last_point);
             let dyn_ref = self.tabs[i].dyn_ref;
             let lps = anchor.map(&proj);
             let drs = dyn_ref.map(&proj);
@@ -2235,14 +2615,19 @@ impl OpenCADStudio {
             let window_first = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .and_then(|c| c.window_first_corner());
+                .and_then(|c| c.drag_selection().and_then(|c| c.window_first_corner()));
+            let window_crossing = self.tabs[i]
+                .active_cmd
+                .as_ref()
+                .and_then(|c| c.drag_selection())
+                .is_some_and(|c| c.window_is_crossing(effective));
             self.tabs[i]
                 .scene
                 .selection
                 .borrow_mut()
                 .gesture
                 .preview_box = if is_window_corner {
-                window_first.map(|c1| (proj(c1), p_full, true))
+                window_first.map(|c1| (proj(c1), p_full, window_crossing))
             } else {
                 None
             };
@@ -2253,52 +2638,13 @@ impl OpenCADStudio {
             // the click and shift the returned wires back to the
             // offset-relative frame the renderer expects (model space
             // only; paper-space entities use sheet coordinates).
-            let wo_local = if self.tabs[i].scene.current_layout == "Model" {
+            let wo_local = if self.tabs[i].scene.session.current_layout == "Model" {
                 [0.0_f64; 3]
             } else {
                 [0.0; 3]
             };
             let wo_f = glam::DVec3::new(wo_local[0], wo_local[1], wo_local[2]);
             let effective_wcs = effective + wo_f;
-
-            // Orange object snap (plugin commands implement resolve_object_pick).
-            if needs_structure {
-                use crate::snap::{SnapResult, SnapType};
-                let pick = self.tabs[i].active_cmd.as_ref().and_then(|c| {
-                    c.resolve_object_pick(
-                        &self.tabs[i].scene,
-                        effective.x as f64,
-                        effective.y as f64,
-                    )
-                });
-                if let Some(pick) = pick {
-                    let world = glam::DVec3::new(pick.x, pick.y, effective.z);
-                    let ndc = view_rot.project_point3((world - eye).as_vec3());
-                    let screen = iced::Point::new(
-                        (ndc.x + 1.0) * 0.5 * bounds.width,
-                        (1.0 - ndc.y) * 0.5 * bounds.height,
-                    );
-                    self.tabs[i].snap_result = Some(SnapResult {
-                        world,
-                        screen,
-                        snap_type: SnapType::ObjectPick,
-                        tangent_obj: None,
-                        extension_base: None,
-                        extension_base2: None,
-                        extension_origin: None,
-                        extension_dir: None,
-                        viewport: None,
-                        source: None,
-                        secondary_source: None,
-                        model_point: None,
-                    });
-                    if let Some(cmd) = self.tabs[i].active_cmd.as_mut() {
-                        cmd.set_acquisition_hint(Some(pick.label));
-                    }
-                } else if let Some(cmd) = self.tabs[i].active_cmd.as_mut() {
-                    cmd.set_acquisition_hint(None);
-                }
-            }
 
             // Move Extension's acquired endpoints along with the snap glyph.
             // Previously only s.screen moved to canvas pixels, leaving the
@@ -2336,7 +2682,7 @@ impl OpenCADStudio {
                 let mut p = self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .map(|c| c.object_pick_hover_previews(&self.tabs[i].scene, effective))
+                    .map(|c| c.object_point_pick().map_or(vec![], |c| c.object_pick_hover_previews(&self.tabs[i].scene, effective)))
                     .unwrap_or_default();
                 let live_tangent = self.tabs[i].snap_result.and_then(|s| {
                     if s.snap_type == crate::snap::SnapType::Tangent {
@@ -2345,12 +2691,62 @@ impl OpenCADStudio {
                         None
                     }
                 });
+                let live_deferred = self.tabs[i].snap_result.and_then(|s| s.deferred);
                 self.refresh_command_point_pick_context(i);
                 let tab = &mut self.tabs[i];
                 if let Some(cmd) = tab.active_cmd.as_mut() {
-                    p.extend(cmd.on_preview_wires_with_tangent(effective, live_tangent));
-                    if !cmd.preview_wires_replace_entities() {
-                        let entities = cmd.preview_entities(&tab.scene.document, effective);
+                    let mut preview_pt = effective;
+                    let mut cmd_wires = cmd.on_preview_wires_with_deferred(
+                        effective,
+                        live_tangent,
+                        live_deferred,
+                    );
+                    if live_tangent.is_some() {
+                        match cmd
+                            .tangent_input()
+                            .map(|t| t.preview_tangent_state())
+                            .unwrap_or(crate::command::PreviewTangentState::Unresolved)
+                        {
+                            crate::command::PreviewTangentState::Contact(contact_world) => {
+                                let screen = proj(contact_world);
+                                if screen.x.is_finite() && screen.y.is_finite() {
+                                    if let Some(s) = tab.snap_result.as_mut() {
+                                        if s.snap_type == crate::snap::SnapType::Tangent {
+                                            s.screen = screen;
+                                        }
+                                    }
+                                }
+                            }
+                            crate::command::PreviewTangentState::Rejected => {
+                                if nearest_snap_on {
+                                    if let Some(s) = tab.snap_result.as_mut() {
+                                        if s.snap_type == crate::snap::SnapType::Tangent {
+                                            s.snap_type = crate::snap::SnapType::Nearest;
+                                            s.tangent_obj = None;
+                                        }
+                                    }
+                                } else {
+                                    if tab
+                                        .snap_result
+                                        .is_some_and(|s| s.snap_type == crate::snap::SnapType::Tangent)
+                                    {
+                                        tab.snap_result = None;
+                                    }
+                                    preview_pt = unsnapped_effective;
+                                    tab.last_cursor_world = unsnapped_effective;
+                                    cmd_wires = cmd.on_preview_wires_with_deferred(
+                                        unsnapped_effective,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
+                            crate::command::PreviewTangentState::Unresolved => {}
+                        }
+                    }
+                    p.extend(cmd_wires);
+                    if !cmd.preview_extras().is_some_and(|c| c.preview_wires_replace_entities()) {
+                        let entities = cmd.preview_extras_mut().map_or(Vec::new(), |c| c.preview_entities(&tab.scene.session.document, preview_pt));
                         p.extend(tab.scene.wires_for_entities(&entities));
                     }
                 }
@@ -2360,11 +2756,11 @@ impl OpenCADStudio {
                 // Moving the cursor clears that outline without rebuilding it.
                 Vec::new()
             } else if needs_entity {
-                let pick_aperture = crate::ui::overlay::pick_box_aperture_px(self.pick_box);
+                let pick_aperture = crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box);
                 let include_fills = self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .map(|c| c.entity_pick_includes_fills())
+                    .map(|c| c.entity_pick_options().is_some_and(|c| c.entity_pick_includes_fills()))
                     .unwrap_or(false);
                 let candidate_handles = if include_fills {
                     self.tabs[i]
@@ -2379,7 +2775,7 @@ impl OpenCADStudio {
                     view_rot,
                     eye,
                     bounds,
-                    self.tabs[i].scene.document.header.lineweight_display,
+                    self.tabs[i].scene.lineweights_shown(),
                     pick_aperture,
                     &self.tabs[i].scene.draw_depth_map(),
                 )
@@ -2396,7 +2792,7 @@ impl OpenCADStudio {
                         view_rot,
                         eye,
                         bounds,
-                        crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                        crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
                         &self.tabs[i].scene.draw_depth_map(),
                         candidate_handles.as_ref(),
                     )
@@ -2409,7 +2805,7 @@ impl OpenCADStudio {
                             view_rot,
                             eye,
                             bounds,
-                            crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                            crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
                             &self.tabs[i].scene.draw_depth_map(),
                             candidate_handles.as_ref(),
                         )
@@ -2426,12 +2822,18 @@ impl OpenCADStudio {
                         )
                     })?
                 });
-                let preview_in_command = (self.model_space.selection_preview & 2) != 0;
-                let highlights_hover = self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
-                    command.entity_pick_highlights_hover()
-                        && command.name() != "MATCHPROP"
-                        && preview_in_command
-                });
+                let preview_in_command = (self.theme.model_space.selection_preview & 2) != 0;
+                // A part pick hovers the part (below), never the whole object.
+                let part = self.tabs[i]
+                    .active_cmd
+                    .as_ref()
+                    .and_then(|command| command.entity_pick_options().and_then(|c| c.entity_pick_part()));
+                let highlights_hover = part.is_none()
+                    && self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
+                        command.entity_pick_options().is_some_and(|c| c.entity_pick_highlights_hover())
+                            && command.name() != "MATCHPROP"
+                            && preview_in_command
+                    });
                 if highlights_hover {
                     self.tabs[i].scene.set_hover_highlight(hovered);
                 } else {
@@ -2441,28 +2843,49 @@ impl OpenCADStudio {
                 let wants_entity = self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .is_some_and(|command| command.wants_hover_entity(hover_handle));
+                    .is_some_and(|command| command.hover_entity().is_some_and(|c| c.wants_hover_entity(hover_handle)));
                 if wants_entity {
                     if let Some(entity) = self.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .get_entity(hover_handle)
                         .cloned()
                     {
                         if let Some(command) = self.tabs[i].active_cmd.as_mut() {
-                            command.inject_hover_entity(hover_handle, entity);
+                            if let Some(c) = command.hover_entity_mut() { c.inject_hover_entity(hover_handle, entity) }
                         }
                     }
                 }
-                let shift = self.shift_down;
+                // A command that picks on a solid's surface (an edge, a face)
+                // hovers the same point a click would pick, not the plane's.
+                let hover_point = hovered
+                    .filter(|&handle| {
+                        self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
+                            command.entity_pick_options().is_some_and(|c| c.entity_pick_uses_surface_point())
+                        }) || (part == Some(crate::scene::sub_select::PartPick::Segment)
+                            && self.tabs[i]
+                                .scene
+                                .session
+                                .document
+                                .get_entity(handle)
+                                .is_some_and(crate::scene::sub_select::is_brep_entity))
+                    })
+                    .and_then(|handle| self.solid_pick_point(i, handle, &edit_cam, p, bounds, view_rot, eye))
+                    .unwrap_or(effective_wcs);
+                let shift = self.keys.shift_down;
                 let mut p = self.tabs[i]
                     .active_cmd
                     .as_mut()
                     .map(|c| {
                         // Live shift state drives TRIM/EXTEND's
                         // shift-swap preview (#336).
-                        c.set_shift(shift);
-                        c.on_hover_entity(hover_handle, effective_wcs)
+                        if let Some(c) = c.modifier_keys_mut() { c.set_shift(shift) }
+                        match c.hover_entity_mut() {
+                            Some(c) => c.on_hover_entity(hover_handle, hover_point),
+                            // Without its own hover a command's kept wires (a
+                            // first pick's halo) stay up while the cursor moves.
+                            None => c.preview_extras().map_or(vec![], |c| c.persistent_preview_wires()),
+                        }
                     })
                     .unwrap_or_default();
                 // on_hover_entity returns WCS wires; shift to the
@@ -2480,13 +2903,19 @@ impl OpenCADStudio {
                 if !hover_handle.is_null() {
                     if let Some(cmd) = self.tabs[i].active_cmd.as_ref() {
                         p.extend(
-                            cmd.entity_pick_acquire_previews(&self.tabs[i].scene, hover_handle),
+                            cmd.entity_pick_options().map_or(vec![], |c| c.entity_pick_acquire_previews(&self.tabs[i].scene, hover_handle)),
                         );
                     }
-                    if let Some(cmd) = self.tabs[i].active_cmd.as_mut() {
-                        if let Some(hint) = cmd.entity_pick_acquire_hint(hover_handle) {
-                            cmd.set_acquisition_hint(Some(hint));
+                    if let Some(part) = part.filter(|_| preview_in_command) {
+                        let mut halo = self.tabs[i].scene.part_hover_halo(hover_handle, hover_point, part);
+                        for wire in &mut halo {
+                            for pt in wire.points.iter_mut() {
+                                pt[0] -= wo_f.x as f32;
+                                pt[1] -= wo_f.y as f32;
+                                pt[2] -= wo_f.z as f32;
+                            }
                         }
+                        p.extend(halo);
                     }
                 }
                 p
@@ -2494,7 +2923,7 @@ impl OpenCADStudio {
                 && self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .is_some_and(|command| command.selection_hover_preview_enabled())
+                    .is_some_and(|command| command.selection_options().is_some_and(|c| c.selection_hover_preview_enabled()))
             {
                 let candidate_handles = self.tabs[i]
                     .scene
@@ -2508,8 +2937,8 @@ impl OpenCADStudio {
                         view_rot,
                         eye,
                         bounds,
-                        self.tabs[i].scene.document.header.lineweight_display,
-                        crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                        self.tabs[i].scene.lineweights_shown(),
+                        crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
                         &self.tabs[i].scene.draw_depth_map(),
                     )
                     .and_then(Scene::handle_from_wire_name)
@@ -2522,7 +2951,7 @@ impl OpenCADStudio {
                             view_rot,
                             eye,
                             bounds,
-                            crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                            crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
                             &self.tabs[i].scene.draw_depth_map(),
                             candidate_handles.as_ref(),
                         )
@@ -2534,7 +2963,7 @@ impl OpenCADStudio {
                             view_rot,
                             eye,
                             bounds,
-                            crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                            crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
                             &self.tabs[i].scene.draw_depth_map(),
                             candidate_handles.as_ref(),
                         )
@@ -2548,11 +2977,23 @@ impl OpenCADStudio {
                             candidate_handles.as_ref(),
                         )
                     })
+                    // A fill the preview hides no longer hit-tests; its
+                    // stand-in does, or the hover would flicker.
+                    .or_else(|| {
+                        self.tabs[i].scene.preview_hidden_hatch_hit(
+                            p,
+                            view_rot,
+                            eye,
+                            bounds,
+                            crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
+                        )
+                    })
                 };
                 let preview = self.tabs[i].active_cmd.as_ref().and_then(|command| {
-                    command.selection_hover_preview(&self.tabs[i].scene, hovered)
+                    command.selection_options().and_then(|c| c.selection_hover_preview(&self.tabs[i].scene, hovered))
                 });
                 if let Some(preview) = preview {
+                    self.tabs[i].scene.set_command_preview_hidden(&preview.hidden);
                     self.tabs[i]
                         .scene
                         .set_command_preview_hatches(preview.hatches);
@@ -2570,14 +3011,63 @@ impl OpenCADStudio {
                         None
                     }
                 });
+                let live_deferred = self.tabs[i].snap_result.and_then(|s| s.deferred);
                 self.refresh_command_point_pick_context(i);
                 let tab = &mut self.tabs[i];
                 if let Some(cmd) = tab.active_cmd.as_mut() {
-                    let mut wires = cmd.on_preview_wires_with_tangent(effective, live_tangent);
+                    let mut preview_pt = effective;
+                    let mut wires = cmd.on_preview_wires_with_deferred(
+                        effective,
+                        live_tangent,
+                        live_deferred,
+                    );
+                    if live_tangent.is_some() {
+                        match cmd
+                            .tangent_input()
+                            .map(|t| t.preview_tangent_state())
+                            .unwrap_or(crate::command::PreviewTangentState::Unresolved)
+                        {
+                            crate::command::PreviewTangentState::Contact(contact_world) => {
+                                let screen = proj(contact_world);
+                                if screen.x.is_finite() && screen.y.is_finite() {
+                                    if let Some(s) = tab.snap_result.as_mut() {
+                                        if s.snap_type == crate::snap::SnapType::Tangent {
+                                            s.screen = screen;
+                                        }
+                                    }
+                                }
+                            }
+                            crate::command::PreviewTangentState::Rejected => {
+                                if nearest_snap_on {
+                                    if let Some(s) = tab.snap_result.as_mut() {
+                                        if s.snap_type == crate::snap::SnapType::Tangent {
+                                            s.snap_type = crate::snap::SnapType::Nearest;
+                                            s.tangent_obj = None;
+                                        }
+                                    }
+                                } else {
+                                    if tab
+                                        .snap_result
+                                        .is_some_and(|s| s.snap_type == crate::snap::SnapType::Tangent)
+                                    {
+                                        tab.snap_result = None;
+                                    }
+                                    preview_pt = unsnapped_effective;
+                                    tab.last_cursor_world = unsnapped_effective;
+                                    wires = cmd.on_preview_wires_with_deferred(
+                                        unsnapped_effective,
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
+                            crate::command::PreviewTangentState::Unresolved => {}
+                        }
+                    }
                     // STRETCH replaces its source entities while the pointer moves.
                     // Without the edited-entity overlay, its source hide-set makes
                     // the selected lines disappear until the final click.
-                    let entities = cmd.preview_entities(&tab.scene.document, effective);
+                    let entities = cmd.preview_extras_mut().map_or(Vec::new(), |c| c.preview_entities(&tab.scene.session.document, preview_pt));
                     wires.extend(tab.scene.wires_for_entities(&entities));
                     wires
                 } else {
@@ -2605,7 +3095,7 @@ impl OpenCADStudio {
             if self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.drag_selection_preview_enabled())
+                .is_some_and(|command| command.drag_selection().is_some_and(|c| c.drag_selection_preview_enabled()))
                 && (box_anchor.is_some() || poly_active)
             {
                 let (screen_fence, window, crossing) = if poly_active {
@@ -2671,7 +3161,7 @@ impl OpenCADStudio {
                     nearby.sort_unstable_by_key(|handle| handle.value());
                     if let Some(mut box_preview) =
                         self.tabs[i].active_cmd.as_mut().and_then(|command| {
-                            command.on_drag_selection_preview(&fence, window, crossing, &nearby)
+                            command.drag_selection_mut().and_then(|c| c.on_drag_selection_preview(&fence, window, crossing, &nearby))
                         })
                     {
                         if wo_f != glam::DVec3::ZERO {
@@ -2690,65 +3180,16 @@ impl OpenCADStudio {
             }
             // Polar tracking guide line: dotted line from last_point along
             // the snapped angle direction, extending across the drawing.
-            if self.polar_mode && !needs_entity {
-                if let Some(base) = self.last_point {
-                    // Screen-space dotted guide (render geometry is f32).
-                    let base = base.as_vec3();
-                    let effective = effective.as_vec3();
-                    let dx = effective.x - base.x;
-                    let dy = effective.y - base.y;
-                    // Only show the guide while POLAR is actually engaged
-                    // — i.e. the point is snapped onto a polar ray, not
-                    // floating free near no angle (issue #70).
-                    let step = self.polar_increment_deg.to_radians();
-                    let angle = dy.atan2(dx);
-                    let snapped =
-                        step > 1e-6 && ((angle / step).round() * step - angle).abs() < 1e-3;
-                    if snapped && (dx * dx + dy * dy).sqrt() > 1e-4 {
-                        let far = 1e5_f32;
-                        let dir = glam::Vec3::new(dx, dy, 0.0).normalize();
-                        let far_pos = base + dir * far;
-                        let far_neg = base - dir * far;
-                        let guide = crate::scene::WireModel {
-                            bg_adapt: None,
-                            point_marker: None,
-                            world_width: 0.0,
-                            depth_override: None,
-                            display_visible: true,
-                            snap_only: false,
-                            plot_visible: true,
-                            fill_is_3d: false,
-                            fill_is_2d_solid: false,
-                            solid_normal: None,
-                            render_instance: None,
-                            dash_from_start: false,
-                            name: "__polar_guide__".into(),
-                            color: [0.2, 0.7, 0.9, 0.6],
-                            selected: false,
-                            aci: 0,
-                            pattern_length: 0.8,
-                            pattern: [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                            line_weight_px: 1.0,
-                            aabb: crate::scene::WireModel::UNBOUNDED_AABB,
-                            plinegen: true,
-                            geom: std::sync::Arc::new(crate::scene::WireGeom {
-                                taper_widths: Vec::new(),
-                                pattern_stations: Vec::new(),
-                                text_verts: Vec::new(),
-                                points: vec![
-                                    [far_neg.x, far_neg.y, far_neg.z],
-                                    [far_pos.x, far_pos.y, far_pos.z],
-                                ],
-                                points_low: Default::default(),
-                                snap_pts: vec![],
-                                tangent_geoms: vec![],
-                                key_vertices: vec![],
-                                ..crate::scene::WireGeom::default()
-                            }),
-                            ..Default::default()
-                        };
-                        previews.push(guide);
-                    }
+            if self.prefs.polar && !needs_entity {
+                if let Some(guide) = self.point_input.last_point.and_then(|base| {
+                    crate::app::helpers::polar_guide(
+                        base,
+                        effective,
+                        self.prefs.polar_increment_deg,
+                        &self.tabs[i].ucs_xform(),
+                    )
+                }) {
+                    previews.push(guide);
                 }
             }
             // OTRACK alignment guide: dashed ray through the tracking
@@ -2767,8 +3208,7 @@ impl OpenCADStudio {
                         [0.2, 0.9, 0.5, 0.6],
                         false,
                     );
-                    guide.pattern_length = 0.8;
-                    guide.pattern = [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                    guide.set_dash_pattern(0.8, [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
                     previews.push(guide);
                 }
             }
@@ -2777,7 +3217,7 @@ impl OpenCADStudio {
                 self.tabs[i]
                     .active_cmd
                     .as_ref()
-                    .map(|command| command.preview_hidden_handles().to_vec())
+                    .map(|command| command.preview_extras().map_or(&[][..], |c| c.preview_hidden_handles()).to_vec())
                     .unwrap_or_default()
             });
             self.tabs[i]
@@ -2788,22 +3228,23 @@ impl OpenCADStudio {
             if perf_move && preview_ms >= 1.0 {
                 crate::perf_record!(
                     "[perf] command-preview-compute {preview_ms:.2}ms wires={}",
-                    self.tabs[i].scene.preview_wires.len(),
+                    self.tabs[i].scene.previews.preview_wires.len(),
                 );
             }
             // Keep the throttle gate armed. The current position has already
             // completed the full snap pass; a later pointer move will defer
             // snapping until its own dwell expires.
-            self.snap_dwell = Some(crate::app::SnapDwell {
+            self.snap_ui.snap_dwell = Some(crate::app::SnapDwell {
                 last_move_at: Instant::now(),
                 last_preview_snap_at: Instant::now(),
+                preview_snap_interval: crate::app::SnapDwell::sample_interval(move_started.elapsed()),
                 point: p_full,
                 tab: i,
                 preview_dirty: false,
                 // Stationary OTRACK acquisition needs repeated observations,
                 // not just the first resolved snap. Keep ticks alive only
                 // until that candidate has acquired (or disappeared).
-                snap_resolved: !(self.snapper.tracking_active()
+                snap_resolved: !snap_pending && !(self.snapper.tracking_active()
                     && self.snapper.last_snap_world.is_some()
                     && !self.snapper.dwell_acquired),
                 full_snap_due: Instant::now()
@@ -2821,7 +3262,7 @@ impl OpenCADStudio {
         if perf_move && move_ms >= 10.0 {
             let mode = if self.tabs[i].active_cmd.is_some() {
                 "command"
-            } else if self.tabs[i].scene.active_viewport.is_some() {
+            } else if self.tabs[i].scene.session.active_viewport.is_some() {
                 "MSPACE"
             } else {
                 "idle"
@@ -2834,4 +3275,34 @@ impl OpenCADStudio {
         Task::none()
     }
 
+}
+
+/// A copy of a fill moved rigidly by `d`. The pattern and gradient are laid
+/// out relative to `world_origin`, so they ride along with the boundary.
+fn translated_hatch_model(
+    model: &crate::scene::model::hatch_model::HatchModel,
+    d: glam::DVec3,
+) -> crate::scene::model::hatch_model::HatchModel {
+    let mut moved = model.clone();
+    moved.world_origin = [model.world_origin[0] + d.x, model.world_origin[1] + d.y];
+    if let Some(origin) = moved.pattern_origin.as_mut() {
+        origin[0] += d.x;
+        origin[1] += d.y;
+    }
+    if let Some(plane) = moved.fill_plane.as_mut() {
+        plane.origin[0] += d.x;
+        plane.origin[1] += d.y;
+        plane.origin[2] += d.z;
+    }
+    if let Some(instance) = moved.render_instance.as_mut() {
+        instance.translation[0] += d.x;
+        instance.translation[1] += d.y;
+        instance.translation[2] += d.z;
+    }
+    if let Some(boundary) = model.boundary_wcs.as_ref() {
+        moved.boundary_wcs = Some(std::sync::Arc::new(
+            boundary.iter().map(|p| [p[0] + d.x, p[1] + d.y]).collect(),
+        ));
+    }
+    moved
 }

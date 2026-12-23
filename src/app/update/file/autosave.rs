@@ -1,12 +1,13 @@
 use super::*;
 use super::super::util::*;
+use crate::ui::messages::WebMsg;
 
 impl OpenCADStudio {
     /// SAVEFILEPATH: the folder recovery copies go to, `autosave` in the
     /// settings folder unless one was set.
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn save_file_folder(&self) -> std::path::PathBuf {
-        let set = self.save_file_path.trim();
+        let set = self.prefs.save_file_path.trim();
         if !set.is_empty() {
             return std::path::PathBuf::from(set);
         }
@@ -55,26 +56,62 @@ impl OpenCADStudio {
         }
     }
 
-    /// At startup: the recovery copies of unsaved drawings whose session has
-    /// ended (a crash, a forced quit) are moved aside, so this session's
-    /// autosaves never replace them, and the command line says where each one
-    /// is. A copy of an editor still running is left alone: each session holds
-    /// a lock for as long as it runs, which the system drops however it ends.
+    /// At startup: the recovery copies of drawings whose session has ended
+    /// (a crash, a forced quit) are moved aside, so this session's autosaves
+    /// never replace them, and the command line says where each one is. A
+    /// copy of an editor still running is left alone: each session holds a
+    /// lock for as long as it runs, which the system drops however it ends.
+    /// Returns whether a copy was moved aside.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::app) fn recover_ended_session_autosaves(&mut self) {
+    pub(in crate::app) fn recover_ended_session_autosaves(&mut self) -> bool {
+        let mut moved = false;
         // Locks of sessions that ended with no copy left are removed here.
+        let mut other_running = false;
         let locks = autosave_session_dir().and_then(|dir| std::fs::read_dir(dir).ok());
         for entry in locks.into_iter().flatten().flatten() {
             if let Some(id) = entry.file_name().to_string_lossy().strip_suffix(".lock") {
-                session_running(id);
+                other_running |= session_running(id) && id != autosave_session();
             }
         }
+        // The drawings each session that ended had open (#5064).
+        let lists = autosave_session_dir().and_then(|dir| std::fs::read_dir(dir).ok());
+        for entry in lists.into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id) = name.strip_suffix(".tabs") else {
+                continue;
+            };
+            if session_running(id) {
+                continue;
+            }
+            for line in std::fs::read_to_string(entry.path()).unwrap_or_default().lines() {
+                let path = std::path::PathBuf::from(line);
+                if path.is_file() && !self.file_jobs.recovery_drawings.contains(&path) {
+                    self.file_jobs.recovery_drawings.push(path);
+                    moved = true;
+                }
+            }
+            let _ = std::fs::remove_file(entry.path());
+        }
         let Ok(entries) = std::fs::read_dir(self.save_file_folder()) else {
-            return;
+            return moved;
         };
         for entry in entries.flatten() {
             let copy = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
+            // A saved drawing's copy names no session: with no other editor
+            // running, the session that wrote it has ended (#5064).
+            if !other_running && name.ends_with(".ocs-autosave.sv$") {
+                let kept = copy.with_file_name(name.replace(".ocs-autosave.sv$", ".ocs-recovered.sv$"));
+                if std::fs::rename(&copy, &kept).is_ok() {
+                    moved = true;
+                    self.command_line.push_warning(&crate::tr!(
+                        "recovery",
+                        "newer-autosave",
+                        file = kept.display().to_string()
+                    ));
+                }
+                continue;
+            }
             let Some(stem) = name
                 .strip_prefix("OpenCADStudio_")
                 .and_then(|rest| rest.strip_suffix(".sv$"))
@@ -92,6 +129,7 @@ impl OpenCADStudio {
             }
             let kept = copy.with_file_name(format!("OpenCADStudio_{stem}.ocs-recovered.sv$"));
             if std::fs::rename(&copy, &kept).is_ok() {
+                moved = true;
                 self.command_line.push_warning(&crate::tr!(
                     "recovery",
                     "unsaved-autosave",
@@ -99,6 +137,77 @@ impl OpenCADStudio {
                 ));
             }
         }
+        moved
+    }
+
+    /// Remember the drawings this session has open, in the sessions folder:
+    /// a session that ends without exiting (a crash, a forced quit) offers
+    /// them again at the next start (#5064). A clean exit removes the list.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn persist_session_drawings(&self) {
+        // Headless runs (`--batch`, tests) have no session to restore.
+        if self.windows.main_window.is_none() {
+            return;
+        }
+        let Some(file) =
+            autosave_session_dir().map(|dir| dir.join(format!("{}.tabs", autosave_session())))
+        else {
+            return;
+        };
+        let paths: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.is_start && tab.block_test.is_none())
+            .filter_map(|tab| tab.current_path.as_ref())
+            .map(|path| path.display().to_string())
+            .collect();
+        if paths.is_empty() {
+            let _ = std::fs::remove_file(file);
+        } else {
+            let _ = std::fs::write(file, paths.join("\n"));
+        }
+    }
+
+    /// The recovery copies kept from sessions that ended, in the
+    /// SAVEFILEPATH folder: newest first.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn recovered_copies(&self) -> Vec<std::path::PathBuf> {
+        let mut copies: Vec<(std::time::SystemTime, std::path::PathBuf)> =
+            std::fs::read_dir(self.save_file_folder())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".ocs-recovered.sv$")
+                })
+                .map(|entry| {
+                    let time = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    (time, entry.path())
+                })
+                .collect();
+        copies.sort_by(|a, b| b.0.cmp(&a.0));
+        copies.into_iter().map(|(_, path)| path).collect()
+    }
+
+    /// DRAWINGRECOVERY: list the recovery copies, to open or delete each.
+    pub(in crate::app) fn open_drawing_recovery(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.file_jobs.recovery_copies = self.recovered_copies();
+        }
+        if self.file_jobs.recovery_copies.is_empty() && self.file_jobs.recovery_drawings.is_empty() {
+            self.command_line
+                .push_info(&crate::tr!("recovery", "manager-empty"));
+            return;
+        }
+        self.active_modal = Some(crate::app::ModalKind::DrawingRecovery);
+        self.reset_modal_geometry();
     }
 
     /// The OPFS autosave snapshot key for `tab`: the drawing's display name
@@ -130,13 +239,15 @@ impl OpenCADStudio {
                 || self.tabs[i]
                     .ifccad_session
                     .as_ref()
-                    .is_some_and(ocs_save::IfccadSession::has_blocked_entities)
-                || self.active_save_jobs.contains_key(&self.tabs[i].id)
+                    .is_some_and(|session| {
+                        session.requires_ifccad_preservation(&self.tabs[i].scene.session.document)
+                    })
+                || self.file_jobs.active_save_jobs.contains_key(&self.tabs[i].id)
             {
                 continue;
             }
             self.prepare_snapshot_save(i);
-            let version = self.tabs[i].scene.document.version;
+            let version = self.tabs[i].scene.session.document.version;
             let target = self.autosave_target(i);
             tasks.push(self.queue_native_save(
                 i,
@@ -162,7 +273,7 @@ impl OpenCADStudio {
     /// not retain every drawing's baked geometry simultaneously.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn on_autosave(&mut self) -> Task<Message> {
-        if self.web_autosave_in_flight || self.pending_web_thumbnail_save.is_some() {
+        if self.web.web_autosave_in_flight || self.pending.pending_web_thumbnail_save.is_some() {
             return Task::none();
         }
         let mut pending = Vec::new();
@@ -172,7 +283,9 @@ impl OpenCADStudio {
                 || self.tabs[i]
                     .ifccad_session
                     .as_ref()
-                    .is_some_and(ocs_save::IfccadSession::has_blocked_entities)
+                    .is_some_and(|session| {
+                        session.requires_ifccad_preservation(&self.tabs[i].scene.session.document)
+                    })
             {
                 continue;
             }
@@ -189,15 +302,15 @@ impl OpenCADStudio {
             // the boot scan can compare the two; untitled tabs use the tab
             // title, which is what Save would download as.
             let name = Self::web_autosave_key(tab);
-            let is_dxf = crate::io::source_is_dxf(tab.current_path.as_deref(), &tab.scene.document);
+            let is_dxf = crate::io::source_is_dxf(tab.current_path.as_deref(), &tab.scene.session.document);
             let ext = if is_dxf { "dxf" } else { "dwg" }.to_string();
-            let version = tab.scene.document.version;
-            pending.push(((name, ext), tab.scene.document.clone(), version));
+            let version = tab.scene.session.document.version;
+            pending.push(((name, ext), tab.scene.session.document.clone(), version));
         }
         if pending.is_empty() {
             return Task::none();
         }
-        self.web_autosave_in_flight = true;
+        self.web.web_autosave_in_flight = true;
         Task::perform(
             async move {
                 let mut failure = None;
@@ -218,7 +331,7 @@ impl OpenCADStudio {
                 }
                 failure.map_or(Ok(()), Err)
             },
-            Message::WebAutosaveSnapshotFinished,
+            |v0| Message::Web(WebMsg::AutosaveSnapshotFinished(v0)),
         )
     }
 
@@ -229,8 +342,8 @@ impl OpenCADStudio {
     /// for real now (no late write can resurrect them).
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn on_web_autosave_finished(&mut self, result: Result<(), String>) -> Task<Message> {
-        self.web_autosave_in_flight = false;
-        let deferred = std::mem::take(&mut self.web_autosave_clear_after);
+        self.web.web_autosave_in_flight = false;
+        let deferred = std::mem::take(&mut self.web.web_autosave_clear_after);
         if !deferred.is_empty() {
             wasm_bindgen_futures::spawn_local(async move {
                 for key in &deferred {
@@ -239,10 +352,10 @@ impl OpenCADStudio {
             });
         }
         match result {
-            Ok(()) => self.web_autosave_warned = false,
+            Ok(()) => self.web.web_autosave_warned = false,
             Err(error) => {
-                if !self.web_autosave_warned {
-                    self.web_autosave_warned = true;
+                if !self.web.web_autosave_warned {
+                    self.web.web_autosave_warned = true;
                     self.command_line.push_warning(
                         crate::tf!("Autosave copy could not be stored: {error}").as_ref(),
                     );
@@ -265,13 +378,13 @@ impl OpenCADStudio {
         &mut self,
         result: Result<Vec<crate::io::web_autosave::WebAutosaveEntry>, String>,
     ) -> Task<Message> {
-        self.web_session = crate::io::web_session::load();
+        self.web.web_session = crate::io::web_session::load();
         let Ok(mut entries) = result else {
             // Best-effort feature: no storage access, no prompt.
             return Task::none();
         };
         entries.sort_by(|a, b| b.modified_ms.total_cmp(&a.modified_ms));
-        self.web_autosave_pending = entries;
+        self.web.web_autosave_pending = entries;
         self.queue_autosave_restore_prompt();
         Task::none()
     }
@@ -284,11 +397,11 @@ impl OpenCADStudio {
     /// it recoverable for the next boot.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn on_web_autosave_restore(&mut self) -> Task<Message> {
-        let Some(entry) = self.web_autosave_pending.first().cloned() else {
+        let Some(entry) = self.web.web_autosave_pending.first().cloned() else {
             self.close_active_modal();
             return Task::none();
         };
-        self.web_autosave_pending.remove(0);
+        self.web.web_autosave_pending.remove(0);
         self.close_active_modal();
         let open_name = crate::io::web_autosave::recovered_name(&entry.name);
         let key = entry.name;
@@ -298,7 +411,7 @@ impl OpenCADStudio {
         let read_key = key.clone();
         Task::perform(
             async move { crate::io::web_autosave::read(&read_key).await },
-            move |result| Message::WebAutosaveBytes(open_name, key, result),
+            move |result| Message::Web(WebMsg::AutosaveBytes(open_name, key, result)),
         )
     }
 
@@ -316,11 +429,11 @@ impl OpenCADStudio {
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn on_web_autosave_restore_all(&mut self) -> Task<Message> {
         // Fewer than two pending: this is just Restore.
-        if self.web_autosave_pending.len() < 2 {
+        if self.web.web_autosave_pending.len() < 2 {
             return self.on_web_autosave_restore();
         }
-        let entries = std::mem::take(&mut self.web_autosave_pending);
-        self.web_autosave_restore_all_remaining = entries.len();
+        let entries = std::mem::take(&mut self.web.web_autosave_pending);
+        self.web.web_autosave_restore_all_remaining = entries.len();
         self.close_active_modal();
         self.command_line
             .push_info(crate::tf!("Restoring {} drawing(s)…", entries.len()).as_ref());
@@ -332,7 +445,7 @@ impl OpenCADStudio {
                 let read_key = key.clone();
                 Task::perform(
                     async move { crate::io::web_autosave::read(&read_key).await },
-                    move |result| Message::WebAutosaveBytes(open_name, key, result),
+                    move |result| Message::Web(WebMsg::AutosaveBytes(open_name, key, result)),
                 )
             })
             .collect::<Vec<_>>();
@@ -344,7 +457,7 @@ impl OpenCADStudio {
     /// offered. The caller already matched the marker to this open's id.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn web_autosave_opened(&mut self, open_name: &str) {
-        let Some((key, _)) = self.web_autosave_consumed.take() else {
+        let Some((key, _)) = self.web.web_autosave_consumed.take() else {
             return;
         };
         self.command_line
@@ -358,13 +471,13 @@ impl OpenCADStudio {
     /// Discard the offered snapshot; the prompt stays up for the next one.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn on_web_autosave_discard(&mut self) -> Task<Message> {
-        if let Some(entry) = self.web_autosave_pending.first().cloned() {
-            self.web_autosave_pending.remove(0);
+        if let Some(entry) = self.web.web_autosave_pending.first().cloned() {
+            self.web.web_autosave_pending.remove(0);
             wasm_bindgen_futures::spawn_local(async move {
                 let _ = crate::io::web_autosave::remove(&entry.name).await;
             });
         }
-        if self.web_autosave_pending.is_empty() {
+        if self.web.web_autosave_pending.is_empty() {
             self.close_active_modal();
         }
         Task::none()
@@ -376,10 +489,10 @@ impl OpenCADStudio {
     /// boot. The prompt moves on to the next queued snapshot, if any.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn on_web_autosave_defer(&mut self) -> Task<Message> {
-        if !self.web_autosave_pending.is_empty() {
-            self.web_autosave_pending.remove(0);
+        if !self.web.web_autosave_pending.is_empty() {
+            self.web.web_autosave_pending.remove(0);
         }
-        if self.web_autosave_pending.is_empty() {
+        if self.web.web_autosave_pending.is_empty() {
             self.close_active_modal();
         }
         Task::none()
@@ -439,16 +552,16 @@ impl OpenCADStudio {
     /// remembered session decides which tab ends up active.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn queue_next_web_autosave_prompt(&mut self) {
-        if self.web_autosave_restore_all_remaining > 0 {
-            self.web_autosave_restore_all_remaining -= 1;
-            if self.web_autosave_restore_all_remaining == 0 {
+        if self.web.web_autosave_restore_all_remaining > 0 {
+            self.web.web_autosave_restore_all_remaining -= 1;
+            if self.web.web_autosave_restore_all_remaining == 0 {
                 // Applied at the next message boundary: the last restore's
                 // settle (`web_autosave_opened`) runs BEFORE its own open
                 // inserts the tab, so focusing here could not see it yet.
-                self.web_session_focus_pending = true;
+                self.web.web_session_focus_pending = true;
             }
         }
-        if !self.web_autosave_pending.is_empty() {
+        if !self.web.web_autosave_pending.is_empty() {
             self.queue_autosave_restore_prompt();
         }
     }
@@ -463,7 +576,7 @@ impl OpenCADStudio {
     /// whole settle batch — including the last tab insertion — is done.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::app) fn select_remembered_session_tab(&mut self) -> Task<Message> {
-        let Some(session) = self.web_session.as_ref() else {
+        let Some(session) = self.web.web_session.as_ref() else {
             return Task::none();
         };
         let Some(remembered) = session.tabs.get(session.active) else {
@@ -517,8 +630,13 @@ impl OpenCADStudio {
         for i in 0..self.tabs.len() {
             let _ = std::fs::remove_file(self.autosave_target(i));
         }
+        // A clean exit: nothing to offer again at the next start.
         #[cfg(not(target_arch = "wasm32"))]
-        for path in &self.sheet_set.locks {
+        if let Some(dir) = autosave_session_dir() {
+            let _ = std::fs::remove_file(dir.join(format!("{}.tabs", autosave_session())));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for path in &self.sheet_sets.sheet_set.locks {
             crate::app::commands::sheet_set::release_lock(path);
         }
         // Web counterpart: drop each open tab's OPFS snapshot, plus any
@@ -528,13 +646,13 @@ impl OpenCADStudio {
         // next boot scan.
         #[cfg(target_arch = "wasm32")]
         if !crate::io::host_bridge::is_embed_mode() {
-            let mut keys = std::mem::take(&mut self.web_autosave_clear_after);
+            let mut keys = std::mem::take(&mut self.web.web_autosave_clear_after);
             // An in-flight round may still be writing snapshots right now;
             // its late writes would land AFTER these removes and resurrect
             // exactly what was removed, so the per-tab sweep is pointless in
             // that race — skip it entirely (the boot scan bounds leftovers:
             // `SNAPSHOT_CAP` eviction discards the oldest overflow).
-            if !self.web_autosave_in_flight {
+            if !self.web.web_autosave_in_flight {
                 for tab in &self.tabs {
                     keys.push(Self::web_autosave_key(tab));
                 }
@@ -550,14 +668,52 @@ impl OpenCADStudio {
     /// Quit without removing the recovery copies (see `Message::Terminate`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(in crate::app) fn leave_keeping_recovery(&mut self) -> Task<Message> {
-        self.exit_requested = true;
-        iced::exit()
+        self.lifecycle.exit_requested = true;
+        self.quit()
     }
 
     /// Remove the autosave recovery files, then quit the application.
     pub(in crate::app) fn exit_app(&mut self) -> Task<Message> {
+        // A save still writing finishes first; the quit goes on from
+        // `close_after_save` (#5320).
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.tabs.iter().any(|tab| self.manual_save_running(tab.id)) {
+            if !self.file_jobs.quit_when_saved {
+                self.file_jobs.quit_when_saved = true;
+                self.command_line.push_info(
+                    crate::t!("Open CAD Studio closes when the save finishes.").as_ref(),
+                );
+            }
+            return Task::none();
+        }
         self.cleanup_autosaves();
-        self.exit_requested = true;
+        self.lifecycle.exit_requested = true;
+        self.quit()
+    }
+
+    /// End the editor once its own cleanup is done. The desktop editor
+    /// leaves without tearing its windows and GPU device down: on some
+    /// drivers that teardown faults (#4033: DXGI, the NVIDIA OpenGL driver
+    /// and a C++ exception, one per backend), turning every quit into a
+    /// crash. What the drop order did for us (drawing locks, plugin
+    /// processes, the backend crash sentinel) is done here first. A Restart
+    /// keeps the ordinary exit so the new editor starts only after this one
+    /// has let go of its window and single-instance port; headless runs (no
+    /// main window) return to their caller as before.
+    fn quit(&mut self) -> Task<Message> {
+        #[cfg(not(any(test, target_arch = "wasm32")))]
+        if self.windows.main_window.is_some()
+            && !crate::app::bootstrap::RESTART_AFTER_EXIT
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            for tab in &mut self.tabs {
+                drop(tab.edit_lease.take());
+            }
+            self.pending.pending_save_leases.clear();
+            crate::plugin::external::shutdown_plugins();
+            crate::gpu_backend::disarm_sentinel();
+            std::process::exit(0);
+        }
         iced::exit()
     }
 

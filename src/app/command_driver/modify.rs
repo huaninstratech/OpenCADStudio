@@ -1,4 +1,5 @@
 use super::*;
+use crate::command::result::DocumentEdit;
 
 impl OpenCADStudio {
     pub(super) fn handle_lengthen_entity(
@@ -14,15 +15,14 @@ impl OpenCADStudio {
         use crate::modules::draw::modify::lengthen::lengthen_entity;
         let result = self.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .and_then(|e| lengthen_entity(e, pick_pt.as_vec3(), &mode));
         match result {
             Some(new_entity) => {
                 let label = self.history_label_from_active_cmd(i, "LENGTHEN");
                 self.push_undo_snapshot(i, label);
-                self.tabs[i].scene.erase_entities(&[handle]);
-                self.tabs[i].scene.add_entity(new_entity);
+                self.replace_command_entity(i, handle, vec![new_entity]);
                 self.tabs[i].dirty = true;
                 self.command_line
                     .push_output(crate::t!("LENGTHEN: applied.").as_ref());
@@ -50,7 +50,7 @@ impl OpenCADStudio {
         use crate::modules::draw::inquiry::divide::divide_entity;
         let pts = self.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .map(|e| divide_entity(e, n, marker.as_ref()))
             .unwrap_or_default();
@@ -58,10 +58,14 @@ impl OpenCADStudio {
         if count > 0 {
             self.push_undo_snapshot(i, "DIVIDE");
             let layer = self.tabs[i].active_layer.clone();
-            for mut p in pts {
-                p.as_entity_mut().set_layer(layer.clone());
-                self.tabs[i].scene.add_entity(p);
-            }
+            let markers = pts
+                .into_iter()
+                .map(|mut p| {
+                    p.as_entity_mut().set_layer(layer.clone());
+                    p
+                })
+                .collect();
+            self.tabs[i].scene.add_entities(markers);
             self.tabs[i].dirty = true;
             self.command_line
                 .push_output(crate::tf!("DIVIDE: {count} marker(s) placed.").as_ref());
@@ -77,19 +81,19 @@ impl OpenCADStudio {
 
     pub(super) fn handle_measure_entity(&mut self, result: CmdResult) {
         let i = self.active_tab;
-        let CmdResult::MeasureEntity {
+        let CmdResult::Edit(DocumentEdit::MeasureEntity {
             handle,
             segment_length,
             pick_point,
             marker,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
         use crate::modules::draw::inquiry::divide::measure_entity;
         let pts = self.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .map(|e| measure_entity(e, segment_length, pick_point, marker.as_ref()))
             .unwrap_or_default();
@@ -97,10 +101,14 @@ impl OpenCADStudio {
         if count > 0 {
             self.push_undo_snapshot(i, "MEASURE");
             let layer = self.tabs[i].active_layer.clone();
-            for mut p in pts {
-                p.as_entity_mut().set_layer(layer.clone());
-                self.tabs[i].scene.add_entity(p);
-            }
+            let markers = pts
+                .into_iter()
+                .map(|mut p| {
+                    p.as_entity_mut().set_layer(layer.clone());
+                    p
+                })
+                .collect();
+            self.tabs[i].scene.add_entities(markers);
             self.tabs[i].dirty = true;
             self.command_line
                 .push_output(crate::tf!("MEASURE: {count} marker(s) placed.").as_ref());
@@ -134,7 +142,7 @@ impl OpenCADStudio {
         }
         let joined = self.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(source)
             .and_then(|entity| {
                 let candidates: Vec<_> = handles
@@ -145,7 +153,7 @@ impl OpenCADStudio {
                     .filter_map(|handle| {
                         self.tabs[i]
                             .scene
-                            .document
+                            .session.document
                             .get_entity(*handle)
                             .map(|entity| (*handle, entity))
                     })
@@ -153,12 +161,12 @@ impl OpenCADStudio {
                 crate::modules::draw::modify::join::join_to_source(entity, &candidates)
             });
         let line_source = matches!(
-            self.tabs[i].scene.document.get_entity(source),
+            self.tabs[i].scene.session.document.get_entity(source),
             Some(document::EntityType::Line(_))
         );
         if let Some((replacement, consumed)) = joined {
             self.push_undo_snapshot(i, "JOIN");
-            if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(source) {
+            if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(source) {
                 *entity = replacement;
             }
             self.tabs[i].scene.erase_entities(&consumed);
@@ -168,7 +176,7 @@ impl OpenCADStudio {
                 .bump_entities(&[(source, crate::scene::ChangeKind::Modified)]);
             self.tabs[i].dirty = true;
             let count = consumed.len();
-            let message = match self.tabs[i].scene.document.get_entity(source) {
+            let message = match self.tabs[i].scene.session.document.get_entity(source) {
                 Some(document::EntityType::Arc(_)) if count == 1 => {
                     crate::tf!("{count} arc joined to source")
                 }
@@ -206,7 +214,7 @@ impl OpenCADStudio {
         use crate::modules::draw::modify::join::join_entities;
         let pairs: Vec<_> = handles
             .iter()
-            .filter_map(|&h| self.tabs[i].scene.document.get_entity(h).map(|e| (h, e)))
+            .filter_map(|&h| self.tabs[i].scene.session.document.get_entity(h).map(|e| (h, e)))
             .collect();
         let discarded_note = |discarded: usize| match discarded {
             0 => String::new(),
@@ -259,9 +267,17 @@ impl OpenCADStudio {
                 } + &discarded_note(pairs.len() - count_in);
                 let label = self.history_label_from_active_cmd(i, "JOIN");
                 self.push_undo_snapshot(i, label);
-                self.tabs[i].scene.erase_entities(&to_remove);
-                for e in merged {
-                    self.tabs[i].scene.add_entity(e);
+                // Each result of the same type is the first object of its
+                // chain, extended.
+                let kept: Vec<Handle> = merged.iter().map(|e| e.common().handle).collect();
+                let consumed: Vec<Handle> = to_remove
+                    .into_iter()
+                    .filter(|handle| !kept.contains(handle))
+                    .collect();
+                self.tabs[i].scene.erase_entities(&consumed);
+                for entity in merged {
+                    let handle = entity.common().handle;
+                    self.replace_command_entity(i, handle, vec![entity]);
                 }
                 self.tabs[i].dirty = true;
                 self.tabs[i].scene.clear_preview_wire();
@@ -299,7 +315,7 @@ impl OpenCADStudio {
         use crate::modules::draw::modify::break_cmd::break_entity;
         let replacement = self.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .and_then(|e| break_entity(e, p1, p2));
         match replacement {
@@ -307,7 +323,7 @@ impl OpenCADStudio {
                 let unchanged = frags.len() == 1
                     && self.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .get_entity(handle)
                         .is_some_and(|original| {
                             let mut fragment = frags[0].clone();
@@ -327,20 +343,23 @@ impl OpenCADStudio {
                 let count = frags.len();
                 let owner = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(handle)
                     .map(|entity| entity.common().owner_handle);
                 let mut fragments = frags.into_iter();
                 if let Some(mut first) = fragments.next() {
                     first.common_mut().handle = handle;
                     self.tabs[i].scene.update_entity(first);
-                    for mut fragment in fragments {
-                        fragment.common_mut().handle = Handle::NULL;
-                        if let Some(owner) = owner {
-                            fragment.common_mut().owner_handle = owner;
-                        }
-                        self.tabs[i].scene.add_entity(fragment);
-                    }
+                    let fragments = fragments
+                        .map(|mut fragment| {
+                            fragment.common_mut().handle = Handle::NULL;
+                            if let Some(owner) = owner {
+                                fragment.common_mut().owner_handle = owner;
+                            }
+                            fragment
+                        })
+                        .collect();
+                    self.tabs[i].scene.add_entities(fragments);
                 } else {
                     self.tabs[i].scene.erase_entities(&[handle]);
                 }
@@ -367,13 +386,13 @@ impl OpenCADStudio {
 
     pub(super) fn handle_hatchedit_apply(&mut self, result: CmdResult) -> Option<Task<Message>> {
         let i = self.active_tab;
-        let CmdResult::HatcheditApply {
+        let CmdResult::Edit(DocumentEdit::HatcheditApply {
             handle,
             name,
             scale,
             angle,
             operation,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -381,21 +400,25 @@ impl OpenCADStudio {
             return Some(Task::none());
         }
         if !matches!(
-            self.tabs[i].scene.document.get_entity(handle),
+            self.tabs[i].scene.session.document.get_entity(handle),
             Some(document::EntityType::Hatch(_))
         ) {
             self.command_line
                 .push_error(crate::t!("HATCHEDIT: hatch entity not found.").as_ref());
         } else {
             use crate::command::{CadCommand, HatchEditOperation};
-            if matches!(&operation, HatchEditOperation::BeginAssociate) {
-                let associative = matches!(self.tabs[i].scene.document.get_entity(handle),Some(document::EntityType::Hatch(h)) if h.is_associative);
+            let pick = match &operation {
+                HatchEditOperation::PickBoundary { select } => Some(*select),
+                _ => None,
+            };
+            if pick.is_some() || matches!(&operation, HatchEditOperation::BeginAssociate) {
+                let associative = pick.is_none() && matches!(self.tabs[i].scene.session.document.get_entity(handle),Some(document::EntityType::Hatch(h)) if h.is_associative);
                 if associative {
                     self.command_line
                         .push_info("HATCHEDIT: hatch is already associative.");
                     self.tabs[i].active_cmd = None;
                 } else {
-                    let plane = match self.tabs[i].scene.document.get_entity(handle) {
+                    let plane = match self.tabs[i].scene.session.document.get_entity(handle) {
                         Some(document::EntityType::Hatch(h)) => {
                             let storage = crate::entities::curve::ocs_plane(h.normal, h.elevation);
                             crate::command::WorkingPlane::new(
@@ -412,19 +435,25 @@ impl OpenCADStudio {
                         crate::modules::draw::draw::hatchedit::HatcheditCommand::for_association(
                             handle, name, scale, angle, plane, sources,
                         );
-                    self.tabs[i].scene.deselect_all();
+                    let command = if pick == Some(true) {
+                        command.selecting_objects()
+                    } else {
+                        command
+                    };
+                    let command = if pick.is_some() { command.adding() } else { command };
+                    self.tabs[i].scene.session.deselect_all();
                     self.command_line.push_info(&command.prompt());
                     self.tabs[i].active_cmd = Some(Box::new(command));
                 }
                 return Some(Task::none());
             }
             if let HatchEditOperation::DrawOrderBoundary { above } = &operation {
-                let references: Vec<_> = match self.tabs[i].scene.document.get_entity(handle) {
+                let references: Vec<_> = match self.tabs[i].scene.session.document.get_entity(handle) {
                     Some(document::EntityType::Hatch(h)) => h
                         .paths
                         .iter()
                         .flat_map(|p| p.boundary_handles.iter())
-                        .filter(|h| self.tabs[i].scene.document.get_entity(**h).is_some())
+                        .filter(|h| self.tabs[i].scene.session.document.get_entity(**h).is_some())
                         .map(|h| format!("{:X}", h.value()))
                         .collect(),
                     _ => Vec::new(),
@@ -435,14 +464,14 @@ impl OpenCADStudio {
                         .push_info("HATCHEDIT: no associated boundary objects.");
                     return Some(Task::none());
                 }
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 self.tabs[i].scene.select_entity(handle, false);
                 let command = format!(
                     "DRAWORDER {} {}",
                     if *above { "ABOVE" } else { "UNDER" },
                     references.join(" ")
                 );
-                return Some(self.dispatch_view(&command, i).unwrap_or_else(Task::none));
+                return Some(self.dispatch_families(&command, i).unwrap_or_else(Task::none));
             }
             if matches!(
                 &operation,
@@ -453,10 +482,10 @@ impl OpenCADStudio {
                 } else {
                     "DRAWORDER BACK"
                 };
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 self.tabs[i].scene.select_entity(handle, false);
                 self.tabs[i].active_cmd = None;
-                return Some(self.dispatch_view(command, i).unwrap_or_else(Task::none));
+                return Some(self.dispatch_families(command, i).unwrap_or_else(Task::none));
             }
             self.push_undo_snapshot(i, "HATCHEDIT");
             match operation {
@@ -474,13 +503,13 @@ impl OpenCADStudio {
                     });
                     if layer
                         .as_ref()
-                        .is_some_and(|name| self.tabs[i].scene.document.layers.get(name).is_none())
+                        .is_some_and(|name| self.tabs[i].scene.session.document.layers.get(name).is_none())
                     {
                         self.discard_last_undo_entry(i);
                         self.command_line.push_error("HATCHEDIT: layer not found.");
                         return Some(Task::none());
                     }
-                    if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
+                    if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
                         let common = entity.common_mut();
                         if let Some(value) = color {
                             common.color = value;
@@ -509,7 +538,7 @@ impl OpenCADStudio {
                 } => {
                     if store_origin {
                         if let Some((x, y)) = origin {
-                            if !self.tabs[i].scene.document.set_hatch_origin([x, y]) {
+                            if !self.tabs[i].scene.session.document.set_hatch_origin([x, y]) {
                                 self.discard_last_undo_entry(i);
                                 self.command_line
                                     .push_error("HATCHEDIT: cannot store default origin.");
@@ -518,7 +547,7 @@ impl OpenCADStudio {
                         }
                     }
                     if let Some(document::EntityType::Hatch(hatch)) =
-                        self.tabs[i].scene.document.get_entity_mut(handle)
+                        self.tabs[i].scene.session.document.get_entity_mut(handle)
                     {
                         if !name.is_empty() && name != hatch.pattern.name {
                             if let Some(entry) = crate::scene::model::hatch_patterns::find(&name) {
@@ -575,7 +604,7 @@ impl OpenCADStudio {
                     }
                     if let Some(value) = annotative {
                         crate::scene::annotative::set_entity_annotative(
-                            &mut self.tabs[i].scene.document,
+                            &mut self.tabs[i].scene.session.document,
                             handle,
                             value,
                         );
@@ -584,7 +613,7 @@ impl OpenCADStudio {
                                 self.tabs[i].scene.creation_annotation_scale_handle()
                             {
                                 crate::scene::annotative::create_annotation_context(
-                                    &mut self.tabs[i].scene.document,
+                                    &mut self.tabs[i].scene.session.document,
                                     handle,
                                     scale_handle,
                                 );
@@ -606,12 +635,40 @@ impl OpenCADStudio {
                         .scene
                         .edit_hatch_boundary_handles(handle, &handles, false);
                 }
+                HatchEditOperation::RemovePathsAt(points) => {
+                    let removed = match self.tabs[i].scene.session.document.get_entity_mut(handle) {
+                        Some(document::EntityType::Hatch(hatch)) => {
+                            crate::modules::draw::draw::hatchedit::remove_hatch_paths_near(
+                                hatch, &points,
+                            )
+                        }
+                        _ => 0,
+                    };
+                    if removed == 0 {
+                        self.discard_last_undo_entry(i);
+                        self.command_line
+                            .push_error("HATCHEDIT: a hatch keeps at least one boundary.");
+                        self.tabs[i].active_cmd = None;
+                        return Some(Task::none());
+                    }
+                    self.tabs[i].scene.refresh_fill_model(handle);
+                    self.tabs[i]
+                        .scene
+                        .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
+                }
+                HatchEditOperation::AddPaths(paths) => {
+                    if paths.is_empty() {
+                        self.discard_last_undo_entry(i);
+                        return Some(Task::none());
+                    }
+                    self.tabs[i].scene.add_hatch_paths(handle, paths);
+                }
                 HatchEditOperation::AssociatePaths(paths) => {
                     if paths.is_empty()
                         || paths.iter().any(|path| {
                             path.boundary_handles.is_empty()
                                 || path.boundary_handles.iter().any(|source| {
-                                    self.tabs[i].scene.document.get_entity(*source).is_none()
+                                    self.tabs[i].scene.session.document.get_entity(*source).is_none()
                                 })
                         })
                     {
@@ -623,7 +680,7 @@ impl OpenCADStudio {
                     self.tabs[i].scene.replace_hatch_association(handle, paths);
                 }
                 HatchEditOperation::RecreateBoundary { associate, region } => {
-                    let source = self.tabs[i].scene.document.get_entity(handle).cloned();
+                    let source = self.tabs[i].scene.session.document.get_entity(handle).cloned();
                     if let Some(document::EntityType::Hatch(source)) = source {
                         let storage =
                             crate::entities::curve::ocs_plane(source.normal, source.elevation);
@@ -735,7 +792,7 @@ impl OpenCADStudio {
                         }
                         if associate {
                             if let Some(document::EntityType::Hatch(hatch)) =
-                                self.tabs[i].scene.document.get_entity_mut(handle)
+                                self.tabs[i].scene.session.document.get_entity_mut(handle)
                             {
                                 for (path, boundary) in
                                     hatch.paths.iter_mut().zip(path_handles.iter().copied())
@@ -754,7 +811,7 @@ impl OpenCADStudio {
                     }
                 }
                 HatchEditOperation::Separate => {
-                    let source = self.tabs[i].scene.document.get_entity(handle).cloned();
+                    let source = self.tabs[i].scene.session.document.get_entity(handle).cloned();
                     if let Some(document::EntityType::Hatch(hatch)) = source {
                         let groups = crate::scene::separated_hatch_path_groups(&hatch);
                         if groups.len() > 1 {
@@ -777,11 +834,14 @@ impl OpenCADStudio {
                 HatchEditOperation::DrawOrderFront
                 | HatchEditOperation::DrawOrderBack
                 | HatchEditOperation::DrawOrderBoundary { .. }
+                | HatchEditOperation::PickBoundary { .. }
                 | HatchEditOperation::BeginAssociate => unreachable!(),
             }
             self.tabs[i].dirty = true;
             self.command_line
                 .push_output(crate::t!("HATCHEDIT: hatch updated.").as_ref());
+            // The hatch can stay selected: its area and loops changed.
+            self.refresh_properties();
         }
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
@@ -792,6 +852,35 @@ impl OpenCADStudio {
 
     /// OK on the Hatch panel during HATCHEDIT: what changed on the panel
     /// goes onto the hatch as one undo step, and HATCHEDIT ends.
+    /// HATCHEDIT's panel shows its edit on the hatch while it is open: the
+    /// edited fill stands in for the original until OK or Cancel (#3904).
+    pub(in crate::app) fn refresh_hatch_panel_preview(&mut self, i: usize) {
+        let edit = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .and_then(|command| command.hatch_panel().and_then(|c| c.hatch_panel_edit()));
+        // HATCH's own panel has no edit: its preview is the new fill.
+        let Some((handle, before, after)) = edit else {
+            return;
+        };
+        if before == after {
+            self.tabs[i].scene.set_command_preview_hidden(&[]);
+            self.tabs[i].scene.set_command_preview_hatches(Vec::new());
+            return;
+        }
+        let Some(document::EntityType::Hatch(mut hatch)) =
+            self.tabs[i].scene.session.document.get_entity(handle).cloned()
+        else {
+            return;
+        };
+        apply_hatch_panel_props(&mut hatch, &before, &after);
+        let models = self.tabs[i]
+            .scene
+            .edited_hatch_preview(handle, &document::EntityType::Hatch(hatch));
+        self.tabs[i].scene.set_command_preview_hidden(&[handle]);
+        self.tabs[i].scene.set_command_preview_hatches(models);
+    }
+
     pub(in crate::app) fn apply_hatch_panel_edit(
         &mut self,
         handle: document::Handle,
@@ -813,7 +902,7 @@ impl OpenCADStudio {
             return;
         }
         let Some(document::EntityType::Hatch(mut hatch)) =
-            self.tabs[i].scene.document.get_entity(handle).cloned()
+            self.tabs[i].scene.session.document.get_entity(handle).cloned()
         else {
             self.command_line
                 .push_error(crate::t!("HATCHEDIT: hatch entity not found.").as_ref());
@@ -826,42 +915,26 @@ impl OpenCADStudio {
             .filter(|name| before.layer.as_ref() != Some(name));
         if layer
             .as_ref()
-            .is_some_and(|name| self.tabs[i].scene.document.layers.get(name).is_none())
+            .is_some_and(|name| self.tabs[i].scene.session.document.layers.get(name).is_none())
         {
             self.command_line.push_error("HATCHEDIT: layer not found.");
             return;
         }
         self.push_undo_snapshot(i, "HATCHEDIT");
-        crate::entities::hatch::apply_panel_settings(&mut hatch, before, after);
-        if after.color != before.color {
-            hatch.common.color = after.color.unwrap_or(document::types::Color::ByLayer);
-            hatch.common.color_name = None;
-            hatch.common.color_book_handle = None;
-        }
-        if let Some(name) = layer {
-            hatch.common.layer = name;
-        }
-        if after.transparency != before.transparency {
-            hatch.common.transparency = match after.transparency {
-                Some(percent) => {
-                    document::types::Transparency::from_percent(f64::from(percent) / 100.0)
-                }
-                None => document::types::Transparency::ByLayer,
-            };
-        }
+        apply_hatch_panel_props(&mut hatch, before, after);
         self.tabs[i]
             .scene
             .update_entity(document::EntityType::Hatch(hatch));
         if after.annotative != before.annotative {
             crate::scene::annotative::set_entity_annotative(
-                &mut self.tabs[i].scene.document,
+                &mut self.tabs[i].scene.session.document,
                 handle,
                 after.annotative,
             );
             if after.annotative {
                 if let Some(scale) = self.tabs[i].scene.creation_annotation_scale_handle() {
                     crate::scene::annotative::create_annotation_context(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         handle,
                         scale,
                     );
@@ -893,6 +966,13 @@ impl OpenCADStudio {
     ) -> Task<Message> {
         use crate::modules::draw::modify::pedit::{apply_pedit, convert_to_polyline, PeditOp};
 
+        // PEDIT Spline samples by the drawing's SPLINETYPE and SPLINESEGS.
+        {
+            let header = &self.tabs[tab].scene.session.document.header;
+            crate::entities::polyline::set_spline_type(header.spline_type);
+            crate::entities::polyline::set_spline_segments(header.spline_segments);
+        }
+
         if !matches!(
             &op,
             PeditOp::Multiple(_, _) | PeditOp::JoinSelection(_, _, _)
@@ -910,7 +990,7 @@ impl OpenCADStudio {
                         }
                         self.tabs[tab]
                             .scene
-                            .document
+                            .session.document
                             .get_entity(*handle)
                             .cloned()
                             .map(|entity| (*handle, entity))
@@ -948,13 +1028,13 @@ impl OpenCADStudio {
                         self.tabs[tab].scene.update_entity(replacement.clone());
                         if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
                             for old in consumed {
-                                command.on_entity_replaced(old, &[source]);
+                                if let Some(c) = command.document_feedback_mut() { c.on_entity_replaced(old, &[source]) }
                             }
-                            command.inject_picked_entity(replacement);
+                            if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(replacement) }
                         }
                     }
                     if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
-                        command.on_pedit_applied();
+                        if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
                     }
                     self.tabs[tab].dirty = true;
                     self.refresh_properties();
@@ -965,7 +1045,7 @@ impl OpenCADStudio {
                     .iter()
                     .filter(|handle| !self.tabs[tab].scene.is_layer_locked(**handle))
                     .filter_map(|handle| {
-                        let original = self.tabs[tab].scene.document.get_entity(*handle)?;
+                        let original = self.tabs[tab].scene.session.document.get_entity(*handle)?;
                         if matches!(operation.as_ref(), PeditOp::ConvertToPolyline) {
                             convert_to_polyline(original)
                                 .map(|replacement| (*handle, replacement, true))
@@ -985,14 +1065,14 @@ impl OpenCADStudio {
                 self.push_undo_snapshot(tab, "PEDIT");
                 for (handle, replacement, converted) in replacements {
                     let updated_handle = if converted {
-                        self.tabs[tab].scene.erase_entities(&[handle]);
-                        let new_handle = self.tabs[tab].scene.add_entity(replacement);
+                        let new_handles =
+                            self.replace_command_entity(tab, handle, vec![replacement]);
                         if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
-                            command.on_entity_replaced(handle, &[new_handle]);
+                            if let Some(c) = command.document_feedback_mut() { c.on_entity_replaced(handle, &new_handles) }
                         }
-                        new_handle
+                        new_handles.first().copied().unwrap_or(handle)
                     } else {
-                        if let Some(entity) = self.tabs[tab].scene.document.get_entity_mut(handle) {
+                        if let Some(entity) = self.tabs[tab].scene.session.document.get_entity_mut(handle) {
                             *entity = replacement;
                         }
                         self.tabs[tab].scene.refresh_fill_model(handle);
@@ -1003,25 +1083,54 @@ impl OpenCADStudio {
                     };
                     let updated = self.tabs[tab]
                         .scene
-                        .document
+                        .session.document
                         .get_entity(updated_handle)
                         .cloned();
                     if let (Some(command), Some(entity)) =
                         (self.tabs[tab].active_cmd.as_mut(), updated)
                     {
-                        command.inject_picked_entity(entity);
+                        if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(entity) }
                     }
                 }
                 if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
-                    command.on_pedit_applied();
+                    if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
                 }
                 self.tabs[tab].dirty = true;
                 self.refresh_properties();
             }
+            PeditOp::Join(others) => {
+                let joined = {
+                    let scene = &self.tabs[tab].scene;
+                    let candidates: Vec<_> = others
+                        .iter()
+                        .filter(|other| !scene.is_layer_locked(**other))
+                        .filter_map(|other| {
+                            scene.session.document.get_entity(*other).map(|entity| (*other, entity))
+                        })
+                        .collect();
+                    scene.session.document.get_entity(handle).and_then(|source| {
+                        crate::modules::draw::modify::join::join_to_source(source, &candidates)
+                    })
+                };
+                let count = joined.as_ref().map_or(0, |(_, consumed)| consumed.len());
+                if let Some((result, consumed)) = joined {
+                    self.push_undo_snapshot(tab, "PEDIT");
+                    self.tabs[tab].scene.erase_entities(&consumed);
+                    self.tabs[tab].scene.update_entity(result.clone());
+                    if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
+                        if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(result) }
+                        if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
+                    }
+                    self.tabs[tab].dirty = true;
+                    self.refresh_properties();
+                }
+                self.command_line
+                    .push_output(crate::tf!("{count} segments added to polyline").as_ref());
+            }
             PeditOp::VertexRange { first, last, split } => {
                 let pieces = self.tabs[tab]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(handle)
                     .and_then(|entity| {
                         crate::modules::draw::modify::pedit::edit_vertex_range(
@@ -1032,16 +1141,20 @@ impl OpenCADStudio {
                     self.push_undo_snapshot(tab, "PEDIT");
                     let source = pieces.remove(0);
                     self.tabs[tab].scene.update_entity(source);
-                    for mut piece in pieces {
-                        piece.common_mut().handle = Handle::NULL;
-                        self.tabs[tab].scene.add_entity(piece);
-                    }
-                    let updated = self.tabs[tab].scene.document.get_entity(handle).cloned();
+                    let pieces = pieces
+                        .into_iter()
+                        .map(|mut piece| {
+                            piece.common_mut().handle = Handle::NULL;
+                            piece
+                        })
+                        .collect();
+                    self.tabs[tab].scene.add_entities(pieces);
+                    let updated = self.tabs[tab].scene.session.document.get_entity(handle).cloned();
                     if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
                         if let Some(entity) = updated {
-                            command.inject_picked_entity(entity);
+                            if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(entity) }
                         }
-                        command.on_pedit_applied();
+                        if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
                     }
                     self.tabs[tab].dirty = true;
                     self.refresh_properties();
@@ -1052,13 +1165,13 @@ impl OpenCADStudio {
             PeditOp::ConvertToPolyline => {
                 let converted = self.tabs[tab]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(handle)
                     .and_then(convert_to_polyline);
                 match converted {
                     Some(polyline) => {
                         return self
-                            .apply_cmd_result(CmdResult::ReplaceEntity(handle, vec![polyline]));
+                            .apply_cmd_result(CmdResult::Edit(DocumentEdit::ReplaceEntity(handle, vec![polyline])));
                     }
                     None => self
                         .command_line
@@ -1069,17 +1182,17 @@ impl OpenCADStudio {
                 self.push_undo_snapshot(tab, "PEDIT");
                 let changed = self.tabs[tab]
                     .scene
-                    .document
+                    .session.document
                     .get_entity_mut(handle)
                     .map(|entity| apply_pedit(entity, &op))
                     .unwrap_or(false);
                 if changed {
-                    let updated = self.tabs[tab].scene.document.get_entity(handle).cloned();
+                    let updated = self.tabs[tab].scene.session.document.get_entity(handle).cloned();
                     if let Some(command) = self.tabs[tab].active_cmd.as_mut() {
                         if let Some(entity) = updated {
-                            command.inject_picked_entity(entity);
+                            if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(entity) }
                         }
-                        command.on_pedit_applied();
+                        if let Some(c) = command.document_feedback_mut() { c.on_pedit_applied() }
                     }
                     self.tabs[tab].dirty = true;
                     self.tabs[tab].scene.refresh_fill_model(handle);
@@ -1105,5 +1218,29 @@ impl OpenCADStudio {
             self.command_line.push_info(&prompt);
         }
         Task::none()
+    }
+}
+
+/// The Hatch panel's edits on `hatch`: fill settings, colour, layer and
+/// transparency (annotative and draw order live outside the entity).
+fn apply_hatch_panel_props(
+    hatch: &mut document::entities::Hatch,
+    before: &crate::modules::draw::draw::hatch::HatchSettings,
+    after: &crate::modules::draw::draw::hatch::HatchSettings,
+) {
+    crate::entities::hatch::apply_panel_settings(hatch, before, after);
+    if after.color != before.color {
+        hatch.common.color = after.color.unwrap_or(document::types::Color::ByLayer);
+        hatch.common.color_name = None;
+        hatch.common.color_book_handle = None;
+    }
+    if let Some(name) = after.layer.as_ref().filter(|name| before.layer.as_ref() != Some(*name)) {
+        hatch.common.layer = name.clone();
+    }
+    if after.transparency != before.transparency {
+        hatch.common.transparency = match after.transparency {
+            Some(percent) => document::types::Transparency::from_percent(f64::from(percent) / 100.0),
+            None => document::types::Transparency::ByLayer,
+        };
     }
 }

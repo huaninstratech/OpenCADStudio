@@ -1,3 +1,4 @@
+
 #[cfg(test)]
 mod xref_and_sheet_set_tests {
     use crate::app::OpenCADStudio;
@@ -20,7 +21,7 @@ mod xref_and_sheet_set_tests {
         let dimension = app
             .tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::Dimension(dimension) => Some(dimension.base().common.handle),
@@ -45,7 +46,7 @@ mod xref_and_sheet_set_tests {
         // The style itself never changed.
         let style = app.tabs[i]
             .scene
-            .document
+            .session.document
             .dim_styles
             .get("ISO-25")
             .unwrap();
@@ -299,7 +300,7 @@ mod xref_and_sheet_set_tests {
         use document::entities::Line;
         use document::types::Vector3;
         let i = app.active_tab;
-        let doc = &mut app.tabs[i].scene.document;
+        let doc = &mut app.tabs[i].scene.session.document;
         let line = Line::from_points(Vector3::new(x1, y1, 0.0), Vector3::new(x2, y2, 0.0));
         doc.add_entity(document::EntityType::Line(line)).unwrap()
     }
@@ -352,7 +353,7 @@ mod xref_and_sheet_set_tests {
     #[test]
     fn autoconstrain_honours_the_enabled_kinds() {
         let mut app = new_app();
-        app.auto_constrain_settings
+        app.prefs.auto_constrain
             .enabled
             .retain(|kind| *kind != crate::app::settings::AutoConstraintKind::Coincident);
         let a = add_line(&mut app, 0.0, 0.0, 100.0, 0.0);
@@ -379,7 +380,7 @@ mod xref_and_sheet_set_tests {
         // tolerance they become coincident; with a 1e-6 tolerance they do not.
         for (tolerance, expect_coincident) in [(0.05, true), (1e-6, false)] {
             let mut app = new_app();
-            app.auto_constrain_settings.distance_tolerance = tolerance;
+            app.prefs.auto_constrain.distance_tolerance = tolerance;
             let a = add_line(&mut app, 0.0, 0.0, 100.0, 0.0);
             let b = add_line(&mut app, 100.0, 0.02, 200.0, 0.0);
             let _ = app.automation_op(&format!(
@@ -423,7 +424,7 @@ mod xref_and_sheet_set_tests {
         }
         let record = app.tabs[idx]
             .scene
-            .document
+            .session.document
             .block_records
             .iter()
             .find(|br| br.flags.is_xref || br.flags.is_xref_overlay)
@@ -439,7 +440,7 @@ mod xref_and_sheet_set_tests {
     ) -> usize {
         app.tabs[tab]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|entity| entity.common().owner_handle == record)
             .count()
@@ -518,7 +519,7 @@ mod xref_and_sheet_set_tests {
 
         let insert = app.tabs[host]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::Insert(insert) => Some(insert.common.handle),
@@ -585,12 +586,12 @@ mod xref_and_sheet_set_tests {
         let mut app = new_app();
         let i = app.active_tab;
         let first = add_line(&mut app, 0.0, 0.0, 100.0, 0.0);
-        let _ = app.apply_cmd_result(CmdResult::AddParametricConstraint {
+        let _ = app.apply_cmd_result(CmdResult::Edit(crate::command::result::DocumentEdit::AddParametricConstraint {
             kind: ConstraintKind::Horizontal,
             refs: vec![ParametricRef::whole(first)],
             driving_param: None,
             label: "Horizontal constraint",
-        });
+        }));
         let scope = ParametricScope::ModelSpace;
         let id = app.tabs[i]
             .scene
@@ -645,7 +646,7 @@ mod xref_and_sheet_set_tests {
     fn xref_name(app: &OpenCADStudio, tab: usize) -> String {
         app.tabs[tab]
             .scene
-            .document
+            .session.document
             .block_records
             .iter()
             .find(|br| br.flags.is_xref || br.flags.is_xref_overlay)
@@ -702,6 +703,24 @@ mod xref_and_sheet_set_tests {
         );
     }
 
+    /// API v42: a plugin reads the reference, where it is placed and the
+    /// area it covers in the host's coordinates; an unloaded one has no area.
+    #[test]
+    fn plugin_xrefs_list_references_with_inserts_and_extents() {
+        let (mut app, _source_dir, _source, host, _record, name) = m074_host("plugin-xrefs");
+        let listed = crate::plugin::host::HostSession::new(&mut app, host).xrefs();
+        let xref = listed.iter().find(|xref| xref.name == name).expect("the reference is listed");
+        assert_eq!((xref.kind.as_str(), xref.status.as_str()), ("dwg_xref", "loaded"));
+        assert_eq!(xref.inserts.len(), 1);
+        let (min, max) = xref.extents.expect("a loaded reference has an area");
+        assert!((min[0] - 0.0).abs() < 1e-6 && (max[0] - 10.0).abs() < 1e-6, "{min:?} {max:?}");
+
+        let _ = app.run_command_line(&format!("XREF Unload {name}"));
+        let listed = crate::plugin::host::HostSession::new(&mut app, host).xrefs();
+        let xref = listed.iter().find(|xref| xref.name == name).unwrap();
+        assert_eq!((xref.status.as_str(), xref.extents), ("unloaded", None));
+    }
+
     /// M074: reloading clears the unloaded status and restores the geometry.
     #[test]
     fn xref_reload_reports_status_and_restores_geometry() {
@@ -738,7 +757,7 @@ mod xref_and_sheet_set_tests {
     /// drawing's file name. The drawing is named first so the field resolves.
     fn file_name_field_text(app: &mut OpenCADStudio, name: &str) -> document::Handle {
         let i = app.active_tab;
-        app.tabs[i].scene.document.source_path = Some(format!(r"C:\work\{name}.dwg"));
+        app.tabs[i].scene.session.document.source_path = Some(format!(r"C:\work\{name}.dwg"));
         let text = app.tabs[i]
             .scene
             .add_entity(document::EntityType::Text(
@@ -749,7 +768,7 @@ mod xref_and_sheet_set_tests {
     }
 
     fn field_text_value(app: &OpenCADStudio, handle: document::Handle) -> String {
-        match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Text(text)) => text.value.clone(),
             _ => panic!("the field host disappeared"),
         }
@@ -768,12 +787,12 @@ mod xref_and_sheet_set_tests {
         let _ = app.run_command_line("FIELDEVAL 0");
         let out = out_text(&app);
         assert_eq!(
-            crate::entities::field::fieldeval(&app.tabs[i].scene.document),
+            crate::entities::field::fieldeval(&app.tabs[i].scene.session.document),
             0,
             "{out}"
         );
 
-        app.tabs[i].scene.document.source_path = Some(r"C:\work\TWO.dwg".into());
+        app.tabs[i].scene.session.document.source_path = Some(r"C:\work\TWO.dwg".into());
         assert_eq!(
             app.tabs[i].scene.update_fields(2, None),
             (0, 0),
@@ -799,11 +818,11 @@ mod xref_and_sheet_set_tests {
         // The SETVAR spelling takes the same path as the bare variable.
         let _ = app.run_command_line("SETVAR FIELDEVAL 2");
         assert_eq!(
-            crate::entities::field::fieldeval(&app.tabs[i].scene.document),
+            crate::entities::field::fieldeval(&app.tabs[i].scene.session.document),
             2
         );
 
-        app.tabs[i].scene.document.source_path = Some(r"C:\work\THREE.dwg".into());
+        app.tabs[i].scene.session.document.source_path = Some(r"C:\work\THREE.dwg".into());
         assert_eq!(
             app.tabs[i].scene.update_fields(1, None),
             (0, 0),
@@ -846,7 +865,9 @@ mod xref_and_sheet_set_tests {
             .expect("the fixture is valid base64");
         std::fs::write(&path, png).expect("the picture is written");
 
-        let _ = app.run_command_line(&format!("IMAGEATTACH \"{}\"", path.display()));
+        let task = app.run_command_line(&format!("IMAGEATTACH \"{}\"", path.display()));
+        app.drive_headless_task(task)
+            .expect("image attach read");
         let out = out_text(&app);
         assert!(out.contains("1×1 px"), "{out}");
         assert!(out.contains("Specify insertion point"), "{out}");
@@ -856,7 +877,7 @@ mod xref_and_sheet_set_tests {
         let after = out_text(&app);
         let image = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::RasterImage(image) => Some(image.clone()),
@@ -867,6 +888,47 @@ mod xref_and_sheet_set_tests {
         // One pixel wide placed 5 units across: the u-vector is one pixel.
         let world_width = image.u_vector.length() * image.size.x;
         assert!((world_width - 5.0).abs() < 1.0e-6, "{world_width}");
+    }
+
+    /// IMAGEATTACH says that a file is not there, and attaches it once it is.
+    #[test]
+    fn imageattach_reads_a_file_that_arrives_later() {
+        use base64::Engine as _;
+        let mut app = new_app();
+        let (_path_dir, path) = temp_named("later-pic", "png");
+        let attach = |app: &mut OpenCADStudio| {
+            let task = app.run_command_line(&format!("IMAGEATTACH \"{}\"", path.display()));
+            let _ = app.drive_headless_task(task);
+        };
+        attach(&mut app);
+        let error = app.command_line.last_error.clone().expect("a missing file is refused");
+        assert!(error.contains("not found."), "{error}");
+
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+            .expect("the fixture is valid base64");
+        std::fs::write(&path, png).expect("the picture is written");
+        attach(&mut app);
+        let out = out_text(&app);
+        assert!(out.contains("Specify insertion point"), "{out}");
+    }
+
+    /// XATTACH and POINTCLOUDATTACH name a file that is not there: no window
+    /// opens on it, and the prompt does not just come back.
+    #[test]
+    fn attaching_a_missing_file_says_so() {
+        let mut app = new_app();
+        let (_path_dir, path) = temp_named("no-such-file", "dwg");
+        for (command, extension) in [("XATTACH", "dwg"), ("XATTACH", "ifc"), ("POINTCLOUDATTACH", "las")] {
+            let path = path.with_extension(extension);
+            app.command_line.last_error = None;
+            let task = app.run_command_line(&format!("{command} \"{}\"", path.display()));
+            let _ = app.drive_headless_task(task);
+            let error = app.command_line.last_error.clone().unwrap_or_default();
+            assert!(error.contains("not found."), "{command} {extension}: {error:?}");
+            assert_eq!(app.active_modal, None, "{command} {extension}");
+            app.tabs[app.active_tab].active_cmd = None;
+        }
     }
 
     /// A table with a title row merged across both columns. Columns are 20
@@ -904,7 +966,7 @@ mod xref_and_sheet_set_tests {
         assert!(out.contains("TABLE CELL  Enter text for [0,0]"), "{out}");
 
         let Some(document::EntityType::Table(table)) =
-            app.tabs[i].scene.document.get_entity(handle)
+            app.tabs[i].scene.session.document.get_entity(handle)
         else {
             panic!("the table disappeared");
         };

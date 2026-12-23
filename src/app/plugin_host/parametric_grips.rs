@@ -1,7 +1,7 @@
 // Constraints, parametric chains, grips and quad registration.
 
-use super::validation::validated_symbol_name;
 use super::*;
+use crate::command::result::DocumentEdit;
 
 impl<'a> HostSession<'a> {
     /// Enumerate an entity's built-in grips with viewport parity (API v11):
@@ -14,7 +14,12 @@ impl<'a> HostSession<'a> {
         &self,
         handle: Handle,
     ) -> Result<Vec<ocs_plugin_api::host::GripInfo>, String> {
-        let grips = self.app.entity_grips_for(self.tab, handle)?;
+        let mut grips = self.app.entity_grips_for(self.tab, handle)?;
+        // A dynamic block reference's parameter grips, as the viewport adds
+        // them to the selection (none on a locked or reference-only one).
+        if !grips.is_empty() && self.app.tabs[self.tab].active_block_edit_session().is_none() {
+            grips.extend(self.app.reference_action_grips(self.tab, handle, [0.0; 3]));
+        }
         Ok(grips
             .into_iter()
             .map(|grip| ocs_plugin_api::host::GripInfo {
@@ -87,18 +92,18 @@ impl<'a> HostSession<'a> {
             };
         let result = match constraint {
             ocs_plugin_api::host::PluginConstraint::Coincident { first, second } => {
-                crate::command::CmdResult::AddCoincidentConstraint {
+                crate::command::CmdResult::Edit(DocumentEdit::AddCoincidentConstraint {
                     first: to_pick(&first),
                     second: to_pick(&second),
                     multiple: false,
                     label: "Coincident constraint",
-                }
+                })
             }
             ocs_plugin_api::host::PluginConstraint::Tangent { first, second } => {
                 // Resolve the picks the way the interactive TANGENT command
                 // does, against the live document and the tab's scope.
                 let scope = self.app.tabs[tab].current_parametric_scope();
-                let document = &self.app.tabs[tab].scene.document;
+                let document = &self.app.tabs[tab].scene.session.document;
                 let resolve = |pick: &ocs_plugin_api::host::PluginConstraintPick,
                                exclude: Option<Handle>| {
                     let point =
@@ -128,11 +133,11 @@ impl<'a> HostSession<'a> {
                             .to_owned(),
                     );
                 };
-                crate::command::CmdResult::AddTangentConstraint {
+                crate::command::CmdResult::Edit(DocumentEdit::AddTangentConstraint {
                     first,
                     second,
                     label: "Tangent constraint",
-                }
+                })
             }
         };
         // The driver's success feedback ("Coincident constraint applied") is
@@ -169,13 +174,13 @@ impl<'a> HostSession<'a> {
             // before-image pending-scoped the way set_reference_only does.
             let before = self.app.tabs[self.tab]
                 .scene
-                .reference_only
+                .session.visibility.reference_only
                 .is_marked(*handle);
             self.app
                 .record_reference_designation_before_pending(self.tab, *handle, before);
             self.app.tabs[self.tab]
                 .scene
-                .set_reference_only_membership(*handle, true);
+                .session.set_reference_only_membership(*handle, true);
         }
         self.bump_handles_incremental(&handles);
         self.set_dirty();
@@ -229,7 +234,20 @@ impl<'a> HostSession<'a> {
         plugin_id: &str,
         grips: Vec<ocs_plugin_api::host::PluginGrip>,
     ) -> Result<(), String> {
-        let known = crate::plugin::grip_points::visibility(&self.app.disabled_plugins)(plugin_id);
+        self.check_plugin_grips(plugin_id, &grips)?;
+        let tab = self.tab;
+        self.app.tabs[tab].plugin_grips.declare(plugin_id, grips)?;
+        Ok(())
+    }
+
+    /// The v11 checks of a grip batch: a loaded, alive owner and live
+    /// anchors.
+    fn check_plugin_grips(
+        &self,
+        plugin_id: &str,
+        grips: &[ocs_plugin_api::host::PluginGrip],
+    ) -> Result<(), String> {
+        let known = crate::plugin::grip_points::visibility(&self.app.plugin_ui.disabled_plugins)(plugin_id);
         if !known {
             return Err(format!(
                 "plugin {plugin_id:?} is not a loaded, alive plugin; custom grips must be \
@@ -238,7 +256,7 @@ impl<'a> HostSession<'a> {
         }
         // Anchors accept ANY live entity handle — never a type restriction —
         // and never add host-side movement semantics (the points are absolute).
-        for grip in &grips {
+        for grip in grips {
             if let Some(anchor) = grip.anchor {
                 if self.document().get_entity(anchor).is_none() {
                     return Err(format!(
@@ -248,9 +266,56 @@ impl<'a> HostSession<'a> {
                 }
             }
         }
-        let tab = self.tab;
-        self.app.tabs[tab].plugin_grips.declare(plugin_id, grips)?;
         Ok(())
+    }
+
+    /// Declare the calling plugin's custom grips with the point each drag's
+    /// drafting aids measure from (API v70). The grips are checked as the
+    /// v11 batch of [`Self::set_plugin_grips`] checks them, then stored
+    /// with their bases in one whole-batch replace.
+    pub fn set_plugin_grips_based(
+        &mut self,
+        plugin_id: &str,
+        grips: Vec<ocs_plugin_api::host::PluginGripBased>,
+    ) -> Result<(), String> {
+        let (plain, bases): (Vec<_>, Vec<_>) = grips
+            .into_iter()
+            .map(|based| (based.grip, based.drafting_base))
+            .unzip();
+        self.check_plugin_grips(plugin_id, &plain)?;
+        let tab = self.tab;
+        self.app.tabs[tab]
+            .plugin_grips
+            .declare_based(plugin_id, plain.into_iter().zip(bases).collect())
+    }
+
+    /// Declare the calling plugin's custom grip points with the API v52
+    /// reference anchors (stage S09 part 2): each declaration is today's
+    /// grip beside an optional [`ocs_plugin_api::host::PluginGripRef`]. A
+    /// reference anchor makes the host compute the grip's point from the
+    /// object's record at declaration time — the same decode the bounded
+    /// reads serve — and the computed point replaces the declaration's
+    /// carried point; the existing axis and XY-plane constraints and every
+    /// drag rule apply to the computed point exactly as to an absolute one.
+    /// A reference that reads nothing point-shaped refuses the declaration
+    /// with a reason naming it. The whole batch then follows the v11 law
+    /// through [`Self::set_plugin_grips`]: whole-batch replace, ownership
+    /// and anchor checks, the per-plugin and per-tab caps.
+    pub fn set_plugin_grips_ref(
+        &mut self,
+        plugin_id: &str,
+        grips: Vec<ocs_plugin_api::host::PluginGripDecl>,
+    ) -> Result<(), String> {
+        let mut declared = Vec::with_capacity(grips.len());
+        for decl in grips {
+            let ocs_plugin_api::host::PluginGripDecl { mut grip, reference } = decl;
+            if let Some(reference) = &reference {
+                grip.point = crate::plugin::picks::resolve_grip_reference(self.document(), reference)
+                    .map_err(|reason| format!("grip {}: {reason}", grip.grip_id))?;
+            }
+            declared.push(grip);
+        }
+        self.set_plugin_grips(plugin_id, declared)
     }
 
     // ── API v15: quad cursor menu panels (additive) ──────────────────────────
@@ -272,7 +337,7 @@ impl<'a> HostSession<'a> {
         plugin_id: &str,
         panels: &[ocs_plugin_api::dialog::QuadPanelDef],
     ) -> Vec<bool> {
-        let known = crate::plugin::grip_points::visibility(&self.app.disabled_plugins)(plugin_id);
+        let known = crate::plugin::grip_points::visibility(&self.app.plugin_ui.disabled_plugins)(plugin_id);
         if !known {
             if plugin_id.is_empty() {
                 // The boot-window registration storm fires before the handshake

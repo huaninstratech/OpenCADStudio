@@ -42,6 +42,7 @@ These are the default shortcuts. Change them under `CUI` › **Keyboard Shortcut
 | Ctrl+C | Copy |
 | Ctrl+Shift+C | Copy with base point |
 | Ctrl+X | Cut |
+| Ctrl+Shift+X | Cut with base point |
 | Ctrl+V | Paste |
 | Ctrl+Shift+V | Paste as block |
 | Ctrl+A | Select all |
@@ -50,6 +51,7 @@ These are the default shortcuts. Change them under `CUI` › **Keyboard Shortcut
 | Ctrl+H, Ctrl+Shift+A | Group selection on/off |
 | Ctrl+K | Hyperlink |
 | Ctrl+W | Selection cycling on/off |
+| Tab, Shift+Tab | With selection cycling on, highlight the next or previous of the objects that overlap under the cursor, then of the vertices near it |
 
 ## Window
 
@@ -71,6 +73,26 @@ These are the default shortcuts. Change them under `CUI` › **Keyboard Shortcut
 | Esc | Cancel |
 | Up, Down | Earlier and later input |
 | Tab, Shift+Tab | Next and previous dynamic input field |
+
+## In a palette
+
+These keys work after a click in the palette. A click in the drawing, or typing at the command line, gives Tab back to dynamic input.
+
+| Key | Action |
+|---|---|
+| Tab, Shift+Tab | Next and previous control, in the order of the layout. After the last control, Tab goes to the first. The title bar, the column titles, the small buttons in the rows of a list and the number keys of the calculator are passed over. |
+| Space, Enter | As in a dialog, for the control that has the focus |
+
+## In a dialog
+
+| Key | Action |
+|---|---|
+| Tab, Shift+Tab | Next and previous control (text field, check box, option button, switch, button or drop-down list), in the order of the layout. After the last control, Tab goes to the first. Controls that you cannot use and fields that you cannot edit are passed over. |
+| Space | Select or clear the check box, option button or switch that has the focus, push the button that has the focus, or open the drop-down list that has the focus |
+| Enter | Push the button that has the focus, or open the drop-down list that has the focus |
+| Esc | Close the dialog |
+
+A ring shows the control that has the focus. A click anywhere removes the ring.
 
 ## Mouse
 

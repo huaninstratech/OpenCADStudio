@@ -10,7 +10,7 @@ impl OpenCADStudio {
             return None;
         }
         let session = tab.active_block_edit_session()?;
-        let record = tab.scene.document.block_records.get(&session.block_name)?;
+        let record = tab.scene.session.document.block_records.get(&session.block_name)?;
         (record.handle == session.br_handle).then(|| {
             (
                 record.name.clone(),
@@ -25,15 +25,15 @@ impl OpenCADStudio {
             return false;
         };
         let (url, description) =
-            crate::scene::block_metadata::hyperlink(&self.tabs[i].scene.document, &name);
-        self.hyperlink_editor_block = Some((self.tabs[i].id, definition));
-        self.hyperlink_editor_handles.clear();
-        self.hyperlink_editor_url = url;
-        self.hyperlink_editor_description = description;
-        self.hyperlink_editor_mixed = false;
-        self.hyperlink_editor_dirty = false;
-        self.hyperlink_options = crate::ui::window::hyperlink_dialog::HyperlinkOptions {
-            edit: !self.hyperlink_editor_url.is_empty(),
+            crate::scene::block_metadata::hyperlink(&self.tabs[i].scene.session.document, &name);
+        self.hyperlink_dialog.hyperlink_editor_block = Some((self.tabs[i].id, definition));
+        self.hyperlink_dialog.hyperlink_editor_handles.clear();
+        self.hyperlink_dialog.hyperlink_editor_url = url;
+        self.hyperlink_dialog.hyperlink_editor_description = description;
+        self.hyperlink_dialog.hyperlink_editor_mixed = false;
+        self.hyperlink_dialog.hyperlink_editor_dirty = false;
+        self.hyperlink_dialog.hyperlink_options = crate::ui::window::hyperlink_dialog::HyperlinkOptions {
+            edit: !self.hyperlink_dialog.hyperlink_editor_url.is_empty(),
             dwf: true,
             address_only: true,
             ..Default::default()
@@ -49,11 +49,11 @@ impl OpenCADStudio {
     ) -> Task<Message> {
         let i = self.active_tab;
         let target = self.block_property_target(i).filter(|(_, definition, _)| {
-            self.hyperlink_editor_block == Some((self.tabs[i].id, *definition))
+            self.hyperlink_dialog.hyperlink_editor_block == Some((self.tabs[i].id, *definition))
         });
         if let Some((name, definition, _)) = target {
             let current =
-                crate::scene::block_metadata::hyperlink(&self.tabs[i].scene.document, &name);
+                crate::scene::block_metadata::hyperlink(&self.tabs[i].scene.session.document, &name);
             let next = (
                 url.trim().to_string(),
                 if url.trim().is_empty() {
@@ -68,7 +68,7 @@ impl OpenCADStudio {
                     super::tab_document::HistoryLabel::Message("Block hyperlink"),
                 );
                 crate::scene::block_metadata::set_hyperlink(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     definition,
                     &next.0,
                     &next.1,
@@ -88,7 +88,7 @@ impl OpenCADStudio {
 
     pub(super) fn block_property_section(&self, i: usize) -> Option<PropSection> {
         let (name, _, _) = self.block_property_target(i)?;
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let record = doc.block_records.get(&name)?;
         let (annotative, orientation) = crate::scene::block_metadata::annotation_flags(doc, &name);
         let yes_no = |value: bool| if value { "Yes" } else { "No" }.to_string();
@@ -200,7 +200,7 @@ impl OpenCADStudio {
             i,
             super::tab_document::HistoryLabel::Message("Block properties"),
         );
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         match field {
             "bedit_annotative" | "bedit_match_orientation" => {
                 let (mut annotation, mut orientation) =

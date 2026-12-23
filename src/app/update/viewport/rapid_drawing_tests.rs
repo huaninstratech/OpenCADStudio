@@ -1,6 +1,10 @@
 use super::*;
 
 use super::*;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::PaneMsg;
+use crate::ui::messages::SnapMsg;
+use crate::ui::command_line::CommandLineMsg;
 
 #[test]
 fn discrete_snap_preview_is_rate_limited_to_60_hz() {
@@ -8,6 +12,7 @@ fn discrete_snap_preview_is_rate_limited_to_60_hz() {
     let dwell = crate::app::SnapDwell {
         last_move_at: last,
         last_preview_snap_at: last,
+        preview_snap_interval: crate::app::SnapDwell::sample_interval(std::time::Duration::ZERO),
         point: Point::new(0.0, 0.0),
         tab: 0,
         preview_dirty: false,
@@ -16,6 +21,14 @@ fn discrete_snap_preview_is_rate_limited_to_60_hz() {
     };
     assert!(!dwell.discrete_preview_due_at(last + std::time::Duration::from_millis(15)));
     assert!(dwell.discrete_preview_due_at(last + std::time::Duration::from_millis(16)));
+}
+
+#[test]
+fn slow_discrete_snap_samples_leave_time_for_visual_updates() {
+    use std::time::Duration;
+    assert_eq!(crate::app::SnapDwell::sample_interval(Duration::from_millis(2)), Duration::from_millis(16));
+    assert_eq!(crate::app::SnapDwell::sample_interval(Duration::from_millis(25)), Duration::from_millis(50));
+    assert_eq!(crate::app::SnapDwell::sample_interval(Duration::from_secs(1)), Duration::from_millis(200));
 }
 
 fn drawing_app(command: &str) -> OpenCADStudio {
@@ -31,9 +44,9 @@ fn drawing_app(command: &str) -> OpenCADStudio {
     app.snapper.snap3d_enabled = false;
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
-    app.dynamic_ucs = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
+    app.prefs.dynamic_ucs = false;
     let _ = app.run_command_line(command);
     assert!(app.tabs[app.active_tab].active_cmd.is_some(), "{command}");
     app
@@ -44,14 +57,14 @@ fn drawing_app(command: &str) -> OpenCADStudio {
 /// would withhold the next move; these tests are about what each move
 /// does, not about the gate, whose own tests arm it explicitly.
 fn move_to(app: &mut OpenCADStudio, at: Point) {
-    app.move_pass_due = None;
-    let _ = app.update(Message::ViewportMove(at));
+    app.pointer_pulses.move_pass_due = None;
+    let _ = app.update(Message::Viewport(ViewportMsg::Move(at)));
 }
 
 fn screen(app: &OpenCADStudio, point: glam::DVec3) -> Point {
     let p = app.tabs[app.active_tab]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(
             point,
@@ -78,7 +91,7 @@ fn point_modifier_mouse_moves_keep_the_parent_live_on_full_and_fast_paths() {
                 let _ = app.feed_command(StepInput::Point(glam::DVec3::new(3.0, 7.0, 0.0)));
             }
             // No pending dwell takes the full path; the next move takes the fast path.
-            app.snap_dwell = None;
+            app.snap_ui.snap_dwell = None;
             for target in [
                 glam::DVec3::new(10.0, 20.0, 0.0),
                 glam::DVec3::new(25.0, 30.0, 0.0),
@@ -91,7 +104,7 @@ fn point_modifier_mouse_moves_keep_the_parent_live_on_full_and_fast_paths() {
                     .as_mut()
                     .unwrap()
                     .on_preview_wires(cursor);
-                let actual = &app.tabs[i].scene.preview_wires;
+                let actual = &app.tabs[i].scene.previews.preview_wires;
                 assert!(!expected.is_empty());
                 assert_eq!(actual.first().unwrap().points, expected[0].points);
                 assert_eq!(
@@ -127,7 +140,7 @@ fn otrack_rapid_moves_defer_and_stationary_ticks_acquire_once() {
     app.snapper.enabled.clear();
     app.snapper.enabled.insert(SnapType::Endpoint);
     app.snapper.otrack_enabled = true;
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     let _ = app.run_command_line("ZOOM EXTENTS");
     let _ = app.run_command_line("LINE");
     let at = screen(&app, glam::DVec3::new(40.0, 30.0, 0.0));
@@ -135,19 +148,19 @@ fn otrack_rapid_moves_defer_and_stationary_ticks_acquire_once() {
     move_to(&mut app, at);
     move_to(&mut app, at);
     assert!(
-        !app.snap_dwell.as_ref().unwrap().snap_resolved,
+        !app.snap_ui.snap_dwell.as_ref().unwrap().snap_resolved,
         "OTRACK must not bypass the movement throttle"
     );
     assert!(app.snapper.tracking_points.is_empty());
 
     // Model frame ticks and elapsed dwell without sleeping.
     for _ in 0..6 {
-        app.snap_dwell.as_mut().unwrap().last_move_at =
+        app.snap_ui.snap_dwell.as_mut().unwrap().last_move_at =
             Instant::now() - std::time::Duration::from_millis(100);
         if app.snapper.dwell_since.is_some() {
             app.snapper.dwell_since = Some(Instant::now() - std::time::Duration::from_millis(300));
         }
-        let _ = app.update(Message::SnapDwellTick);
+        let _ = app.update(Message::Snap(SnapMsg::DwellTick));
         assert!(
             app.tabs[i].snap_result.is_some(),
             "settled endpoint must snap"
@@ -156,30 +169,127 @@ fn otrack_rapid_moves_defer_and_stationary_ticks_acquire_once() {
     assert_eq!(app.snapper.tracking_points.len(), 1);
     assert!((app.snapper.tracking_points[0] - glam::DVec3::new(40.0, 30.0, 0.0)).length() < 0.001);
     assert!(
-        app.snap_dwell.as_ref().unwrap().snap_resolved,
+        app.snap_ui.snap_dwell.as_ref().unwrap().snap_resolved,
         "acquired dwell must stop scheduling full snap passes"
     );
-    let _ = app.update(Message::SnapDwellTick);
+    let _ = app.update(Message::Snap(SnapMsg::DwellTick));
     assert_eq!(
         app.snapper.tracking_points.len(),
         1,
         "must not toggle twice"
     );
-    let _ = app.update(Message::ViewportLeftPressAt(at));
-    assert!((app.last_point.unwrap() - glam::DVec3::new(40.0, 30.0, 0.0)).length() < 0.001);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
+    assert!((app.point_input.last_point.unwrap() - glam::DVec3::new(40.0, 30.0, 0.0)).length() < 0.001);
+}
+
+fn crossing_line_app() -> OpenCADStudio {
+    use crate::snap::SnapType;
+    use document::{entities::Line, types::Vector3, EntityType};
+
+    let mut app = drawing_app("LINE");
+    let tab = app.active_tab;
+    for (a, b) in [
+        (Vector3::new(-20.0, 0.0, 0.0), Vector3::new(20.0, 0.0, 0.0)),
+        (Vector3::new(0.0, -20.0, 0.0), Vector3::new(0.0, 20.0, 0.0)),
+    ] {
+        app.tabs[tab].scene.add_entity(EntityType::Line(Line::from_points(a, b)));
+    }
+    app.snapper.snap_enabled = true;
+    app.snapper.enabled = [SnapType::Endpoint, SnapType::Intersection]
+        .into_iter()
+        .collect();
+    app
+}
+
+#[test]
+fn moving_line_previews_intersection_without_waiting_for_dwell() {
+    use crate::snap::SnapType;
+
+    let mut app = crossing_line_app();
+    let tab = app.active_tab;
+    let crossing = screen(&app, glam::DVec3::ZERO);
+    let clear = app.snapper.osnap_radius_px * 2.0;
+    let outside = Point::new(crossing.x + clear, crossing.y + clear);
+    let sampled_move = |app: &mut OpenCADStudio, at| {
+        app.snap_ui.snap_dwell.as_mut().unwrap().last_preview_snap_at =
+            Instant::now() - std::time::Duration::from_millis(250);
+        move_to(app, at);
+        assert!(!app.snap_ui.snap_dwell.as_ref().unwrap().snap_resolved);
+        app.tabs[tab].snap_result
+    };
+
+    move_to(&mut app, outside);
+    assert!(app.tabs[tab].snap_result.is_none());
+    for dx in [3.0, 4.0, 3.0] {
+        let hit = sampled_move(&mut app, Point::new(crossing.x + dx, crossing.y + 3.0))
+            .expect("the moving preview must acquire and keep the crossing");
+        assert_eq!(hit.snap_type, SnapType::Intersection);
+        assert!(hit.world.length() < 1e-6);
+    }
+    assert!(sampled_move(&mut app, outside).is_none());
+}
+
+#[test]
+fn intersection_preview_keeps_canvas_position_between_split_pane_samples() {
+    use crate::snap::SnapType;
+    use iced::widget::pane_grid::{Axis, Configuration};
+
+    let mut app = crossing_line_app();
+    let tab = app.active_tab;
+    let scene = &mut app.tabs[tab].scene;
+    scene.set_model_panes(Configuration::Split {
+        axis: Axis::Vertical,
+        ratio: 0.5,
+        a: Box::new(Configuration::Pane(0)),
+        b: Box::new(Configuration::Pane(1)),
+    });
+    scene.sync_tiles_from_panes(800.0, 600.0);
+    let right = scene.view_state.model_tiles.borrow().iter()
+        .position(|tile| tile.rect.x > 0.0).unwrap();
+    app.focus_model_pane(right);
+    let scene = &app.tabs[tab].scene;
+    let tile = scene.active_model_tile_bounds(800.0, 600.0);
+    let local = scene.view_state.camera.borrow()
+        .project(glam::DVec3::ZERO, iced::Rectangle::with_size(tile.size()))
+        .unwrap();
+    let crossing = Point::new(local.x + tile.x, local.y + tile.y);
+
+    move_to(&mut app, Point::new(crossing.x + 3.0, crossing.y + 3.0));
+    let full = app.tabs[tab].snap_result.unwrap();
+    assert_eq!(full.snap_type, SnapType::Intersection);
+    assert!((full.screen.x - crossing.x).abs() < 0.01);
+    assert!((full.screen.y - crossing.y).abs() < 0.01);
+
+    let dwell = app.snap_ui.snap_dwell.as_mut().unwrap();
+    dwell.last_preview_snap_at = Instant::now() + std::time::Duration::from_secs(1);
+    move_to(&mut app, Point::new(crossing.x + 4.0, crossing.y + 3.0));
+    let held = app.tabs[tab].snap_result.unwrap();
+    assert_eq!(held.screen, full.screen);
+    assert_eq!(held.world, full.world);
+
+    let outside = Point::new(crossing.x + app.snapper.osnap_radius_px * 2.0, crossing.y);
+    move_to(&mut app, outside);
+    assert!(app.tabs[tab].snap_result.is_none());
+
+    app.snap_ui.snap_dwell = None;
+    move_to(&mut app, crossing);
+    assert!(app.tabs[tab].snap_result.is_some());
+    app.focus_model_pane(1 - right);
+    assert!(app.tabs[tab].snap_result.is_none());
+    assert!(app.snap_ui.snap_dwell.is_none());
 }
 
 #[test]
 fn dynamic_ucs_point_command_uses_the_exact_button_position() {
     let mut app = drawing_app("LINE");
-    app.dynamic_ucs = true;
+    app.prefs.dynamic_ucs = true;
     let target = glam::DVec3::new(40.0, 30.0, 0.0);
     let at = screen(&app, target);
 
-    let _ = app.update(Message::ViewportLeftPressAt(at));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
 
-    assert!((app.last_point.unwrap() - target).length() < 0.001);
-    assert!(app.dynamic_ucs);
+    assert!((app.point_input.last_point.unwrap() - target).length() < 0.001);
+    assert!(app.prefs.dynamic_ucs);
     assert!(app.tabs[app.active_tab].active_cmd.is_some());
 }
 
@@ -202,7 +312,7 @@ fn dynamic_ucs_aligns_drawing_commands_but_not_move_or_copy() {
                 .map(|c| c.name()),
             Some(command)
         );
-        app.dynamic_ucs = true;
+        app.prefs.dynamic_ucs = true;
         let at = screen(&app, glam::DVec3::new(0.0, 0.0, 10.0));
         app.tabs[app.active_tab]
             .scene
@@ -226,13 +336,13 @@ fn dynamic_ucs_aligns_drawing_commands_but_not_move_or_copy() {
 fn ortho_in_a_3d_view_runs_up_the_z_axis_and_keeps_that_level() {
     let mut app = drawing_app("LINE");
     let _ = app.apply_view_preset("SWISO");
-    app.ortho_mode = true;
+    app.drafting_settings.ortho_mode = true;
     let click = |app: &mut OpenCADStudio, aim: glam::DVec3| {
         let at = screen(app, aim);
         move_to(app, at);
-        let _ = app.update(Message::ViewportLeftPressAt(at));
-        let _ = app.update(Message::ViewportLeftRelease);
-        app.last_point.unwrap()
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+        app.point_input.last_point.unwrap()
     };
     let start = click(&mut app, glam::DVec3::ZERO);
     // Straight up: exactly on the axis, as high as the cursor shows.
@@ -249,6 +359,55 @@ fn ortho_in_a_3d_view_runs_up_the_z_axis_and_keeps_that_level() {
     assert!((across.x - 30.0).abs() < 0.5, "{across:?}");
 }
 
+/// #4230: with ORTHO on, the dimension line went where the cursor is only
+/// while the cursor was further below the second extension-line origin than
+/// across from it. Once it was further across, ORTHO drew the point back onto
+/// the horizontal through that origin, and the dimension line sat on the edge
+/// it measures. The origins are still drafted with ORTHO.
+#[test]
+fn ortho_leaves_the_dimension_line_where_the_cursor_is() {
+    for command in ["DIMLINEAR", "DIMALIGNED"] {
+        let mut app = drawing_app(command);
+        app.drafting_settings.ortho_mode = true;
+        let click = |app: &mut OpenCADStudio, aim: glam::DVec3| {
+            let at = screen(app, aim);
+            move_to(app, at);
+            let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
+            let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+            app.point_input.last_point.unwrap()
+        };
+        let first = click(&mut app, glam::DVec3::ZERO);
+        let second = click(&mut app, glam::DVec3::new(100.0, 3.0, 0.0));
+        assert!(
+            (second.y - first.y).abs() < 1e-9,
+            "{command}: the second origin is drafted: {second:?}"
+        );
+        let i = app.active_tab;
+        for aim in [glam::DVec3::new(90.0, -30.0, 0.0), glam::DVec3::new(40.0, -20.0, 0.0)] {
+            let at = screen(&app, aim);
+            move_to(&mut app, at);
+            let cursor = app.tabs[i].last_cursor_world;
+            assert!((cursor.y - aim.y).abs() < 0.5, "{command}: {aim:?} -> {cursor:?}");
+        }
+        let _ = click(&mut app, glam::DVec3::new(40.0, -20.0, 0.0));
+        let lines: Vec<f64> = app.tabs[i]
+            .scene
+            .session
+            .document
+            .entities()
+            .filter_map(|entity| match entity {
+                document::EntityType::Dimension(dimension) => Some(dimension.base().definition_point.y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 1, "{command}: {lines:?}");
+        assert!(
+            (lines[0] + 20.0).abs() < 0.5,
+            "{command}: the dimension line is at y = -20: {lines:?}"
+        );
+    }
+}
+
 #[test]
 fn rapid_drawing_zigzag_uses_button_positions_without_hover_or_duplicate_release() {
     for command in ["LINE", "PLINE"] {
@@ -260,30 +419,60 @@ fn rapid_drawing_zigzag_uses_button_positions_without_hover_or_duplicate_release
                 move_to(&mut app, old);
                 let at = screen(&app, target);
                 let _ = app.update(if pane {
-                    Message::PanePressAt(0, at)
+                    Message::Pane(PaneMsg::PressAt(0, at))
                 } else {
-                    Message::ViewportLeftPressAt(at)
+                    Message::Viewport(ViewportMsg::LeftPressAt(at))
                 });
                 assert!(
-                    (app.last_point.unwrap() - target).length() < 0.001,
+                    (app.point_input.last_point.unwrap() - target).length() < 0.001,
                     "{command} pane={pane}: {:?} != {target:?}",
-                    app.last_point
+                    app.point_input.last_point
                 );
                 assert!(
-                    app.snap_dwell
+                    app.snap_ui.snap_dwell
                         .as_ref()
                         .is_some_and(|dwell| dwell.snap_resolved),
                     "{command} pane={pane}: accepted click should leave the snap gate resolved"
                 );
-                let after_press = app.last_point;
+                let after_press = app.point_input.last_point;
                 move_to(&mut app, old);
-                let _ = app.update(Message::ViewportLeftRelease);
-                assert_eq!(app.last_point, after_press);
+                let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+                assert_eq!(app.point_input.last_point, after_press);
             }
             let _ = app.feed_command(crate::command::StepInput::Enter);
-            let entities: Vec<_> = app.tabs[app.active_tab].scene.document.entities().collect();
+            let entities: Vec<_> = app.tabs[app.active_tab].scene.session.document.entities().collect();
             assert_eq!(entities.len(), if command == "LINE" { 3 } else { 1 });
         }
+    }
+}
+
+#[test]
+fn drawing_preview_and_dynamic_input_follow_the_owed_pointer_before_the_snap_pass() {
+    for command in ["LINE", "PLINE"] {
+        let mut app = drawing_app(command);
+        let i = app.active_tab;
+        let first = screen(&app, glam::DVec3::new(40.0, 30.0, 0.0));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(first)));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+        let initial = screen(&app, glam::DVec3::new(50.0, 40.0, 0.0));
+        move_to(&mut app, initial);
+        let _ = app.on_snap_dwell_tick();
+        assert!(!app.tabs[i].scene.previews.preview_wires.is_empty(), "{command}");
+        let previous = app.tabs[i].scene.previews.preview_wires[0].points.clone();
+        let latest = screen(&app, glam::DVec3::new(90.0, 60.0, 0.0));
+        app.pointer_pulses.move_pass_due = Some(Instant::now() + std::time::Duration::from_secs(10));
+        let _ = app.on_pointer_move_coalesced(latest);
+        assert_eq!(app.tabs[i].last_cursor_screen, latest, "{command}");
+        assert_eq!(app.pointer_pulses.move_owed, Some((latest, i)));
+        assert_eq!(app.tabs[i].scene.previews.preview_wires[0].points, previous);
+        let _ = app.update(Message::Snap(SnapMsg::DwellTick));
+        assert_eq!(app.pointer_pulses.move_owed, Some((latest, i)), "snap tick must keep the move owed");
+        assert_ne!(app.tabs[i].scene.previews.preview_wires[0].points, previous, "{command}");
+        assert!(!app.snap_ui.snap_dwell.as_ref().unwrap().preview_dirty);
+        assert_eq!(app.tabs[i].last_cursor_screen, latest);
+        let _ = app.flush_owed_pointer_move(&Message::Viewport(ViewportMsg::LeftPress));
+        assert!(app.pointer_pulses.move_owed.is_none());
+        assert_eq!(app.tabs[i].last_cursor_screen, latest);
     }
 }
 
@@ -292,42 +481,42 @@ fn rapid_drawing_preview_coalesces_moves_and_flushes_latest_position() {
     for command in ["LINE", "PLINE", "RECTANG", "CIRCLE"] {
         let mut app = drawing_app(command);
         let at = screen(&app, glam::DVec3::new(40.0, 30.0, 0.0));
-        let _ = app.update(Message::ViewportLeftPressAt(at));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
         let at = screen(&app, glam::DVec3::new(50.0, 40.0, 0.0));
         move_to(&mut app, at);
         let i = app.active_tab;
-        app.snap_dwell.as_mut().unwrap().last_move_at = Instant::now();
+        app.snap_ui.snap_dwell.as_mut().unwrap().last_move_at = Instant::now();
         let _ = app.on_snap_dwell_tick();
-        assert!(!app.tabs[i].scene.preview_wires.is_empty(), "{command}");
-        let before = app.tabs[i].scene.preview_wires[0].points.clone();
+        assert!(!app.tabs[i].scene.previews.preview_wires.is_empty(), "{command}");
+        let before = app.tabs[i].scene.previews.preview_wires[0].points.clone();
         for x in 60..90 {
             let at = screen(&app, glam::DVec3::new(f64::from(x), 55.0, 0.0));
             move_to(&mut app, at);
         }
         assert_eq!(
-            app.tabs[i].scene.preview_wires[0].points, before,
+            app.tabs[i].scene.previews.preview_wires[0].points, before,
             "{command}"
         );
-        assert!(app.snap_dwell.as_ref().unwrap().preview_dirty);
+        assert!(app.snap_ui.snap_dwell.as_ref().unwrap().preview_dirty);
         let latest = app.tabs[i].last_cursor_world;
-        app.snap_dwell.as_mut().unwrap().last_move_at = Instant::now();
+        app.snap_ui.snap_dwell.as_mut().unwrap().last_move_at = Instant::now();
         let _ = app.on_snap_dwell_tick();
-        assert!(!app.snap_dwell.as_ref().unwrap().preview_dirty);
+        assert!(!app.snap_ui.snap_dwell.as_ref().unwrap().preview_dirty);
         assert_ne!(
-            app.tabs[i].scene.preview_wires[0].points, before,
+            app.tabs[i].scene.previews.preview_wires[0].points, before,
             "{command}"
         );
         assert_eq!(app.tabs[i].last_cursor_world, latest);
         // Expire without sleeping: the full pass must finish in this
         // update, not emit an old ViewportMove for the daemon to replay.
-        app.snap_dwell.as_mut().unwrap().last_move_at =
+        app.snap_ui.snap_dwell.as_mut().unwrap().last_move_at =
             Instant::now() - std::time::Duration::from_millis(100);
         let _ = app.on_snap_dwell_tick();
-        assert!(app.snap_dwell.as_ref().unwrap().snap_resolved);
+        assert!(app.snap_ui.snap_dwell.as_ref().unwrap().snap_resolved);
         assert!((app.tabs[i].last_cursor_world - latest).length() < 0.001);
         let resolved_point = app.tabs[i].last_cursor_world;
         let _ = app.on_snap_dwell_tick();
-        assert!(app.snap_dwell.as_ref().unwrap().snap_resolved);
+        assert!(app.snap_ui.snap_dwell.as_ref().unwrap().snap_resolved);
         assert_eq!(app.tabs[i].last_cursor_world, resolved_point);
     }
 }
@@ -349,19 +538,19 @@ fn drawing_preview_keeps_the_new_object_colour_on_full_and_fast_passes() {
         let colours = |app: &OpenCADStudio| -> Vec<[f32; 4]> {
             app.tabs[i]
                 .scene
-                .preview_wires
+                .previews.preview_wires
                 .iter()
                 .map(|wire| wire.color)
                 .collect()
         };
         let at = screen(&app, glam::DVec3::new(40.0, 30.0, 0.0));
-        let _ = app.update(Message::ViewportLeftPressAt(at));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
         for (step, x) in [70.0, 75.0, 80.0, 85.0].into_iter().enumerate() {
             let at = screen(&app, glam::DVec3::new(x, 50.0, 0.0));
             move_to(&mut app, at);
             // The pointer is still moving: the frame tick rebuilds only
             // the command preview.
-            let dwell = app.snap_dwell.as_mut().unwrap();
+            let dwell = app.snap_ui.snap_dwell.as_mut().unwrap();
             assert!(dwell.preview_dirty, "{command} step {step}");
             dwell.last_move_at = Instant::now();
             dwell.full_snap_due = Instant::now() + std::time::Duration::from_secs(60);
@@ -373,7 +562,7 @@ fn drawing_preview_keeps_the_new_object_colour_on_full_and_fast_passes() {
                 "{command} step {step}: fast pass drew {fast:?}, want {want:?}"
             );
             // The pointer settles: the full pointer-move pass runs.
-            app.snap_dwell.as_mut().unwrap().last_move_at =
+            app.snap_ui.snap_dwell.as_mut().unwrap().last_move_at =
                 Instant::now() - std::time::Duration::from_millis(100);
             let _ = app.on_snap_dwell_tick();
             let full = colours(&app);
@@ -393,7 +582,7 @@ fn drawing_preview_keeps_the_new_object_colour_on_full_and_fast_passes() {
 /// command ended. A move during a command asks for the index itself.
 #[test]
 fn a_move_during_a_command_asks_for_the_interaction_index() {
-    use crate::modules::draw::layers::layoff::LayerOffCommand;
+    use crate::modules::draw::select::SelectObjectsCommand;
     use document::{entities::Line, types::Vector3, EntityType};
 
     let mut app = OpenCADStudio::new_for_test();
@@ -410,14 +599,64 @@ fn a_move_during_a_command_asks_for_the_interaction_index() {
                 Vector3::new(10.0, y, 0.0),
             )));
     }
-    app.tabs[i].active_cmd = Some(Box::new(LayerOffCommand::default()));
-    assert!(app.active_interaction_index.is_none());
+    app.tabs[i].active_cmd = Some(Box::new(SelectObjectsCommand::new("LAYOFF")));
+    assert!(app.interaction_index.active_interaction_index.is_none());
 
     let _ = app.on_viewport_move(iced::Point::new(400.0, 300.0));
     assert!(
-        app.active_interaction_index.is_some(),
+        app.interaction_index.active_interaction_index.is_some(),
         "a move during a command should start the interaction index build"
     );
+}
+
+#[test]
+fn layoff_instant_hides_layers_with_successive_viewport_clicks() {
+    use crate::command::StepInput;
+    use document::{entities::Line, types::Vector3, EntityType};
+
+    let mut app = drawing_app("LINE");
+    let _ = app.feed_command(StepInput::Escape);
+    let _ = app.run_command_line("-LAYER NEW WALLS");
+    let _ = app.run_command_line("-LAYER NEW DIMS");
+    let i = app.active_tab;
+    for (layer, y) in [("WALLS", 30.0), ("DIMS", 70.0)] {
+        let mut line = Line::from_points(
+            Vector3::new(40.0, y, 0.0),
+            Vector3::new(80.0, y, 0.0),
+        );
+        line.common.layer = layer.to_string();
+        app.tabs[i].scene.add_entity(EntityType::Line(line));
+    }
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
+        glam::DVec3::new(35.0, 25.0, 0.0),
+        glam::DVec3::new(85.0, 75.0, 0.0),
+        800.0 / 600.0,
+    );
+    let _ = app.run_command_line("LAYOFF MODE INSTANT");
+    assert!(app.prefs.layoff_instant);
+    assert!(app.tabs[i].active_cmd.as_ref().unwrap().needs_entity_pick());
+    for (layer, y) in [("WALLS", 30.0), ("DIMS", 70.0)] {
+        let tile = app.tabs[i].scene.active_model_tile_bounds(800.0, 600.0);
+        let point = app.tabs[i].scene.view_state.camera.borrow()
+            .project(
+                glam::DVec3::new(60.0, y, 0.0),
+                iced::Rectangle::with_size(iced::Size::new(tile.width, tile.height)),
+            )
+            .unwrap();
+        let at = Point::new(tile.x + point.x, tile.y + point.y);
+        move_to(&mut app, at);
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+        assert!(
+            app.tabs[i].scene.session.document.layers.get(layer).unwrap().flags.off,
+            "click at {at:?} should turn off {layer}",
+        );
+        assert!(app.tabs[i].active_cmd.is_some());
+    }
+    let _ = app.feed_command(StepInput::Escape);
+    assert!(app.tabs[i].active_cmd.is_none());
+    assert!(app.tabs[i].scene.session.document.layers.get("WALLS").unwrap().flags.off);
+    assert!(app.tabs[i].scene.session.document.layers.get("DIMS").unwrap().flags.off);
 }
 
 #[test]
@@ -433,8 +672,8 @@ fn stretch_cursor_move_keeps_live_lines_visible_even_during_fast_pointer_updates
     app.snapper.snap_enabled = false;
     app.snapper.grid_snap_on = false;
     app.snapper.otrack_enabled = false;
-    app.ortho_mode = false;
-    app.polar_mode = false;
+    app.drafting_settings.ortho_mode = false;
+    app.prefs.polar = false;
 
     let handle = app.tabs[i]
         .scene
@@ -453,7 +692,7 @@ fn stretch_cursor_move_keeps_live_lines_visible_even_during_fast_pointer_updates
     app.tabs[i].active_cmd = Some(Box::new(cmd));
 
     let preview_has_endpoint = |app: &OpenCADStudio, x: f32, y: f32| {
-        app.tabs[i].scene.preview_wires.iter().any(|wire| {
+        app.tabs[i].scene.previews.preview_wires.iter().any(|wire| {
             wire.points
                 .iter()
                 .any(|pt| (pt[0] - x).abs() < 0.1 && (pt[1] - y).abs() < 0.1)
@@ -468,8 +707,8 @@ fn stretch_cursor_move_keeps_live_lines_visible_even_during_fast_pointer_updates
 
     // A subsequent move normally takes the low-cost SnapDwell path.
     // Make the 60 Hz overlay budget due without sleeping.
-    let dwell = app.snap_dwell.as_mut().expect("STRETCH dwell");
-    dwell.last_preview_snap_at = Instant::now() - std::time::Duration::from_millis(100);
+    let dwell = app.snap_ui.snap_dwell.as_mut().expect("STRETCH dwell");
+    dwell.last_preview_snap_at = Instant::now() - std::time::Duration::from_millis(250);
     let second = glam::DVec3::new(48.0, 42.0, 0.0);
     let _ = app.on_viewport_move(screen(&app, second));
     assert!(
@@ -484,27 +723,27 @@ fn stretch_cursor_move_keeps_live_lines_visible_even_during_fast_pointer_updates
 fn shift_axis_lock_follows_each_new_segment() {
     let mut app = drawing_app("PLINE");
     let start = screen(&app, glam::DVec3::ZERO);
-    let _ = app.update(Message::ViewportLeftPressAt(start));
-    let _ = app.update(Message::ViewportLeftRelease);
-    app.shift_down = true;
-    app.snap_dwell = None;
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(start)));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+    app.keys.shift_down = true;
+    app.snap_ui.snap_dwell = None;
     let at = screen(&app, glam::DVec3::new(40.0, 3.0, 0.0));
     move_to(&mut app, at);
-    let first = app.axis_lock_dir.expect("locked to the first axis");
+    let first = app.keys.axis_lock_dir.expect("locked to the first axis");
     assert!(first.x.abs() > 0.99, "{first:?}");
-    let _ = app.update(Message::ViewportLeftPressAt(at));
-    let _ = app.update(Message::ViewportLeftRelease);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
     // Shift is still down: the next segment goes up.
     // The first move after the click drifts on along the old axis.
     for to in [
         glam::DVec3::new(40.4, 0.05, 0.0),
         glam::DVec3::new(43.0, 40.0, 0.0),
     ] {
-        app.snap_dwell = None;
+        app.snap_ui.snap_dwell = None;
         let at = screen(&app, to);
         move_to(&mut app, at);
     }
-    let second = app.axis_lock_dir.expect("locked to the second axis");
+    let second = app.keys.axis_lock_dir.expect("locked to the second axis");
     assert!(second.y.abs() > 0.99, "{second:?}");
 }
 
@@ -518,21 +757,21 @@ fn rapid_drafting_polar_matches_authoritative_point() {
             let mut app = drawing_app("LINE");
             let i = app.active_tab;
             let start = screen(&app, glam::DVec3::ZERO);
-            let _ = app.update(Message::ViewportLeftPressAt(start));
-            app.polar_mode = true;
-            app.polar_increment_deg = 90.0;
+            let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(start)));
+            app.prefs.polar = true;
+            app.prefs.polar_increment_deg = 90.0;
             let first = screen(&app, glam::DVec3::new(20.0, 0.0, 0.0));
             move_to(&mut app, first);
-            assert!(app.snap_dwell.is_some());
+            assert!(app.snap_ui.snap_dwell.is_some());
             if force_full {
-                app.snap_dwell = None;
+                app.snap_ui.snap_dwell = None;
             }
             let at = screen(&app, target);
             move_to(&mut app, at);
-            assert_eq!(app.last_point, Some(glam::DVec3::ZERO));
+            assert_eq!(app.point_input.last_point, Some(glam::DVec3::ZERO));
             assert!(app.tabs[i].active_cmd.is_some());
             if !force_full {
-                assert!(!app.snap_dwell.as_ref().unwrap().snap_resolved);
+                assert!(!app.snap_ui.snap_dwell.as_ref().unwrap().snap_resolved);
             }
             app.tabs[i].last_cursor_world
         };
@@ -550,6 +789,46 @@ fn rapid_drafting_polar_matches_authoritative_point() {
     }
 }
 
+/// Zoomed out, a grid row is a few pixels, so the grid point one row below
+/// a polar ray is close enough for the ray to take it. It lands on the ray
+/// straight above, where the grid column crosses it: polar keeps the grid
+/// point's distance along the ray, not its distance from the last point,
+/// which would end a 4000-long horizontal line at 4000.31 (#4938).
+#[test]
+fn polar_puts_a_grid_point_straight_onto_its_ray() {
+    for force_full in [true, false] {
+        let mut app = drawing_app("LINE");
+        let i = app.active_tab;
+        let per_unit = screen(&app, glam::DVec3::X).x - screen(&app, glam::DVec3::ZERO).x;
+        // Four pixels between grid rows.
+        let spacing = 4.0 / per_unit;
+        let step = f64::from(spacing);
+        app.snapper.grid_snap_on = true;
+        app.snapper.snap_spacing_x = spacing;
+        app.snapper.snap_spacing_y = spacing;
+        app.prefs.polar = true;
+        app.prefs.polar_increment_deg = 45.0;
+        let start = screen(&app, glam::DVec3::ZERO);
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(start)));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+        assert_eq!(app.point_input.last_point, Some(glam::DVec3::ZERO));
+        let first = screen(&app, glam::DVec3::new(60.0 * step, -0.9 * step, 0.0));
+        move_to(&mut app, first);
+        if force_full {
+            app.snap_ui.snap_dwell = None;
+        }
+        let at = screen(&app, glam::DVec3::new(80.0 * step, -0.9 * step, 0.0));
+        move_to(&mut app, at);
+        let point = app.tabs[i].last_cursor_world;
+        assert!(
+            (point.x - 80.0 * step).abs() < 1e-6 * step && point.y.abs() < 1e-6 * step,
+            "full={force_full}: the point is at {point:?}, not on the ray above the grid \
+             point ({}, 0)",
+            80.0 * step
+        );
+    }
+}
+
 #[test]
 fn rapid_drafting_3d_matches_authoritative_z_axis() {
     for polar in [false, true] {
@@ -558,21 +837,21 @@ fn rapid_drafting_3d_matches_authoritative_z_axis() {
             let i = app.active_tab;
             let _ = app.apply_view_preset("SWISO");
             let start = screen(&app, glam::DVec3::ZERO);
-            let _ = app.update(Message::ViewportLeftPressAt(start));
-            let anchor = app.last_point.expect("initial LINE point");
-            app.ortho_mode = !polar;
-            app.polar_mode = polar;
-            app.polar_increment_deg = 90.0;
+            let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(start)));
+            let anchor = app.point_input.last_point.expect("initial LINE point");
+            app.drafting_settings.ortho_mode = !polar;
+            app.prefs.polar = polar;
+            app.prefs.polar_increment_deg = 90.0;
             let first = screen(&app, glam::DVec3::new(0.0, 0.0, 10.0));
             move_to(&mut app, first);
-            assert!(app.snap_dwell.is_some());
+            assert!(app.snap_ui.snap_dwell.is_some());
             if force_full {
-                app.snap_dwell = None;
+                app.snap_ui.snap_dwell = None;
             }
             let at = screen(&app, glam::DVec3::new(0.0, 0.0, 20.0));
             move_to(&mut app, at);
-            assert_eq!(app.last_point, Some(anchor));
-            (app.tabs[i].last_cursor_world, app.otrack_kind)
+            assert_eq!(app.point_input.last_point, Some(anchor));
+            (app.tabs[i].last_cursor_world, app.otrack.otrack_kind)
         };
         let full = exercise(true);
         let rapid = exercise(false);
@@ -592,24 +871,24 @@ fn throttle_axis_lock_matches_authoritative_move() {
         let exercise = |force_full: bool| {
             let mut app = drawing_app("LINE");
             // Shift is the axis lock with ortho off; with it on, Shift frees.
-            app.ortho_mode = explicit_angle;
+            app.drafting_settings.ortho_mode = explicit_angle;
             let i = app.active_tab;
             let start = screen(&app, glam::DVec3::ZERO);
-            let _ = app.update(Message::ViewportLeftPressAt(start));
-            app.shift_down = !explicit_angle;
+            let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(start)));
+            app.keys.shift_down = !explicit_angle;
             if explicit_angle {
-                app.angle_override = Some(glam::DVec3::X);
+                app.keys.angle_override = Some(glam::DVec3::X);
             }
-            app.snap_dwell = None;
+            app.snap_ui.snap_dwell = None;
             let at = screen(&app, glam::DVec3::new(40.0, 10.0, 0.0));
             move_to(&mut app, at);
-            assert!(app.axis_lock_dir.is_some());
+            assert!(app.keys.axis_lock_dir.is_some());
             if force_full {
-                app.snap_dwell = None;
+                app.snap_ui.snap_dwell = None;
             }
             let at = screen(&app, glam::DVec3::new(10.0, 40.0, 0.0));
             move_to(&mut app, at);
-            (app.tabs[i].last_cursor_world, app.axis_lock_dir)
+            (app.tabs[i].last_cursor_world, app.keys.axis_lock_dir)
         };
         let full = exercise(true);
         let moving = exercise(false);
@@ -637,19 +916,26 @@ fn throttle_axis_command_matches_authoritative_move() {
         fn on_point(&mut self, _: glam::DVec3) -> crate::command::CmdResult {
             crate::command::CmdResult::NeedPoint
         }
+
+        fn cursor_constraint(&self) -> Option<&dyn crate::command::CursorConstraint> {
+            Some(self)
+        }
+    }
+
+    impl crate::command::CursorConstraint for AxisCommand {
         fn cursor_axis(&self) -> Option<(glam::DVec3, glam::DVec3)> {
             Some((glam::DVec3::ZERO, glam::DVec3::X))
         }
     }
     let exercise = |force_full: bool| {
         let mut app = drawing_app("LINE");
-        app.ortho_mode = true;
+        app.drafting_settings.ortho_mode = true;
         let i = app.active_tab;
         app.tabs[i].active_cmd = Some(Box::new(AxisCommand));
         let at = screen(&app, glam::DVec3::new(40.0, 10.0, 0.0));
         move_to(&mut app, at);
         if force_full {
-            app.snap_dwell = None;
+            app.snap_ui.snap_dwell = None;
         }
         let at = screen(&app, glam::DVec3::new(10.0, 40.0, 0.0));
         move_to(&mut app, at);
@@ -661,17 +947,17 @@ fn throttle_axis_command_matches_authoritative_move() {
 #[test]
 fn dimension_and_constrained_moves_coalesce_and_flush_preview() {
     let mut app = drawing_app("DIMLINEAR");
-    app.ortho_mode = true;
+    app.drafting_settings.ortho_mode = true;
     let i = app.active_tab;
     let first = screen(&app, glam::DVec3::new(0.0, 0.0, 0.0));
-    let _ = app.update(Message::ViewportLeftPressAt(first));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(first)));
     let second = screen(&app, glam::DVec3::new(40.0, 0.0, 0.0));
-    let _ = app.update(Message::ViewportLeftPressAt(second));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(second)));
     let start = screen(&app, glam::DVec3::new(40.0, 15.0, 0.0));
     move_to(&mut app, start);
-    app.snap_dwell.as_mut().unwrap().last_move_at = Instant::now();
+    app.snap_ui.snap_dwell.as_mut().unwrap().last_move_at = Instant::now();
     let _ = app.on_snap_dwell_tick();
-    assert!(!app.tabs[i].scene.preview_wires.is_empty());
+    assert!(!app.tabs[i].scene.previews.preview_wires.is_empty());
     let bits = |wires: &[crate::scene::WireModel]| -> Vec<[u32; 3]> {
         wires[0]
             .points
@@ -679,21 +965,21 @@ fn dimension_and_constrained_moves_coalesce_and_flush_preview() {
             .map(|p| [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()])
             .collect()
     };
-    let initial = bits(&app.tabs[i].scene.preview_wires);
+    let initial = bits(&app.tabs[i].scene.previews.preview_wires);
     for y in 20..35 {
         let at = screen(&app, glam::DVec3::new(40.0, f64::from(y), 0.0));
         move_to(&mut app, at);
     }
     assert!(
-        app.snap_dwell.as_ref().unwrap().preview_dirty,
+        app.snap_ui.snap_dwell.as_ref().unwrap().preview_dirty,
         "rapid constrained dimension moves must defer full snap/preview rebuild"
     );
-    assert!(!app.snap_dwell.as_ref().unwrap().snap_resolved);
-    assert_eq!(bits(&app.tabs[i].scene.preview_wires), initial);
-    app.snap_dwell.as_mut().unwrap().last_move_at = Instant::now();
+    assert!(!app.snap_ui.snap_dwell.as_ref().unwrap().snap_resolved);
+    assert_eq!(bits(&app.tabs[i].scene.previews.preview_wires), initial);
+    app.snap_ui.snap_dwell.as_mut().unwrap().last_move_at = Instant::now();
     let _ = app.on_snap_dwell_tick();
-    assert!(!app.snap_dwell.as_ref().unwrap().preview_dirty);
-    assert_ne!(bits(&app.tabs[i].scene.preview_wires), initial);
+    assert!(!app.snap_ui.snap_dwell.as_ref().unwrap().preview_dirty);
+    assert_ne!(bits(&app.tabs[i].scene.previews.preview_wires), initial);
 }
 
 #[test]
@@ -712,7 +998,7 @@ fn otrack_departure_resets_acquired_latch_after_removing_final_reference() {
     app.snapper.enabled.clear();
     app.snapper.enabled.insert(SnapType::Endpoint);
     app.snapper.otrack_enabled = true;
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     let _ = app.run_command_line("ZOOM EXTENTS");
     let _ = app.run_command_line("LINE");
 
@@ -723,12 +1009,12 @@ fn otrack_departure_resets_acquired_latch_after_removing_final_reference() {
     // 1. Move to A and stationary dwell to acquire A.
     move_to(&mut app, at);
     for _ in 0..6 {
-        app.snap_dwell.as_mut().unwrap().last_move_at =
+        app.snap_ui.snap_dwell.as_mut().unwrap().last_move_at =
             Instant::now() - std::time::Duration::from_millis(100);
         if app.snapper.dwell_since.is_some() {
             app.snapper.dwell_since = Some(Instant::now() - std::time::Duration::from_millis(300));
         }
-        let _ = app.update(Message::SnapDwellTick);
+        let _ = app.update(Message::Snap(SnapMsg::DwellTick));
     }
     assert_eq!(
         app.snapper.tracking_points.len(),
@@ -738,7 +1024,7 @@ fn otrack_departure_resets_acquired_latch_after_removing_final_reference() {
 
     // Small jitter within aperture must not toggle or reset.
     move_to(&mut app, at_jitter);
-    let _ = app.update(Message::SnapDwellTick);
+    let _ = app.update(Message::Snap(SnapMsg::DwellTick));
     assert_eq!(
         app.snapper.tracking_points.len(),
         1,
@@ -751,12 +1037,12 @@ fn otrack_departure_resets_acquired_latch_after_removing_final_reference() {
 
     // 3. Stationary dwell removes final point A.
     for _ in 0..6 {
-        app.snap_dwell.as_mut().unwrap().last_move_at =
+        app.snap_ui.snap_dwell.as_mut().unwrap().last_move_at =
             Instant::now() - std::time::Duration::from_millis(100);
         if app.snapper.dwell_since.is_some() {
             app.snapper.dwell_since = Some(Instant::now() - std::time::Duration::from_millis(300));
         }
-        let _ = app.update(Message::SnapDwellTick);
+        let _ = app.update(Message::Snap(SnapMsg::DwellTick));
     }
     assert_eq!(
         app.snapper.tracking_points.len(),
@@ -770,13 +1056,13 @@ fn otrack_departure_resets_acquired_latch_after_removing_final_reference() {
 
     // 5. Stationary dwell must reacquire A.
     for _ in 0..6 {
-        if let Some(dwell) = app.snap_dwell.as_mut() {
+        if let Some(dwell) = app.snap_ui.snap_dwell.as_mut() {
             dwell.last_move_at = Instant::now() - std::time::Duration::from_millis(100);
         }
         if app.snapper.dwell_since.is_some() {
             app.snapper.dwell_since = Some(Instant::now() - std::time::Duration::from_millis(300));
         }
-        let _ = app.update(Message::SnapDwellTick);
+        let _ = app.update(Message::Snap(SnapMsg::DwellTick));
     }
     assert_eq!(
         app.snapper.tracking_points.len(),
@@ -801,7 +1087,7 @@ fn parallel_snap_acquires_reference_on_line_interior() {
     app.snapper.enabled.clear();
     app.snapper.enabled.insert(SnapType::Parallel);
     app.snapper.otrack_enabled = true;
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     let _ = app.run_command_line("ZOOM EXTENTS");
     let _ = app.run_command_line("LINE");
 
@@ -835,13 +1121,13 @@ fn dynamic_input_guide_anchor_follows_a_wheel_zoom() {
     move_to(&mut app, at);
     let before = app.tabs[i].last_point_screen.expect("guide anchor");
 
-    app.touchpad_pan = false;
-    app.ctrl_down = false;
-    app.zoom_wheel_reversed = false;
-    let _ = app.update(Message::ViewportScroll(iced::mouse::ScrollDelta::Lines {
+    app.prefs.touchpad_pan = false;
+    app.keys.ctrl_down = false;
+    app.prefs.zoom_wheel_reversed = false;
+    let _ = app.update(Message::Viewport(ViewportMsg::Scroll(iced::mouse::ScrollDelta::Lines {
         x: 0.0,
         y: 3.0,
-    }));
+    })));
 
     let after = app.tabs[i].last_point_screen.expect("guide anchor");
     let expected = screen(&app, centre);
@@ -873,7 +1159,7 @@ fn a_middle_button_pan_hides_the_drawing_feedback_until_release() {
     assert!(app.tabs[i].scene.drawing_feedback_shown());
     assert!(rubber_band_drawn(&app), "the circle follows the cursor");
 
-    let _ = app.update(Message::ViewportMiddlePress);
+    let _ = app.update(Message::Viewport(ViewportMsg::MiddlePress));
     move_to(&mut app, Point::new(from.x + 120.0, from.y - 60.0));
     assert!(
         !app.tabs[i].scene.drawing_feedback_shown(),
@@ -884,7 +1170,7 @@ fn a_middle_button_pan_hides_the_drawing_feedback_until_release() {
         "a view being dragged shows no rubber band"
     );
 
-    let _ = app.update(Message::ViewportMiddleRelease);
+    let _ = app.update(Message::Viewport(ViewportMsg::MiddleRelease));
     assert!(app.tabs[i].scene.drawing_feedback_shown());
     assert!(rubber_band_drawn(&app));
 }
@@ -903,10 +1189,10 @@ fn a_pan_release_puts_the_drawing_feedback_back_under_the_cursor() {
     assert_eq!(app.tabs[i].last_cursor_screen, from);
     let before = app.tabs[i].last_point_screen.expect("guide anchor");
 
-    let _ = app.update(Message::ViewportMiddlePress);
+    let _ = app.update(Message::Viewport(ViewportMsg::MiddlePress));
     let to = Point::new(from.x + 120.0, from.y - 60.0);
     move_to(&mut app, to);
-    let _ = app.update(Message::ViewportMiddleRelease);
+    let _ = app.update(Message::Viewport(ViewportMsg::MiddleRelease));
     let near = |a: Point, b: Point| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01;
     let cursor = app.tabs[i].last_cursor_screen;
     assert!(
@@ -928,4 +1214,152 @@ fn a_pan_release_puts_the_drawing_feedback_back_under_the_cursor() {
         near(end, to),
         "the rubber band ends under the cursor {to:?}, not at {end:?}"
     );
+}
+
+#[test]
+fn line_and_pline_keep_the_snapped_first_vertex_during_preview() {
+    use crate::snap::SnapType;
+    use document::{entities::Line, types::Vector3, EntityType};
+
+    for command in ["LINE", "PLINE"] {
+        let mut app = drawing_app(command);
+        let i = app.active_tab;
+        app.tabs[i].scene.add_entity(EntityType::Line(Line::from_points(
+            Vector3::new(0.0, 30.0, 0.0),
+            Vector3::new(100.0, 30.0, 0.0),
+        )));
+        app.snapper.snap_enabled = true;
+        app.snapper.enabled = [SnapType::Endpoint, SnapType::Midpoint,
+            SnapType::Perpendicular, SnapType::Nearest].into_iter().collect();
+        app.snapper.osnap_radius_px = 8.0;
+
+        let start = glam::DVec3::new(35.0, 30.0, 0.0);
+        let at = screen(&app, start);
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+        let fixed = app.point_input.last_point.expect("first point must be fixed");
+        assert!(fixed.distance(start) < 0.001, "{command}: {fixed:?}");
+
+        for target in [glam::DVec3::new(55.0, 50.0, 0.0), glam::DVec3::new(75.0, 70.0, 0.0)] {
+            let at = screen(&app, target);
+            move_to(&mut app, at);
+            let _ = app.on_snap_dwell_tick();
+            assert_eq!(app.point_input.last_point, Some(fixed), "{command}");
+            let preview = &app.tabs[i].scene.previews.preview_wires[0];
+            let actual = glam::DVec3::from_array(preview.points[0].map(f64::from));
+            assert!(actual.distance(fixed) < 0.001, "{command}: {actual:?}");
+        }
+    }
+}
+
+#[test]
+fn nearest_holds_on_the_live_pass_while_moving_along_a_line() {
+    use document::{entities::Line, types::Vector3, EntityType};
+    let mut app = drawing_app("LINE");
+    let i = app.active_tab;
+    app.tabs[i].scene.add_entity(EntityType::Line(Line::from_points(
+        Vector3::new(5.0, 10.0, 0.0),
+        Vector3::new(40.0, 10.0, 0.0),
+    )));
+    app.snapper.snap_enabled = true;
+    app.snapper.enabled = [crate::snap::SnapType::Endpoint, crate::snap::SnapType::Nearest]
+        .into_iter()
+        .collect();
+    // The first move has no dwell yet and takes the full pass; the rest are live passes.
+    app.snap_ui.snap_dwell = None;
+    for x in [12.0, 14.0, 16.0, 18.0, 20.0] {
+        if let Some(dwell) = app.snap_ui.snap_dwell.as_mut() {
+            dwell.last_preview_snap_at = Instant::now() - std::time::Duration::from_millis(250);
+        }
+        let mut at = screen(&app, glam::DVec3::new(x, 10.0, 0.0));
+        at.y += 3.0;
+        move_to(&mut app, at);
+        let hit = app.tabs[i].snap_result.expect("a Nearest snap on every move");
+        assert_eq!(hit.snap_type, crate::snap::SnapType::Nearest, "x {x}");
+        let world = app.tabs[i].last_cursor_world;
+        assert!((world.y - 10.0).abs() < 1e-6, "x {x}: the point left the line ({world:?})");
+    }
+}
+
+/// Finding 152: a drawing command's rubber band is drawn at the current
+/// lineweight (here 0.50 mm), as the object is once added, not hairline.
+#[test]
+fn drawing_preview_takes_the_current_lineweight() {
+    use document::types::LineWeight;
+    let mut app = drawing_app("LINE");
+    let i = app.active_tab;
+    app.tabs[i].scene.session.document.header.current_line_weight = 50;
+    let want = crate::scene::view::render::lineweight_to_px(&LineWeight::from_value(50));
+    assert!(want > 1.5, "0.50 mm is wider than a hairline: {want}");
+    let at = screen(&app, glam::DVec3::new(40.0, 30.0, 0.0));
+    let _ = app.update(Message::Viewport(crate::ui::messages::ViewportMsg::LeftPressAt(at)));
+    for x in [70.0, 80.0] {
+        let at = screen(&app, glam::DVec3::new(x, 50.0, 0.0));
+        move_to(&mut app, at);
+        let _ = app.on_snap_dwell_tick();
+    }
+    let weights: Vec<f32> = app.tabs[i]
+        .scene
+        .previews
+        .preview_wires
+        .iter()
+        .map(|wire| wire.line_weight_px)
+        .collect();
+    assert!(
+        weights.iter().any(|w| (w - want).abs() < 1e-3),
+        "preview weights {weights:?}, want {want}"
+    );
+}
+
+/// #3519: with ORTHO on, a distance typed after a typed point, without a
+/// mouse move in between, runs along the drafted axis too, not along the
+/// raw cursor direction.
+#[test]
+fn ortho_holds_for_a_second_typed_distance_without_a_mouse_move() {
+    let mut app = drawing_app("LINE");
+    let i = app.active_tab;
+    app.drafting_settings.ortho_mode = true;
+    app.prefs.dyn_input = true;
+    let at = screen(&app, glam::DVec3::ZERO);
+    move_to(&mut app, at);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+    let start = app.point_input.last_point.unwrap();
+    let off_axis = screen(&app, glam::DVec3::new(30.0, 100.0, 0.0));
+    move_to(&mut app, off_axis);
+    for step in 1..=2 {
+        assert!(!app.tabs[i].dyn_fields.is_empty(), "step {step}: no boxes");
+        app.tabs[i].dyn_fields[0].buffer = Some("10".into());
+        let _ = app.try_dyn_commit();
+        let point = app.point_input.last_point.unwrap();
+        assert!((point.x - start.x).abs() < 1e-9, "step {step}: {point:?}");
+        assert!((point.y - start.y - 10.0 * f64::from(step)).abs() < 1e-9, "step {step}: {point:?}");
+    }
+}
+
+/// #5086: `@100<45` then one Enter places the point: `<` after a typed
+/// distance moves on to the angle box instead of becoming an angle override
+/// that waits for another Enter.
+#[test]
+fn polar_entry_typed_with_dynamic_input_takes_one_enter() {
+    let mut app = drawing_app("LINE");
+    app.prefs.dyn_input = true;
+    let at = screen(&app, glam::DVec3::ZERO);
+    move_to(&mut app, at);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+    let start = app.point_input.last_point.unwrap();
+    let off = screen(&app, glam::DVec3::new(30.0, 10.0, 0.0));
+    move_to(&mut app, off);
+    for c in "@100<45".chars() {
+        let _ = app.update(Message::CommandLine(
+            crate::ui::command_line::CommandLineMsg::AppendChar(c.to_string()),
+        ));
+    }
+    let _ = app.update(Message::CommandLine(
+        crate::ui::command_line::CommandLineMsg::Submit,
+    ));
+    let point = app.point_input.last_point.unwrap();
+    let want = start + glam::DVec3::new(1.0, 1.0, 0.0).normalize() * 100.0;
+    assert!(point.distance(want) < 1e-6, "{point:?}, want {want:?}");
 }

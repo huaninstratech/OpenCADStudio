@@ -58,7 +58,7 @@ When you insert a block with attributes, its prompts ask for the values, either 
 
 ## The Block Editor
 
-`BEDIT` opens a block definition in its own editing space with the **Block Editor** tab and the authoring palettes. Draw and edit as usual, then <img src="images/icons/mt_ok.svg" width="20" alt=""> **Close Block Editor** (`BCLOSE`) and save. `BSAVE` and `BSAVEAS` save without closing.
+`BEDIT` opens a block definition in its own editing space with the **Block Editor** tab and the authoring palettes. Draw and edit as usual, then <img src="images/icons/mt_ok.svg" width="20" alt=""> **Close Block Editor** (`BCLOSE`) and save. `BSAVE` and `BSAVEAS` save without closing; `BSAVEFILE` writes the block to a drawing file of its own.
 
 ### Dynamic blocks
 
@@ -79,7 +79,9 @@ Dynamic blocks change shape through grips on each reference: a door that sets it
 | Lookup | A list of named values that sets other parameters together. |
 | Base Point | A new base point for the block. |
 
-**Actions** tie a parameter to the objects it changes: **Move**, **Scale**, **Stretch**, **Polar Stretch**, **Rotate**, **Flip**, **Array** and **Lookup**. A parameter can also offer a **value set**: fixed values or steps that its grip snaps to.
+**Actions** tie a parameter to the objects it changes: **Move**, **Scale**, **Stretch**, **Polar Stretch**, **Rotate**, **Flip**, **Array** and **Lookup**. A parameter can also offer a **value set**: fixed values or steps that its grip snaps to. The values typed for a value set take unit names and arithmetic, as in a typed coordinate; a list has one value between commas (`1m, 1.5m, 2m`), and a rotation parameter's angles are in the drawing's angle unit unless they name one (`90, 100g`).
+
+In Properties, each row of a selected parameter or action reads its value as what it is. A base point, a grip location, a distance value set and a reference's distance or position are lengths: unit names convert to the drawing's unit (`2cm`). The distance multiplier is a factor (`=3/2`) and takes no unit. The angle offset and a reference's angle are in degrees whatever the drawing's angle unit, and a unit name converts (`100g`). An angle value set in Properties shows radians and takes a plain number or arithmetic.
 
 **Visibility states.** `BVSTATE` creates and switches visibility states; <img src="images/icons/constrain/show.svg" width="20" alt=""> `BVSHOW` and <img src="images/icons/constrain/hide_all.svg" width="20" alt=""> `BVHIDE` choose which objects show in the current state. Each reference then has a list to pick its state.
 

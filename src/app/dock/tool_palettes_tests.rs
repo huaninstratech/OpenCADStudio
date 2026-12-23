@@ -13,6 +13,10 @@ use crate::ui::window::tool_palettes::{
 use document::entities::{Insert, Line};
 use document::types::{Color, Vector3};
 use document::EntityType;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::PanelsMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::HistoryMsg;
 
 fn define_block(app: &mut crate::app::OpenCADStudio, name: &str) {
     let i = app.active_tab;
@@ -28,13 +32,13 @@ fn fixture_dynamic_block(app: &mut crate::app::OpenCADStudio) -> String {
     let i = app.active_tab;
     let reference = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
         .unwrap();
     let _ = app.dispatch_command(&format!("BEDIT_BEGIN:{}", reference.value()));
     let _ = app.run_command_line("BPARAMETER LINEAR 0,0 6,2 3,2");
     let definition = app.tabs[i].active_block_edit_session().unwrap().br_handle;
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let p = crate::scene::block_actions::all_parameters(doc, definition)[0].handle;
     let target = doc.block_records.get(name).unwrap().entity_handles[0];
     crate::scene::block_actions::create(
@@ -100,7 +104,7 @@ fn toolpalettes_command_routing_transparency_and_distinct_panels() {
     );
 
     // Cancel LINE command
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     assert!(app.tabs[i].active_cmd.is_none());
 
     // Verify distinct from AuthoringPalettes and BlockPalette in Block Editor
@@ -139,35 +143,35 @@ fn toolpalettes_panel_lifecycle_and_cleanscreen() {
     // Directly open through set_tool_palettes_open
     let _ = app.set_tool_palettes_open(true);
     assert!(app.dock_panel_visible(PanelId::ToolPalettes));
-    assert!(app.show_tool_palettes);
+    assert!(app.panels_shown.show_tool_palettes);
 
     // Toggle collapse/pin
     let _ = app.on_dock(crate::ui::dock::DockMsg::AutoCollapseToggle(
         PanelId::ToolPalettes,
     ));
-    assert!(app.dock.auto_hides(PanelId::ToolPalettes));
+    assert!(app.dock_ui.dock.auto_hides(PanelId::ToolPalettes));
 
     let _ = app.on_dock(crate::ui::dock::DockMsg::AutoCollapseToggle(
         PanelId::ToolPalettes,
     ));
-    assert!(!app.dock.auto_hides(PanelId::ToolPalettes));
+    assert!(!app.dock_ui.dock.auto_hides(PanelId::ToolPalettes));
 
     // Close through DockMsg::Close
     let _ = app.on_dock(crate::ui::dock::DockMsg::Close(PanelId::ToolPalettes));
     assert!(!app.dock_panel_visible(PanelId::ToolPalettes));
-    assert!(!app.show_tool_palettes);
+    assert!(!app.panels_shown.show_tool_palettes);
 
     // Reopen and test Clean Screen toggle
     let _ = app.set_tool_palettes_open(true);
     assert!(app.dock_panel_visible(PanelId::ToolPalettes));
 
-    let _ = app.update(Message::ToggleCleanScreen);
+    let _ = app.update(Message::Panels(PanelsMsg::ToggleCleanScreen));
     assert!(
         !app.dock_panel_visible(PanelId::ToolPalettes),
         "Clean screen on must hide Tool Palettes"
     );
 
-    let _ = app.update(Message::ToggleCleanScreen);
+    let _ = app.update(Message::Panels(PanelsMsg::ToggleCleanScreen));
     assert!(
         app.dock_panel_visible(PanelId::ToolPalettes),
         "Clean screen off must restore Tool Palettes"
@@ -183,7 +187,7 @@ fn tool_creation_from_drawing_block_and_tab_operations() {
     let added = app.add_block_to_tool_palette("CHAIR");
     assert!(added, "block CHAIR must be added to tool palette");
 
-    let active_tab = app.tool_palettes.active_tab();
+    let active_tab = app.tool_ui.tool_palettes.active_tab();
     assert_eq!(active_tab.tools.len(), 1);
     assert_eq!(active_tab.tools[0].name, "CHAIR");
     assert_eq!(active_tab.tools[0].scale, 1.0);
@@ -195,12 +199,12 @@ fn tool_creation_from_drawing_block_and_tab_operations() {
         "Furniture".to_string(),
     ));
     let _ = app.on_tool_palettes(ToolPalettesMsg::NewPalette);
-    assert_eq!(app.tool_palettes.palettes.len(), 2);
-    assert_eq!(app.tool_palettes.palettes[1].name, "Furniture");
+    assert_eq!(app.tool_ui.tool_palettes.palettes.len(), 2);
+    assert_eq!(app.tool_ui.tool_palettes.palettes[1].name, "Furniture");
 
     // Select the new tab
     let _ = app.on_tool_palettes(ToolPalettesMsg::SelectPalette(1));
-    assert_eq!(app.tool_palettes.active_palette, 1);
+    assert_eq!(app.tool_ui.tool_palettes.active_palette, 1);
 
     // Add another block
     define_block(&mut app, "DESK");
@@ -210,29 +214,29 @@ fn tool_creation_from_drawing_block_and_tab_operations() {
     let added_lamp = app.add_block_to_tool_palette("LAMP");
     assert!(added_lamp);
 
-    assert_eq!(app.tool_palettes.active_tab().tools.len(), 2);
-    assert_eq!(app.tool_palettes.active_tab().tools[0].name, "DESK");
-    assert_eq!(app.tool_palettes.active_tab().tools[1].name, "LAMP");
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().tools.len(), 2);
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().tools[0].name, "DESK");
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().tools[1].name, "LAMP");
 
     // Move tool down
     let _ = app.on_tool_palettes(ToolPalettesMsg::MoveToolDown(0));
-    assert_eq!(app.tool_palettes.active_tab().tools[0].name, "LAMP");
-    assert_eq!(app.tool_palettes.active_tab().tools[1].name, "DESK");
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().tools[0].name, "LAMP");
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().tools[1].name, "DESK");
 
     // Move tool up
     let _ = app.on_tool_palettes(ToolPalettesMsg::MoveToolUp(1));
-    assert_eq!(app.tool_palettes.active_tab().tools[0].name, "DESK");
-    assert_eq!(app.tool_palettes.active_tab().tools[1].name, "LAMP");
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().tools[0].name, "DESK");
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().tools[1].name, "LAMP");
 
     // Remove tool
     let _ = app.on_tool_palettes(ToolPalettesMsg::RemoveTool(0));
-    assert_eq!(app.tool_palettes.active_tab().tools.len(), 1);
-    assert_eq!(app.tool_palettes.active_tab().tools[0].name, "LAMP");
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().tools.len(), 1);
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().tools[0].name, "LAMP");
 
     // Delete palette tab
     let _ = app.on_tool_palettes(ToolPalettesMsg::DeletePalette(1));
-    assert_eq!(app.tool_palettes.palettes.len(), 1);
-    assert_eq!(app.tool_palettes.active_palette, 0);
+    assert_eq!(app.tool_ui.tool_palettes.palettes.len(), 1);
+    assert_eq!(app.tool_ui.tool_palettes.active_palette, 0);
 }
 
 #[test]
@@ -249,7 +253,7 @@ fn tool_creation_from_selected_insert_preserves_transform() {
 
     let ins_handle = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(ins))
         .expect("add_entity");
     app.tabs[i].scene.select_entity(ins_handle, true);
@@ -257,7 +261,7 @@ fn tool_creation_from_selected_insert_preserves_transform() {
     let count = app.add_selected_blocks_to_tool_palette();
     assert_eq!(count, 1, "must capture 1 selected block tool");
 
-    let active = app.tool_palettes.active_tab();
+    let active = app.tool_ui.tool_palettes.active_tab();
     let tool = active
         .tools
         .iter()
@@ -276,7 +280,7 @@ fn cross_drawing_insertion_imports_block_and_dependencies() {
     let i = app.active_tab;
     let mut custom_layer = document::tables::Layer::new("EQUIPMENT_LAYER".to_string());
     custom_layer.color = Color::from_index(3);
-    let _ = app.tabs[i].scene.document.layers.add(custom_layer);
+    let _ = app.tabs[i].scene.session.document.layers.add(custom_layer);
 
     let mut line = Line::from_points(Vector3::ZERO, Vector3::new(20.0, 0.0, 0.0));
     line.common.layer = "EQUIPMENT_LAYER".to_string();
@@ -289,13 +293,13 @@ fn cross_drawing_insertion_imports_block_and_dependencies() {
     assert!(added);
 
     // Open a second drawing tab (Tab 1)
-    let _ = app.update(Message::TabNew);
+    let _ = app.update(Message::Tab(TabMsg::New));
     let new_tab = app.active_tab;
     assert_ne!(new_tab, i, "must be a new tab");
     assert!(
         app.tabs[new_tab]
             .scene
-            .document
+            .session.document
             .block_records
             .get("EQUIPMENT")
             .is_none(),
@@ -304,7 +308,7 @@ fn cross_drawing_insertion_imports_block_and_dependencies() {
     assert!(
         app.tabs[new_tab]
             .scene
-            .document
+            .session.document
             .layers
             .get("EQUIPMENT_LAYER")
             .is_none(),
@@ -319,7 +323,7 @@ fn cross_drawing_insertion_imports_block_and_dependencies() {
     assert!(
         app.tabs[new_tab]
             .scene
-            .document
+            .session.document
             .block_records
             .get("EQUIPMENT")
             .is_some(),
@@ -328,7 +332,7 @@ fn cross_drawing_insertion_imports_block_and_dependencies() {
     assert!(
         app.tabs[new_tab]
             .scene
-            .document
+            .session.document
             .layers
             .get("EQUIPMENT_LAYER")
             .is_some(),
@@ -338,7 +342,7 @@ fn cross_drawing_insertion_imports_block_and_dependencies() {
     // Verify an Insert entity was created at the drop point
     let inserted = app.tabs[new_tab]
         .scene
-        .document
+        .session.document
         .entities()
         .find(|e| matches!(e, EntityType::Insert(ins) if ins.block_name == "EQUIPMENT"));
     assert!(
@@ -360,7 +364,7 @@ fn dynamic_block_preservation_across_drawings() {
     let dyn_name = fixture_dynamic_block(&mut app);
     let record_handle = app.tabs[tab0]
         .scene
-        .document
+        .session.document
         .block_records
         .get(&dyn_name)
         .map(|br| br.handle)
@@ -368,7 +372,7 @@ fn dynamic_block_preservation_across_drawings() {
     assert!(
         app.tabs[tab0]
             .scene
-            .document
+            .session.document
             .is_dynamic_block(record_handle),
         "DYN_VALVE must be recognized as dynamic in Tab 0"
     );
@@ -377,7 +381,7 @@ fn dynamic_block_preservation_across_drawings() {
     let added = app.add_block_to_tool_palette(&dyn_name);
     assert!(added);
     let tool = app
-        .tool_palettes
+        .tool_ui.tool_palettes
         .active_tab()
         .tools
         .iter()
@@ -386,7 +390,7 @@ fn dynamic_block_preservation_across_drawings() {
     assert!(tool.dynamic, "captured tool must be flagged as dynamic");
 
     // Open Tab 1 and insert tool
-    let _ = app.update(Message::TabNew);
+    let _ = app.update(Message::Tab(TabMsg::New));
     let tab1 = app.active_tab;
     assert_ne!(tab1, tab0);
 
@@ -395,14 +399,14 @@ fn dynamic_block_preservation_across_drawings() {
     // Verify imported definition in Tab 1 preserves dynamic status
     let imported_record = app.tabs[tab1]
         .scene
-        .document
+        .session.document
         .block_records
         .get(&dyn_name)
         .expect("DYN_VALVE definition imported in Tab 1");
     assert!(
         app.tabs[tab1]
             .scene
-            .document
+            .session.document
             .is_dynamic_block(imported_record.handle),
         "Imported block definition must retain dynamic block status in new drawing"
     );
@@ -417,7 +421,7 @@ fn undo_redo_tool_palette_insertion() {
     let i = app.active_tab;
     let count_before = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|e| matches!(e, EntityType::Insert(ins) if ins.block_name == "STOOL"))
         .count();
@@ -428,27 +432,27 @@ fn undo_redo_tool_palette_insertion() {
 
     let count_after_insert = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|e| matches!(e, EntityType::Insert(ins) if ins.block_name == "STOOL"))
         .count();
     assert_eq!(count_after_insert, 1, "inserted entity exists");
 
     // UNDO
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     let count_after_undo = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|e| matches!(e, EntityType::Insert(ins) if ins.block_name == "STOOL"))
         .count();
     assert_eq!(count_after_undo, 0, "undo removes inserted entity");
 
     // REDO
-    let _ = app.update(Message::Redo);
+    let _ = app.update(Message::History(HistoryMsg::Redo));
     let count_after_redo = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|e| matches!(e, EntityType::Insert(ins) if ins.block_name == "STOOL"))
         .count();
@@ -472,6 +476,8 @@ fn tool_palettes_persistence_roundtrip() {
                 scale_xyz: None,
                 rotation_deg: 90.0,
                 explode: false,
+                layer: "AM_5".to_string(),
+                command: String::new(),
                 captured: None,
                 preview: std::rc::Rc::new(crate::ui::window::block_palette::BlockPreview::default()),
             },
@@ -486,6 +492,8 @@ fn tool_palettes_persistence_roundtrip() {
                 scale_xyz: None,
                 rotation_deg: 0.0,
                 explode: true,
+                layer: String::new(),
+                command: "DIMLINEAR".to_string(),
                 captured: None,
                 preview: std::rc::Rc::new(crate::ui::window::block_palette::BlockPreview::default()),
             },
@@ -539,17 +547,17 @@ fn selected_tool_preserves_mirrored_axis_scales_on_insertion() {
     source.rotation = 0.5;
     let handle = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(source))
         .unwrap();
     app.tabs[i].scene.select_entity(handle, true);
     assert_eq!(app.add_selected_blocks_to_tool_palette(), 1);
-    let _ = app.update(Message::TabNew);
+    let _ = app.update(Message::Tab(TabMsg::New));
     let j = app.active_tab;
     let _ = app.insert_from_tool_palette(0, Some(glam::DVec3::new(20., 30., 0.)));
     let inserted = app.tabs[j]
         .scene
-        .document
+        .session.document
         .entities()
         .find_map(|e| {
             if let EntityType::Insert(i) = e {
@@ -571,12 +579,12 @@ fn dynamic_tool_redefinition_is_refused_without_mutation() {
     let mut app = fresh();
     let name = fixture_dynamic_block(&mut app);
     assert!(app.add_block_to_tool_palette(&name));
-    app.block_redefine_mode = 2;
+    app.prefs.block_redefine_mode = 2;
     let i = app.active_tab;
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     let _ = app.insert_from_tool_palette(0, Some(glam::DVec3::ZERO));
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
     assert!(app.command_line.last_error.is_some());
 }
@@ -592,21 +600,21 @@ fn recursive_tool_import_is_refused_before_creating_dependencies() {
         vec![EntityType::Insert(Insert::new("CONTAINER", Vector3::ZERO))],
     );
     assert!(app.add_block_to_tool_palette("OUTER_TOOL"));
-    let _ = app.update(Message::TabNew);
+    let _ = app.update(Message::Tab(TabMsg::New));
     let j = app.active_tab;
     define_block(&mut app, "CONTAINER");
-    app.tabs[j].scene.block_edit_block = Some(
+    app.tabs[j].scene.block_edit.block_edit_block = Some(
         app.tabs[j]
             .scene
-            .document
+            .session.document
             .block_records
             .get("CONTAINER")
             .unwrap()
             .handle,
     );
-    let before = app.tabs[j].scene.document.clone();
+    let before = app.tabs[j].scene.session.document.clone();
     let _ = app.insert_from_tool_palette(0, Some(glam::DVec3::ZERO));
-    assert_eq!(app.tabs[j].scene.document, before);
+    assert_eq!(app.tabs[j].scene.session.document, before);
     assert!(app.command_line.last_error.is_some());
 }
 
@@ -616,10 +624,10 @@ fn imported_dynamic_tool_evaluates_its_remapped_action_targets() {
     let mut app = fresh();
     let name = fixture_dynamic_block(&mut app);
     assert!(app.add_block_to_tool_palette(&name));
-    let _ = app.update(Message::TabNew);
+    let _ = app.update(Message::Tab(TabMsg::New));
     let j = app.active_tab;
     let _ = app.insert_from_tool_palette(0, Some(glam::DVec3::ZERO));
-    let doc = &app.tabs[j].scene.document;
+    let doc = &app.tabs[j].scene.session.document;
     let definition = doc.block_records.get(&name).unwrap().handle;
     let insert = doc
         .entities()
@@ -656,9 +664,9 @@ fn removing_an_earlier_palette_keeps_the_active_palette_selected() {
         let _ = app.on_tool_palettes(ToolPalettesMsg::NewPaletteNameChanged(name.into()));
         let _ = app.on_tool_palettes(ToolPalettesMsg::NewPalette);
     }
-    assert_eq!(app.tool_palettes.active_tab().name, "Third");
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().name, "Third");
     let _ = app.on_tool_palettes(ToolPalettesMsg::DeletePalette(0));
-    assert_eq!(app.tool_palettes.active_tab().name, "Third");
+    assert_eq!(app.tool_ui.tool_palettes.active_tab().name, "Third");
 }
 
 #[test]
@@ -667,12 +675,36 @@ fn cancelled_tool_placement_clears_the_palette_highlight() {
     define_block(&mut app, "CANCEL_TOOL");
     assert!(app.add_block_to_tool_palette("CANCEL_TOOL"));
     let i = app.active_tab;
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let _ = app.insert_from_tool_palette(0, None);
     assert!(app.tabs[i].active_cmd.is_some());
-    assert!(app.tool_palettes.placing.is_some());
-    let _ = app.update(Message::CommandEscape);
+    assert!(app.tool_ui.tool_palettes.placing.is_some());
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     assert!(app.tabs[i].active_cmd.is_none());
-    assert!(app.tool_palettes.placing.is_none());
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert!(app.tool_ui.tool_palettes.placing.is_none());
+    assert_eq!(app.tabs[i].scene.session.document, before);
+}
+
+#[test]
+fn an_object_tool_draws_on_its_layer_and_gives_the_current_layer_back() {
+    let mut app = fresh();
+    let i = app.active_tab;
+    let line = Line::from_points(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0));
+    let handle = app.tabs[i].scene.session.document.add_entity(EntityType::Line(line)).expect("add_entity");
+    app.tabs[i].scene.select_entity(handle, true);
+    assert_eq!(app.add_selected_blocks_to_tool_palette(), 1);
+    let tool = app.tool_ui.tool_palettes.active_tab().tools.last().cloned().expect("a tool");
+    assert_eq!(tool.command, "LINE");
+    let idx = app.tool_ui.tool_palettes.active_tab().tools.len() - 1;
+    let _ = app.update(Message::ToolPalettes(ToolPalettesMsg::SetToolLayer(idx, "AM_5".to_string())));
+    let before = app.tabs[i].active_layer.clone();
+
+    let _ = app.update(Message::ToolPalettes(ToolPalettesMsg::InsertTool(idx)));
+    assert!(app.tabs[i].active_cmd.is_some(), "the tool runs LINE");
+    assert_eq!(app.tabs[i].active_layer, "AM_5", "the layer the drawing lacked is made and current");
+    assert!(app.tabs[i].scene.session.document.layers.get("AM_5").is_some());
+
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
+    assert!(app.tabs[i].active_cmd.is_none());
+    assert_eq!(app.tabs[i].active_layer, before, "the current layer comes back when LINE ends");
 }

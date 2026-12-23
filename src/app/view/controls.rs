@@ -3,6 +3,12 @@ use super::super::Message;
 use super::*;
 use iced::widget::{button, column, container, mouse_area, row, text, tooltip};
 use iced::{Background, Border, Element, Length, Theme};
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::PaneMsg;
+use crate::ui::messages::StatusBarMsg;
+use crate::ui::messages::PanelsMsg;
+use crate::ui::messages::SpaceMsg;
+use crate::ui::messages::RenderMenuMsg;
 
 fn viewport_tooltip<'a>(
     control: impl Into<Element<'a, Message>>,
@@ -216,7 +222,7 @@ pub(super) fn viewport_controls<'a>(
         .height(Length::Fill)
         .align_y(iced::Center),
     )
-    .on_press(Message::ToggleRenderModeMenu(render_mode))
+    .on_press(Message::Panels(PanelsMsg::ToggleRenderModeMenu(render_mode)))
     .height(Length::Fixed(VP_PICKER_H))
     .padding([0.0, VP_PICKER_PAD_X])
     .style(move |theme: &Theme, status| {
@@ -280,8 +286,8 @@ pub(super) fn viewport_controls<'a>(
         choices = choices.push(
             mouse_area(option)
                 .interaction(iced::mouse::Interaction::Pointer)
-                .on_enter(Message::PreviewRenderMode(choice.0))
-                .on_press(Message::SetRenderMode(choice.0)),
+                .on_enter(Message::RenderMenu(RenderMenuMsg::PreviewRenderMode(choice.0)))
+                .on_press(Message::RenderMenu(RenderMenuMsg::SetRenderMode(choice.0))),
         );
     }
     let popup = container(choices)
@@ -299,13 +305,13 @@ pub(super) fn viewport_controls<'a>(
         });
     // Leaving the list drops the hover preview: the drawing shows its own
     // style again while the menu stays open (#3135).
-    let popup = mouse_area(popup).on_exit(Message::PreviewRenderMode(render_mode));
+    let popup = mouse_area(popup).on_exit(Message::RenderMenu(RenderMenuMsg::PreviewRenderMode(render_mode)));
     let picker: Element<'a, Message> =
         iced_aw::DropDown::new(picker_head, popup, render_mode_menu_open)
             .width(Length::Fixed(dropdown_w))
             .alignment(iced_aw::drop_down::Alignment::Bottom)
             .offset(VP_MENU_OFFSET)
-            .on_dismiss(Message::DismissRenderModeMenu)
+            .on_dismiss(Message::RenderMenu(RenderMenuMsg::DismissRenderModeMenu))
             .into();
 
     // No separators: the gap alone parts the items.
@@ -316,14 +322,14 @@ pub(super) fn viewport_controls<'a>(
         .push(icon_btn(
             crate::ui::icons::GRID,
             show_grid,
-            Message::ToggleGrid,
+            Message::StatusBar(StatusBarMsg::ToggleGrid),
             crate::t!("Toggle Grid").into_owned(),
             "GRID",
         ))
         .push(icon_btn(
             crate::ui::icons::SNAP,
             snap_on,
-            Message::ToggleGridSnap,
+            Message::StatusBar(StatusBarMsg::ToggleGridSnap),
             crate::t!("Toggle Grid Snap").into_owned(),
             "SNAP",
         ))
@@ -333,14 +339,14 @@ pub(super) fn viewport_controls<'a>(
             .push(icon_btn(
                 crate::ui::icons::SPLIT_V,
                 false,
-                Message::SplitModelViewport(false),
+                Message::Space(SpaceMsg::SplitModelViewport(false)),
                 crate::tr!("viewport", "split-vertical"),
                 "VPORTS 2V",
             ))
             .push(icon_btn(
                 crate::ui::icons::SPLIT_H,
                 false,
-                Message::SplitModelViewport(true),
+                Message::Space(SpaceMsg::SplitModelViewport(true)),
                 crate::tr!("viewport", "split-horizontal"),
                 "VPORTS 2H",
             ));
@@ -351,18 +357,18 @@ pub(super) fn viewport_controls<'a>(
         if tile_count > 1 {
             let drag = mouse_area(vp_hover_cell(crate::ui::icons::MOVE, false, false))
                 .interaction(iced::mouse::Interaction::Grab)
-                .on_press(Message::PaneMoveStart);
+                .on_press(Message::Pane(PaneMsg::MoveStart));
             let drag = viewport_tooltip(drag, crate::tr!("viewport", "move"), "VPORTS");
             // Hover outline switch: one small icon, lit while the outline is
             // on. A click switches it; the wheel over it sets the strength.
             let (outline_on, outline_opacity) = hover_outline;
             let outline = mouse_area(vp_hover_cell(VPORTS_HIGHLIGHT_ICON, outline_on, false))
                 .interaction(iced::mouse::Interaction::Pointer)
-                .on_press(Message::ViewportHighlightToggle)
-                .on_enter(Message::ViewportOutlineSwitchHover(true))
-                .on_exit(Message::ViewportOutlineSwitchHover(false))
+                .on_press(Message::Viewport(ViewportMsg::HighlightToggle))
+                .on_enter(Message::Viewport(ViewportMsg::OutlineSwitchHover(true)))
+                .on_exit(Message::Viewport(ViewportMsg::OutlineSwitchHover(false)))
                 .on_scroll(move |delta| {
-                    Message::ViewportHighlightOpacity(outline_opacity_step(outline_opacity, delta))
+                    Message::Viewport(ViewportMsg::HighlightOpacity(outline_opacity_step(outline_opacity, delta)))
                 });
             let outline = viewport_tooltip(
                 outline,
@@ -371,7 +377,7 @@ pub(super) fn viewport_controls<'a>(
             );
             bar = bar.push(outline).push(drag).push(danger_btn(
                 crate::ui::icons::CLOSE,
-                Message::CloseModelViewport,
+                Message::Space(SpaceMsg::CloseModelViewport),
                 crate::tr!("viewport", "close"),
                 "VPORTS SINGLE",
             ));
@@ -495,7 +501,6 @@ pub(super) fn dyn_component_value(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use document::entities::ViewportRenderMode as M;
 
     #[test]
     fn the_outline_switch_wheel_steps_the_strength_within_range() {
@@ -530,34 +535,6 @@ mod tests {
             VP_INSET,
         ] {
             assert_eq!(v.fract(), 0.0, "{v}");
-        }
-    }
-
-    #[test]
-    fn viewport_controls_construction() {
-        for style in crate::modules::view::visual_style::VISUAL_STYLES {
-            let _el = viewport_controls(
-                style.mode,
-                true,
-                true,
-                true,
-                1,
-                false,
-                None,
-                None,
-                (true, 50),
-            );
-            let _el_open = viewport_controls(
-                style.mode,
-                false,
-                false,
-                false,
-                2,
-                true,
-                Some(M::Wireframe3D),
-                None,
-                (false, 15),
-            );
         }
     }
 

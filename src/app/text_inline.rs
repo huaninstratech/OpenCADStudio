@@ -149,7 +149,7 @@ impl super::OpenCADStudio {
         // Resolve a Leader chain to the annotated entity.
         let mut target = handle;
         for _ in 0..8 {
-            match self.tabs[i].scene.document.get_entity(target) {
+            match self.tabs[i].scene.session.document.get_entity(target) {
                 Some(EntityType::Leader(l)) => {
                     let ann = l.annotation_handle;
                     if ann.is_null() || ann == target {
@@ -163,22 +163,27 @@ impl super::OpenCADStudio {
         if self.tabs[i].scene.is_layer_locked(target) {
             return iced::Task::none();
         }
+        // A block-content multileader edits its attribute values (#4926).
+        if self.leader_has_editable_attributes(i, target) {
+            self.open_attribute_value_form(target);
+            return iced::Task::none();
+        }
         if matches!(
-            self.tabs[i].scene.document.get_entity(target),
+            self.tabs[i].scene.session.document.get_entity(target),
             Some(EntityType::Tolerance(_))
         ) {
             self.open_tolerance_dialog(Some(target));
             return iced::Task::none();
         }
         if matches!(
-            self.tabs[i].scene.document.get_entity(target),
+            self.tabs[i].scene.session.document.get_entity(target),
             Some(EntityType::Table(_))
         ) {
             self.open_table_cell_editor(target, 0, 0);
             return self.unfocus_widgets();
         }
         if matches!(
-            self.tabs[i].scene.document.get_entity(target),
+            self.tabs[i].scene.session.document.get_entity(target),
             Some(EntityType::AttributeDefinition(_))
         ) {
             self.open_attdef_edit(target);
@@ -187,7 +192,7 @@ impl super::OpenCADStudio {
         // A TEXT that is one field, as FIELD makes it, edits that field. An
         // MTEXT opens in the editor, where a double-click on the field opens
         // it; only one whose field the editor cannot place goes to the field.
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let field_only = match document.get_entity(target) {
             Some(EntityType::Text(_)) => true,
             Some(EntityType::MText(m)) => {
@@ -199,7 +204,7 @@ impl super::OpenCADStudio {
             return iced::Task::none();
         }
         // Snapshot what we need before borrowing `self` mutably to open.
-        let Some(entity) = self.tabs[i].scene.document.get_entity(target) else {
+        let Some(entity) = self.tabs[i].scene.session.document.get_entity(target) else {
             return iced::Task::none();
         };
         let Some((value, field)) = read_text_field(entity) else {
@@ -284,7 +289,7 @@ impl super::OpenCADStudio {
                 return false;
             }
             self.push_undo_snapshot(i, "TEXT");
-            if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(h) {
+            if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(h) {
                 write_text_field(entity, ed.field, ed.value.clone());
             }
             if ed.field == TextEntityField::Dim {
@@ -315,7 +320,7 @@ impl super::OpenCADStudio {
             // the entity default. See #92.
             let cur_style = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .header
                 .current_text_style_name
                 .clone();
@@ -326,7 +331,7 @@ impl super::OpenCADStudio {
             // stores the model height of the scale it is created at.
             let annotative = command_creation
                 && crate::scene::annotative::text_style_is_annotative(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     &t.style,
                 );
             let paper_height = t.height;
@@ -336,19 +341,19 @@ impl super::OpenCADStudio {
             if command_creation {
                 let display_height = crate::entities::text::text_run_placement_at_scale(
                     &t,
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     1.0,
                 )
                 .height as f64;
                 if let Some(command) = self.tabs[i].suspended_cmd.as_mut() {
-                    command.on_editor_display_height(display_height);
+                    if let Some(c) = command.text_editing_mut() { c.on_editor_display_height(display_height) }
                 }
             }
             self.push_undo_snapshot(i, "TEXT");
-            self.tabs[i].scene.document.header.current_text_style_name = t.style.clone();
+            self.tabs[i].scene.session.document.header.current_text_style_name = t.style.clone();
             let variable_height = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .text_styles
                 .iter()
                 .find(|style| style.name.eq_ignore_ascii_case(&t.style))
@@ -359,7 +364,7 @@ impl super::OpenCADStudio {
                     document::entities::TextHorizontalAlignment::Aligned
                 )
             {
-                self.tabs[i].scene.document.header.text_height = paper_height;
+                self.tabs[i].scene.session.document.header.text_height = paper_height;
             }
             let style_name = t.style.clone();
             let handle = self.commit_new_text(plane.place_entity(EntityType::Text(t)));
@@ -367,12 +372,12 @@ impl super::OpenCADStudio {
                 let scale = self.tabs[i].scene.creation_annotation_scale_handle();
                 if let (Some(handle), Some(scale)) = (handle, scale) {
                     crate::scene::annotative::create_annotation_context(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         handle,
                         scale,
                     );
                     crate::scene::annotative::apply_style_orientation(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         handle,
                         &style_name,
                     );

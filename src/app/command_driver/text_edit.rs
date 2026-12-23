@@ -1,22 +1,34 @@
 use super::*;
+use crate::command::result::HostRequest;
 
 impl OpenCADStudio {
     pub(super) fn handle_open_mtext_editor(&mut self, result: CmdResult) {
         let i = self.active_tab;
-        let CmdResult::OpenMTextEditor {
+        let CmdResult::Request(HostRequest::OpenMTextEditor {
             pos,
             handle,
             initial,
             height,
             template,
-        } = result
+            commit,
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
+        let creating_mtext = handle.is_none()
+            && self.tabs[i].active_cmd.as_ref().is_some_and(|command| command.name() == "MTEXT");
         self.tabs[i].active_cmd = None;
         self.tabs[i].snap_result = None;
         self.tabs[i].scene.clear_preview_wire();
         self.open_mtext_editor(pos, handle, &initial, height, template.map(|m| *m));
+        if let Some(editor) = self.mtext_editor.as_mut() {
+            editor.suspends_ortho = creating_mtext;
+        }
+        // The typed text of -MTEXT. When it cannot be saved (a locked
+        // layer) the reason is on the command line and nothing stays open.
+        if commit && !self.commit_mtext_draft(false) {
+            self.close_mtext_editor();
+        }
     }
 
     pub(super) fn handle_suspend_for_mtext_input(
@@ -30,19 +42,19 @@ impl OpenCADStudio {
         self.tabs[i].snap_result = None;
         self.tabs[i].scene.clear_preview_wire();
         self.restore_pre_cmd_tangent();
-        self.command_mtext_input = true;
-        self.pending_command_editor_text = None;
+        self.command_line_ui.command_mtext_input = true;
+        self.pending.pending_command_editor_text = None;
         self.open_mtext_editor(pos, None, &initial, height, None);
     }
 
     pub(super) fn handle_open_text_editor(&mut self, result: CmdResult) {
         let i = self.active_tab;
-        let CmdResult::OpenTextEditor {
+        let CmdResult::Request(HostRequest::OpenTextEditor {
             pos,
             handle,
             initial,
             height,
-        } = result
+        }) = result
         else {
             unreachable!("router only routes the matching variant");
         };
@@ -92,7 +104,7 @@ impl OpenCADStudio {
     pub(super) fn handle_suspend_for_text_edit(&mut self, handle: Handle) -> Task<Message> {
         let i = self.active_tab;
         let is_editable =
-            crate::app::text_inline::can_edit_text(handle, &self.tabs[i].scene.document);
+            crate::app::text_inline::can_edit_text(handle, &self.tabs[i].scene.session.document);
         if !is_editable {
             self.command_line
                 .push_error(crate::t!("TEXTEDIT: selected entity is not text.").as_ref());
@@ -113,7 +125,7 @@ impl OpenCADStudio {
 
     pub(super) fn handle_set_textedit_mode(&mut self, val: bool) {
         let i = self.active_tab;
-        self.texteditmode = val;
+        self.prefs.texteditmode = val;
         let display_val = if val { 1 } else { 0 };
         self.command_line
             .push_output(crate::tf!("TEXTEDITMODE set to {display_val}").as_ref());
@@ -131,7 +143,7 @@ impl OpenCADStudio {
         handles.retain(|handle| {
             !self.tabs[i].scene.is_layer_locked(*handle)
                 && matches!(
-                    self.tabs[i].scene.document.get_entity(*handle),
+                    self.tabs[i].scene.session.document.get_entity(*handle),
                     Some(document::EntityType::Dimension(_))
                 )
         });
@@ -142,7 +154,7 @@ impl OpenCADStudio {
             self.push_undo_snapshot(i, "DIMEDIT");
             for handle in &handles {
                 if let Some(document::EntityType::Dimension(dimension)) =
-                    self.tabs[i].scene.document.get_entity_mut(*handle)
+                    self.tabs[i].scene.session.document.get_entity_mut(*handle)
                 {
                     use crate::command::DimensionEditOperation as Operation;
                     match &operation {
@@ -204,7 +216,7 @@ impl OpenCADStudio {
         self.push_undo_snapshot(i, "DDEDIT");
         let mut updated = false;
         let mut is_dim = false;
-        if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
+        if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
             match entity {
                 document::EntityType::Text(t) => {
                     t.value = new_text;

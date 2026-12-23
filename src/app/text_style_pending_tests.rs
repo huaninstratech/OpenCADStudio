@@ -9,12 +9,14 @@ use document::entities::{EntityType, MText, Text};
 use document::tables::TextStyle;
 use document::types::{Handle, Vector3};
 use iced_test::Simulator;
+use crate::ui::style::textstyle::TextStyleMsg;
+use crate::ui::messages::HistoryMsg;
 
 /// A clean drawing with the styles `names`, each height 2.5 and width 1.
 fn drawing(names: &[&str]) -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
-    let doc = &mut app.tabs[app.active_tab].scene.document;
+    let doc = &mut app.tabs[app.active_tab].scene.session.document;
     for name in names {
         let mut style = TextStyle::new(*name);
         style.height = 2.5;
@@ -29,7 +31,7 @@ fn add_text(app: &mut OpenCADStudio, style: &str, height: f64, width: f64) -> Ha
     text.style = style.to_string();
     text.height = height;
     text.width_factor = width;
-    let doc = &mut app.tabs[app.active_tab].scene.document;
+    let doc = &mut app.tabs[app.active_tab].scene.session.document;
     doc.add_entity(EntityType::Text(text)).unwrap()
 }
 
@@ -37,23 +39,23 @@ fn add_mtext(app: &mut OpenCADStudio, style: &str, value: &str) -> Handle {
     let mut mtext = MText::with_value(value, Vector3::ZERO);
     mtext.style = style.to_string();
     mtext.height = 2.5;
-    let doc = &mut app.tabs[app.active_tab].scene.document;
+    let doc = &mut app.tabs[app.active_tab].scene.session.document;
     doc.add_entity(EntityType::MText(Box::new(mtext))).unwrap()
 }
 
 fn open(app: &mut OpenCADStudio) {
-    let _ = app.update(Message::TextStyleDialogOpen);
+    let _ = app.update(Message::TextStyle(TextStyleMsg::DialogOpen));
 }
 
 fn select(app: &mut OpenCADStudio, name: &str) {
-    let _ = app.update(Message::TextStyleDialogSelect(name.to_string()));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::DialogSelect(name.to_string())));
 }
 
 fn edit(app: &mut OpenCADStudio, field: &'static str, value: &str) {
-    let _ = app.update(Message::TextStyleEdit {
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Edit {
         field,
         value: value.to_string(),
-    });
+    }));
 }
 
 /// Answer the window's "save your changes?" question.
@@ -76,14 +78,14 @@ fn lines(change: &StyleChange) -> Vec<String> {
 fn style<'a>(app: &'a OpenCADStudio, name: &str) -> &'a TextStyle {
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .text_styles
         .get(name)
         .unwrap()
 }
 
 fn text(app: &OpenCADStudio, handle: Handle) -> (f64, f64) {
-    match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+    match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
         Some(EntityType::Text(t)) => (t.height, t.width_factor),
         other => panic!("not a text: {other:?}"),
     }
@@ -131,8 +133,8 @@ fn several_properties_of_one_style() {
     select(&mut app, "Notes");
     edit(&mut app, "height", "3.5");
     edit(&mut app, "width", "0.8");
-    let _ = app.update(Message::TextStyleToggle("backward"));
-    let _ = app.update(Message::TextStyleToggle("annotative"));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Toggle("backward")));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Toggle("annotative")));
 
     let changes = pending(&app);
     let properties: Vec<Property> = changes[0].properties.iter().map(|p| p.property).collect();
@@ -165,17 +167,17 @@ fn moving_on_asks_yes_applies_and_no_drops_the_change() {
 
     // Leaving a changed style asks first and stays until answered.
     select(&mut app, "Beta");
-    assert!(matches!(app.textstyle_card, Some(Card::Modified(_))));
-    assert_eq!(app.textstyle_selected, "Alpha");
+    assert!(matches!(app.text_style_manager.textstyle_card, Some(Card::Modified(_))));
+    assert_eq!(app.text_style_manager.textstyle_selected, "Alpha");
     answer(&mut app, true);
-    assert_eq!(app.textstyle_selected, "Beta");
+    assert_eq!(app.text_style_manager.textstyle_selected, "Beta");
     assert_eq!(style(&app, "Alpha").height, 3.0);
     assert!(pending(&app).is_empty());
 
     edit(&mut app, "height", "4");
     select(&mut app, "Gamma");
     answer(&mut app, false);
-    assert_eq!(app.textstyle_selected, "Gamma");
+    assert_eq!(app.text_style_manager.textstyle_selected, "Gamma");
     assert_eq!(style(&app, "Beta").height, 2.5);
     assert!(pending(&app).is_empty());
 }
@@ -187,7 +189,7 @@ fn a_changed_style_keeps_the_window_usable() {
     select(&mut app, "Notes");
     edit(&mut app, "height", "3.5");
     edit(&mut app, "width", "0.8");
-    let _ = app.update(Message::TextStyleToggle("backward"));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Toggle("backward")));
     assert_eq!(pending(&app).len(), 1);
 
     for (width, height) in [(1280.0, 760.0), (1280.0, 520.0), (780.0, 600.0)] {
@@ -221,8 +223,8 @@ fn reverting_a_value_drops_the_style_from_the_summary() {
     edit(&mut app, "height", "2.5");
     assert!(pending(&app).is_empty());
     select(&mut app, "Spare");
-    assert!(app.textstyle_card.is_none());
-    assert_eq!(app.textstyle_selected, "Spare");
+    assert!(app.text_style_manager.textstyle_card.is_none());
+    assert_eq!(app.text_style_manager.textstyle_selected, "Spare");
 }
 
 #[test]
@@ -243,7 +245,7 @@ fn texts_that_follow_and_texts_with_their_own_value() {
              3 texts with their own value keep them."
         ]
     );
-    let _ = app.update(Message::TextStyleApply);
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Apply));
     assert_eq!(text(&app, follows).1, 1.0);
     assert_eq!(text(&app, own).1, 0.7);
 }
@@ -259,18 +261,18 @@ fn changes_to_several_styles_apply_and_undo_in_one_step() {
     select(&mut app, "Titles");
     answer(&mut app, true);
     edit(&mut app, "width", "0.8");
-    let _ = app.update(Message::TextStyleApply);
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Apply));
     app.close_active_modal();
     assert_eq!(text(&app, note), (2.5, 1.0));
     assert_eq!(text(&app, title), (2.5, 1.0));
     assert_eq!(style(&app, "Notes").height, 3.5);
     assert_eq!(style(&app, "Titles").width_factor, 0.8);
 
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(style(&app, "Notes").height, 2.5);
     assert_eq!(style(&app, "Titles").width_factor, 1.0);
 
-    let _ = app.update(Message::Redo);
+    let _ = app.update(Message::History(HistoryMsg::Redo));
     assert_eq!(style(&app, "Notes").height, 3.5);
     assert_eq!(style(&app, "Titles").width_factor, 0.8);
 }
@@ -303,7 +305,7 @@ fn apply_without_a_change_changes_nothing() {
     stored.oblique_angle = 0.1;
     *app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .text_styles
         .get_mut("Notes")
         .unwrap() = stored.clone();
@@ -317,7 +319,7 @@ fn apply_without_a_change_changes_nothing() {
     assert!(ui.find("Apply will change".to_string()).is_err());
     drop(ui);
 
-    let _ = app.update(Message::TextStyleApply);
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Apply));
     assert_eq!(style(&app, "Notes"), &stored);
     assert_eq!(text(&app, handle), (2.5, 0.123456789));
     assert!(!app.tabs[app.active_tab].dirty);

@@ -139,7 +139,9 @@ fn heap_breakdown(wires: &[WireModel]) -> Vec<(&'static str, usize)> {
     let mut taper = 0;
     for wire in wires {
         let elem = |n: usize, bytes: usize| n * bytes;
-        points += elem(wire.points.capacity(), v3);
+        // WirePoints has no public capacity (owned Vec cap or shared range
+        // is private); count the resident slice length instead.
+        points += elem(wire.points.len(), v3);
         points_low += wire.points_low.allocated_bytes();
         tris += elem(
             wire.fill_tris.capacity() + wire.fill_tris_low.capacity(),
@@ -153,14 +155,16 @@ fn heap_breakdown(wires: &[WireModel]) -> Vec<(&'static str, usize)> {
             wire.text_verts.capacity(),
             wire.text_verts.first().map_or(0, std::mem::size_of_val),
         );
-        snap += elem(
-            wire.snap_pts.capacity(),
-            wire.snap_pts.first().map_or(0, std::mem::size_of_val),
-        );
-        tangents += elem(
-            wire.tangent_geoms.capacity(),
-            wire.tangent_geoms.first().map_or(0, std::mem::size_of_val),
-        );
+        if let Some(extras) = wire.extras.as_deref() {
+            snap += elem(
+                extras.snap_pts.capacity(),
+                extras.snap_pts.first().map_or(0, std::mem::size_of_val),
+            );
+            tangents += elem(
+                extras.tangent_geoms.capacity(),
+                extras.tangent_geoms.first().map_or(0, std::mem::size_of_val),
+            );
+        }
         keys += elem(
             wire.key_vertices.capacity(),
             std::mem::size_of::<[f64; 3]>(),
@@ -184,11 +188,11 @@ fn heap_breakdown(wires: &[WireModel]) -> Vec<(&'static str, usize)> {
 fn main() {
     let before_build = live();
     let mut scene = build_scene();
-    let cam = scene.camera.borrow().clone();
+    let cam = scene.view_state.camera.borrow().clone();
     let wires = scene.model_tile_wires_arc(0, &cam, 1.0, 1.0);
     let resident = live() - before_build;
     let wire_count = wires.len();
-    let expected = sink(&wires);
+    let expected = sink(&wires.wires);
     drop(wires);
 
     let mut clone_bytes = Vec::with_capacity(SAMPLES);
@@ -197,7 +201,7 @@ fn main() {
         let wires = scene.model_tile_wires_arc(0, &cam, 1.0, 1.0);
         let before = live();
         let started = Instant::now();
-        let ghost = black_box(wires.as_ref().clone());
+        let ghost = black_box(wires.wires.as_ref().clone());
         let elapsed = started.elapsed().as_secs_f64() * 1e6;
         let bytes = live() - before;
         assert_eq!(sink(&ghost), expected, "the ghost copy is the same drawing");
@@ -218,7 +222,7 @@ fn main() {
         (wire_count * std::mem::size_of::<WireModel>()) as f64 / (1024.0 * 1024.0),
     );
     let wires = scene.model_tile_wires_arc(0, &cam, 1.0, 1.0);
-    for (field, bytes) in heap_breakdown(&wires) {
+    for (field, bytes) in heap_breakdown(&wires.wires) {
         println!("  {field:<17} {:.3} MB", bytes as f64 / (1024.0 * 1024.0));
     }
     drop(wires);

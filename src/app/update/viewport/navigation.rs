@@ -12,7 +12,7 @@ impl OpenCADStudio {
         vw: f32,
         vh: f32,
     ) -> Option<crate::ui::overlay::UcsIconHit> {
-        if !self.show_ucs_icon
+        if !self.prefs.show_ucs_icon
             || self.tabs[i].active_cmd.is_some()
             || self.tabs[i].active_block_edit_session().is_some()
         {
@@ -24,9 +24,9 @@ impl OpenCADStudio {
         // own camera, else the active model tile. Bare paper space shows none.
         let (cam, bounds) = if let Some((c, full)) = tab.scene.viewport_edit_frame((vw, vh)) {
             (c, full)
-        } else if tab.scene.current_layout == "Model" {
+        } else if tab.scene.session.current_layout == "Model" {
             (
-                tab.scene.camera.borrow().clone(),
+                tab.scene.view_state.camera.borrow().clone(),
                 tab.scene.active_model_tile_bounds(vw, vh),
             )
         } else {
@@ -35,7 +35,7 @@ impl OpenCADStudio {
         // Mirror the draw: anchor at the projected origin only when ORigin mode
         // is on AND the origin is on-screen; otherwise `None` parks it in the
         // corner — still selectable/draggable there.
-        let os = if self.ucs_icon_at_origin {
+        let os = if self.prefs.ucs_icon_at_origin {
             cam.project(tab.ucs_origin_world(), bounds)
                 .map(|q| Point::new(bounds.x + q.x, bounds.y + q.y))
         } else {
@@ -72,7 +72,7 @@ impl OpenCADStudio {
             height: tile_b.height,
         };
         let (view_rot, eye, px) = {
-            let cam = self.tabs[i].scene.camera.borrow();
+            let cam = self.tabs[i].scene.view_state.camera.borrow();
             (
                 cam.view_proj_rte(bounds),
                 cam.eye(),
@@ -84,14 +84,19 @@ impl OpenCADStudio {
         // Perpendicular and tangent measure from `from`, else the running
         // command's last point; the live cursor's base point is restored.
         let live_from = self.snapper.from_point;
-        self.snapper.from_point = from.or(self.last_point);
+        self.snapper.from_point = from.or(self.point_input.last_point);
         let (go, gr) = self.drafting_grid_basis(i);
         let hit = match wires {
             Some(wires) => self
                 .snapper
                 .snap(raw, p, wires, view_rot, eye, bounds, go, gr, None),
             None => {
-                let all_wires = self.tabs[i].scene.hit_test_wires();
+                let scene = &self.tabs[i].scene;
+                let all_wires = if bounds.contains(p) {
+                    scene.hit_test_wires()
+                } else {
+                    scene.whole_hit_test_wires()
+                };
                 let candidates = self.tabs[i].scene.interaction_candidates_near(
                     all_wires,
                     raw,
@@ -144,7 +149,7 @@ impl OpenCADStudio {
             match &edit_cam {
                 Some(cam) => pick(cam),
                 None => {
-                    let paper = pick(&self.tabs[i].scene.camera.borrow());
+                    let paper = pick(&self.tabs[i].scene.view_state.camera.borrow());
                     self.tabs[i].scene.paper_to_model(paper)
                 }
             }
@@ -155,7 +160,8 @@ impl OpenCADStudio {
         // Object/grid snap, same path as an entity grip or command drag: the
         // dragged UCS point sticks to endpoints/midpoints/grid under the cursor,
         // and the snap marker is published via `snap_result`.
-        let (dgx, dgy, dadaptive) = (self.grid_spacing_x, self.grid_spacing_y, self.grid_adaptive);
+        let [dgx, dgy] = self.drafting_settings.spacing.grid.map(|step| step as f32);
+        let dadaptive = self.prefs.grid_adaptive;
         let dvisible_step = |distance: f32, fov_y: f32| {
             let (sx, sy) = crate::ui::overlay::compute_grid_steps(
                 dgx, dgy, distance, fov_y, bounds, dadaptive,
@@ -169,7 +175,7 @@ impl OpenCADStudio {
                 dvisible_step(cam.distance, cam.fov_y),
             ),
             None => {
-                let cam = self.tabs[i].scene.camera.borrow();
+                let cam = self.tabs[i].scene.view_state.camera.borrow();
                 (
                     cam.view_proj_rte(bounds),
                     cam.eye(),
@@ -177,7 +183,7 @@ impl OpenCADStudio {
                 )
             }
         };
-        let all_wires = if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.active_viewport)
+        let all_wires = if let (Some(_), Some(h)) = (&edit_cam, self.tabs[i].scene.session.active_viewport)
         {
             self.tabs[i]
                 .scene
@@ -268,7 +274,7 @@ impl OpenCADStudio {
             }
         }
         self.tabs[i].sync_ucs_to_scene();
-        self.tabs[i].scene.camera_generation += 1;
+        self.tabs[i].scene.epochs.camera_generation += 1;
     }
 
     /// Commit the live UCS to its owning space. Model/viewport panes persist
@@ -297,10 +303,10 @@ impl OpenCADStudio {
                     // contents jump on screen.
                     self.tabs[i]
                         .scene
-                        .camera
+                        .view_state.camera
                         .borrow_mut()
                         .apply_rigid_transform(&local_from_old);
-                    self.tabs[i].scene.camera_generation += 1;
+                    self.tabs[i].scene.epochs.camera_generation += 1;
                     self.tabs[i].dirty = true;
                 }
             }
@@ -308,7 +314,7 @@ impl OpenCADStudio {
             // Blocks do not own a saved UCS. The chosen frame has now become
             // their identity coordinates.
             self.tabs[i].active_ucs = None;
-            let editor_camera = self.tabs[i].scene.camera.borrow().clone();
+            let editor_camera = self.tabs[i].scene.view_state.camera.borrow().clone();
             if let Some(session) = self.tabs[i].block_edits.get_mut(session_index) {
                 session.editor_ucs = None;
                 session.editor_camera = editor_camera;
@@ -317,9 +323,9 @@ impl OpenCADStudio {
             return;
         }
 
-        let persisted = if let Some(handle) = self.tabs[i].scene.active_viewport {
+        let persisted = if let Some(handle) = self.tabs[i].scene.session.active_viewport {
             self.tabs[i].ucs_from_viewport(handle)
-        } else if self.tabs[i].scene.current_layout == "Model" {
+        } else if self.tabs[i].scene.session.current_layout == "Model" {
             self.tabs[i].model_ucs_from_header()
         } else {
             None
@@ -356,7 +362,9 @@ impl OpenCADStudio {
     pub(in crate::app) fn focus_model_pane(&mut self, idx: usize) {
         let i = self.active_tab;
         if self.tabs[i].scene.set_active_model_tile(idx) {
-            self.tabs[i].scene.camera_generation += 1;
+            self.snap_ui.snap_dwell = None;
+            self.tabs[i].snap_result = None;
+            self.tabs[i].scene.epochs.camera_generation += 1;
             self.sync_render_mode_to_active_tile(i);
             self.adopt_view_display(i);
         }

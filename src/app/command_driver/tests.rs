@@ -2,7 +2,12 @@
 #[path = "trim_hatch_tests.rs"]
 mod trim_hatch_tests;
 
+#[cfg(test)]
+#[path = "unsuitable_pick_tests.rs"]
+mod unsuitable_pick_tests;
+
 use super::*;
+use crate::ui::window::block_definition::BlockDefMsg;
 
 /// All command-line history text joined by newlines. Kept at module scope so
 /// the behaviour suites below do not each carry a copy.
@@ -35,7 +40,7 @@ mod command_replacement_tests {
             )));
         let owner = app.tabs[tab]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .unwrap()
             .common()
@@ -50,7 +55,7 @@ mod command_replacement_tests {
             ))],
         );
         assert_eq!(kept, vec![handle]);
-        let edited = app.tabs[tab].scene.document.get_entity(handle).unwrap();
+        let edited = app.tabs[tab].scene.session.document.get_entity(handle).unwrap();
         assert_eq!(edited.common().owner_handle, owner);
         assert!(matches!(edited, document::EntityType::Line(line) if line.end.x == 3.0));
 
@@ -63,7 +68,7 @@ mod command_replacement_tests {
         );
         assert_eq!(allocated.len(), 1);
         assert_ne!(allocated[0], handle);
-        assert!(app.tabs[tab].scene.document.get_entity(handle).is_none());
+        assert!(app.tabs[tab].scene.session.document.get_entity(handle).is_none());
     }
 
     #[test]
@@ -78,23 +83,23 @@ mod command_replacement_tests {
                 Vector3::new(1.0, 0.0, 0.0),
             )));
         let expected = {
-            let entity = app.tabs[tab].scene.document.get_entity_mut(handle).unwrap();
+            let entity = app.tabs[tab].scene.session.document.get_entity_mut(handle).unwrap();
             entity.common_mut().layer = "LIVE".to_string();
             entity.common_mut().invisible = true;
             entity.common_mut().linetype_scale = 2.5;
             entity.common().clone()
         };
 
-        let _ = app.apply_cmd_result(CmdResult::UpdateLiveEntity {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::UpdateLiveEntity {
             handle,
             entity: document::EntityType::Line(Line::from_points(
                 Vector3::ZERO,
                 Vector3::new(4.0, 0.0, 0.0),
             )),
             finish: false,
-        });
+        }));
 
-        let updated = app.tabs[tab].scene.document.get_entity(handle).unwrap();
+        let updated = app.tabs[tab].scene.session.document.get_entity(handle).unwrap();
         assert_eq!(updated.common().handle, expected.handle);
         assert_eq!(updated.common().owner_handle, expected.owner_handle);
         assert_eq!(updated.common().layer, expected.layer);
@@ -109,6 +114,12 @@ mod trim_extend_history_tests;
 
 #[cfg(test)]
 mod parametric_constraint_undo_tests;
+
+#[cfg(test)]
+mod offset_appearance_tests;
+
+#[cfg(test)]
+mod last_object_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod delobj_tests {
@@ -131,20 +142,20 @@ mod delobj_tests {
                     Vector3::new(0.0, 0.0, 0.0),
                     Vector3::new(0.0, 0.0, 5.0),
                 )));
-        app.delete_objects = value;
+        app.prefs.delete_objects = value;
 
-        let _ = app.apply_cmd_result(CmdResult::SweepEntities {
+        let _ = app.apply_cmd_result(CmdResult::Edit(DocumentEdit::SweepEntities {
             handles: vec![profile],
             path_handle: path,
             mode,
             options: crate::command::SweepOptions::default(),
             color: [1.0; 4],
             expressions: [None, None],
-        });
+        }));
 
         let created = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .any(|entity| match mode {
                 crate::command::ExtrudeMode::Solid => {
@@ -156,8 +167,8 @@ mod delobj_tests {
             });
         assert!(created, "SWEEP must produce the requested result");
         (
-            app.tabs[i].scene.document.get_entity(profile).is_some(),
-            app.tabs[i].scene.document.get_entity(path).is_some(),
+            app.tabs[i].scene.session.document.get_entity(profile).is_some(),
+            app.tabs[i].scene.session.document.get_entity(path).is_some(),
         )
     }
 
@@ -172,9 +183,8 @@ mod delobj_tests {
         }
         // A swept surface is associative by default (SURFACEASSOCIATIVITY 1)
         // and keeps the profile and path it follows, whatever DELOBJ says;
-        // DELOBJ reaches surfaces only with associativity off, a profile-wide
-        // switch this parallel test leaves alone.
-        assert!(crate::scene::model::sweep_model::surface_associativity());
+        // DELOBJ reaches surfaces only with associativity off.
+        assert!(OpenCADStudio::new_for_test().prefs.surface_associativity);
         for value in [2, 3] {
             assert_eq!(
                 sweep_source_presence(value, crate::command::ExtrudeMode::Surface),
@@ -196,6 +206,9 @@ mod bedit_characterization_tests;
 
 #[cfg(test)]
 mod block_base_point_tests;
+
+#[cfg(test)]
+mod annotative_insert_tests;
 
 #[cfg(test)]
 mod sweep_path_end_tests;
@@ -252,7 +265,7 @@ mod selection_history_tests {
             app.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|c| c.is_selection_gathering()),
+                .is_some_and(|c| c.selection_gathering().map_or(false, |cap| cap.is_selection_gathering())),
             "SELECT must gather objects"
         );
         pick(&mut app, h[1]);
@@ -271,7 +284,7 @@ mod selection_history_tests {
         // Objects already selected are taken at once.
         let _ = app.run_command_line("SELECT");
         assert!(app.tabs[i].active_cmd.is_none());
-        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.session.deselect_all();
         app.tabs[i].scene.select_entity(h[1], false);
         assert_eq!(selected(&app), vec![h[1]]);
 
@@ -303,7 +316,7 @@ mod dash_layer_properties_tests {
     fn layer(app: &OpenCADStudio) -> &document::tables::Layer {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .layers
             .get("WALLS")
             .expect("WALLS layer")
@@ -316,7 +329,7 @@ mod dash_layer_properties_tests {
         let _ = app.run_command_line(r#"-LAYER NEW "Power Cables""#);
         let _ = app.run_command_line(r#"-LAYER D "outer walls" WALLS"#);
         let _ = app.run_command_line(r#"-LAYER R WALLS "Main Walls""#);
-        let layers = &app.tabs[app.active_tab].scene.document.layers;
+        let layers = &app.tabs[app.active_tab].scene.session.document.layers;
         assert!(layers.get("Power Cables").is_some());
         assert!(layers.get("WALLS").is_none());
         assert_eq!(layers.get("Main Walls").expect("renamed").description, "outer walls");
@@ -388,9 +401,9 @@ mod mission_m100_tests {
     }
 
     fn style(app: &OpenCADStudio, name: &str) -> document::objects::MultiLeaderStyle {
-        app.tabs[app.active_tab]
+        *(app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|object| match object {
@@ -401,11 +414,11 @@ mod mission_m100_tests {
                 }
                 _ => None,
             })
-            .expect("style")
+            .expect("style"))
     }
 
     fn leader(app: &OpenCADStudio, handle: document::Handle) -> document::entities::MultiLeader {
-        match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+        match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
             Some(document::EntityType::MultiLeader(leader)) => (**leader).clone(),
             _ => panic!("multileader missing"),
         }
@@ -424,7 +437,7 @@ mod mission_m100_tests {
         let arrow = created.arrowhead_handle.expect("closed arrow block");
         let arrow_name = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .block_records
             .iter()
             .find(|record| record.handle == arrow)
@@ -519,7 +532,7 @@ mod polygon_flow_tests {
         let i = app.active_tab;
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::LwPolyline(polyline) => Some(
@@ -599,9 +612,9 @@ mod measuregeom_quick_tests {
         let mut command = crate::modules::draw::inquiry::measuregeom::MeasureGeomCommand::new();
         let _ = command.on_text_input("Q");
         let cursor = DVec3::new(3.0, 1.0, 0.0);
-        let wires = command.object_pick_hover_previews(scene, cursor);
+        let wires = command.object_point_pick().map_or(vec![], |c| c.object_pick_hover_previews(scene, cursor));
         let plain = |s: String| s.replace(['\u{2068}', '\u{2069}'], "");
-        let readout = plain(command.measurement_readout(cursor).expect("readout"));
+        let readout = plain(command.live_readout().and_then(|c| c.measurement_readout(cursor)).expect("readout"));
         assert!(readout.contains("Length = 10"), "{readout}");
         assert!(readout.contains("Length = 4"), "{readout}");
         assert!(wires.len() >= 4);
@@ -620,6 +633,7 @@ mod measuregeom_quick_tests {
 /// cursor; Enter picks the highlighted one. Ctrl+9 hides the command line.
 #[cfg(test)]
 mod dynamic_options_tests {
+    use crate::ui::window::shortcuts::ShortcutMsg;
     use crate::app::{ArrowKey, Message, OpenCADStudio};
 
     fn down() -> Message {
@@ -634,12 +648,12 @@ mod dynamic_options_tests {
     fn down_lists_the_options_and_enter_picks_one() {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
-        app.dyn_input = true;
+        app.prefs.dyn_input = true;
         let _ = app.run_command_line("CIRCLE");
         let _ = app.update(down());
         assert!(app.context_menu_open(), "Down opens the options");
         // CIRCLE's first option is 3P; Enter picks it.
-        let _ = app.update(Message::CommandFinalize);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Finalize));
         assert!(!app.context_menu_open());
         let prompt = app.tabs[app.active_tab]
             .active_cmd
@@ -653,7 +667,7 @@ mod dynamic_options_tests {
     fn down_without_dynamic_input_or_options_does_nothing() {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
-        app.dyn_input = false;
+        app.prefs.dyn_input = false;
         let _ = app.run_command_line("CIRCLE");
         let _ = app.update(down());
         assert!(!app.context_menu_open());
@@ -669,10 +683,10 @@ mod dynamic_options_tests {
             "CTRL+9"
         }
         .to_string();
-        let _ = app.update(Message::ShortcutPressed(key.clone()));
-        assert!(app.command_line_hidden);
-        let _ = app.update(Message::ShortcutPressed(key));
-        assert!(!app.command_line_hidden);
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed(key.clone())));
+        assert!(app.prefs.command_line_hidden);
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed(key)));
+        assert!(!app.prefs.command_line_hidden);
     }
 }
 
@@ -686,15 +700,15 @@ mod undo_view_tests {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
-        let made_at = app.tabs[i].scene.camera.borrow().target;
+        let made_at = app.tabs[i].scene.view_state.camera.borrow().target;
         let _ = app.run_command_line("LINE 0,0 10,0 ");
         // Look somewhere far away.
-        app.tabs[i].scene.camera.borrow_mut().target = glam::DVec3::new(1.0e6, 1.0e6, 0.0);
-        let _ = app.update(Message::Undo);
-        assert!(app.tabs[i].scene.camera.borrow().target.distance(made_at) < 1e-9);
-        app.tabs[i].scene.camera.borrow_mut().target = glam::DVec3::new(-5.0e5, 0.0, 0.0);
-        let _ = app.update(Message::Redo);
-        assert!(app.tabs[i].scene.camera.borrow().target.distance(made_at) < 1e-9);
+        app.tabs[i].scene.view_state.camera.borrow_mut().target = glam::DVec3::new(1.0e6, 1.0e6, 0.0);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
+        assert!(app.tabs[i].scene.view_state.camera.borrow().target.distance(made_at) < 1e-9);
+        app.tabs[i].scene.view_state.camera.borrow_mut().target = glam::DVec3::new(-5.0e5, 0.0, 0.0);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Redo));
+        assert!(app.tabs[i].scene.view_state.camera.borrow().target.distance(made_at) < 1e-9);
     }
 }
 
@@ -702,6 +716,7 @@ mod undo_view_tests {
 /// every row of the idle shortcut menu has a letter.
 #[cfg(test)]
 mod menu_keyboard_tests {
+    use crate::ui::window::shortcuts::ShortcutMsg;
     use crate::app::{Message, OpenCADStudio};
     use crate::ui::popup::context_menu::{MenuAction, MenuRow};
 
@@ -709,8 +724,8 @@ mod menu_keyboard_tests {
     fn alt_letter_opens_the_menu_bar_menu() {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
-        app.show_menu_bar = true;
-        let _ = app.update(Message::ShortcutPressed("ALT+F".into()));
+        app.prefs.show_menu_bar = true;
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ALT+F".into())));
         assert!(app.context_menu_open());
         let menu = app.current_context_menu();
         let rows = menu.selectable();
@@ -719,7 +734,7 @@ mod menu_keyboard_tests {
         assert!(rows.iter().any(|row| row.action == MenuAction::MenuLine("NEW".into())
             || matches!(&row.action, MenuAction::MenuLine(line) if line.starts_with("NEW") || line.starts_with("QNEW"))));
         let _ = app.close_context_menu();
-        assert!(app.menu_bar_popup.is_none());
+        assert!(app.menus.menu_bar_popup.is_none());
     }
 
     #[test]
@@ -759,7 +774,7 @@ mod array_zoom_extents_tests {
         let i = app.active_tab;
         let rectangle = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .last()
             .map(|entity| entity.common().handle)
@@ -778,7 +793,7 @@ mod array_zoom_extents_tests {
         app.tabs[i].scene.fit_all();
         let (min, max) = app.tabs[i]
             .scene
-            .camera
+            .view_state.camera
             .borrow()
             .fitted_model_bounds()
             .expect("zoom extents fitted the drawing");
@@ -832,7 +847,7 @@ mod text_mask_tests {
 
         let wipeout = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::Wipeout(wipeout) => Some(wipeout.clone()),
@@ -868,7 +883,7 @@ mod change_properties_tests {
     fn color_of(app: &OpenCADStudio, handle: document::Handle) -> Color {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .expect("the object stays")
             .common()
@@ -909,9 +924,9 @@ mod table_style_tests {
     use document::objects::ObjectType;
 
     fn style(app: &OpenCADStudio, name: &str) -> document::objects::TableStyle {
-        app.tabs[app.active_tab]
+        *(app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|object| match object {
@@ -920,7 +935,35 @@ mod table_style_tests {
                 }
                 _ => None,
             })
-            .expect("the style exists")
+            .expect("the style exists"))
+    }
+
+    /// A style read from a DXF file keeps the groups it was read with, and
+    /// the writer repeats them for as long as the style holds them.
+    #[test]
+    fn tablestyle_set_on_a_style_read_from_dxf_survives_a_dxf_save() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let file = |name: &str| dir.path().join(name).to_string_lossy().to_string();
+        let save = |app: &mut OpenCADStudio, path: &str| {
+            let saved = app.automation_op(&serde_json::json!({"op":"save","path":path}).to_string());
+            assert_eq!(saved["ok"], true, "the save reported success: {saved}");
+        };
+        let open = |path: &str| {
+            let mut app = OpenCADStudio::new_for_test();
+            let opened = app.automation_op(&serde_json::json!({"op":"open","path":path}).to_string());
+            assert_eq!(opened["ok"], true, "the open reported success: {opened}");
+            app
+        };
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        save(&mut app, &file("first.dxf"));
+
+        let mut app = open(&file("first.dxf"));
+        let _ = app.run_command_line("TABLESTYLE SET Standard HMARGIN 0.25");
+        assert_eq!(style(&app, "Standard").horizontal_margin, 0.25);
+        save(&mut app, &file("second.dxf"));
+
+        assert_eq!(style(&open(&file("second.dxf")), "Standard").horizontal_margin, 0.25);
     }
 
     /// TABLESTYLE could create a style and make it current but every style it
@@ -949,7 +992,7 @@ mod table_style_tests {
         // Without a property, SET still picks the style new tables take.
         let _ = app.run_command_line("TABLESTYLE SET LEDGER");
         assert_eq!(
-            app.tabs[i].scene.document.header.current_table_style_name,
+            app.tabs[i].scene.session.document.header.current_table_style_name,
             "LEDGER"
         );
     }
@@ -963,7 +1006,7 @@ mod layer_command_tests {
     fn layer_color(app: &OpenCADStudio, name: &str) -> Color {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .layers
             .get(name)
             .map(|layer| layer.color)
@@ -998,6 +1041,7 @@ mod layer_command_tests {
 #[cfg(test)]
 mod layer_tool_tests {
     use crate::app::OpenCADStudio;
+    use crate::command::StepInput;
     use document::entities::Line;
     use document::types::Vector3;
 
@@ -1015,19 +1059,69 @@ mod layer_tool_tests {
     fn layer(app: &OpenCADStudio, name: &str) -> document::tables::Layer {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .layers
             .get(name)
             .cloned()
             .expect("the layer exists")
     }
 
-    /// LAYOFF and LAYFRZ pick the layers of the selection; the layer new
-    /// objects are drawn on has to survive, exactly as `-LAYER OFF` and
-    /// `-LAYER FREEZE` refuse the current layer. The plain commands used to
-    /// hide it like any other, leaving no visible layer for the next line.
     #[test]
-    fn layer_tools_leave_the_current_layer_alone() {
+    fn layoff_instant_closes_each_layer_and_keeps_picking() {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let _ = app.run_command_line("-LAYER NEW WALLS");
+        let _ = app.run_command_line("-LAYER NEW DIMS");
+        let walls = draw_on(&mut app, "WALLS", 0.0);
+        let dims = draw_on(&mut app, "DIMS", 5.0);
+        let i = app.active_tab;
+
+        let _ = app.run_command_line("LAYOFF");
+        assert!(!app.prefs.layoff_instant);
+        let _ = app.feed_command(StepInput::Text("MODE".to_string()));
+        let _ = app.feed_command(StepInput::Text("INSTANT".to_string()));
+        assert!(app.prefs.layoff_instant);
+        assert!(app.tabs[i].active_cmd.as_ref().unwrap().needs_entity_pick());
+
+        let _ = app.feed_command(StepInput::EntityPick(walls, glam::DVec3::ZERO));
+        assert!(layer(&app, "WALLS").flags.off);
+        assert!(!layer(&app, "DIMS").flags.off);
+        let _ = app.feed_command(StepInput::EntityPick(walls, glam::DVec3::ZERO));
+        let _ = app.feed_command(StepInput::EntityPick(dims, glam::DVec3::ZERO));
+        assert!(layer(&app, "DIMS").flags.off);
+        assert!(app.tabs[i].active_cmd.is_some());
+
+        let _ = app.feed_command(StepInput::Text("U".to_string()));
+        assert!(layer(&app, "WALLS").flags.off);
+        assert!(!layer(&app, "DIMS").flags.off);
+        let _ = app.feed_command(StepInput::EntityPick(dims, glam::DVec3::ZERO));
+        assert!(layer(&app, "DIMS").flags.off);
+        let _ = app.feed_command(StepInput::Enter);
+        assert!(app.tabs[i].active_cmd.is_none());
+
+        let _ = app.run_command_line("LAYOFF");
+        assert!(app.tabs[i].active_cmd.as_ref().unwrap().needs_entity_pick());
+        let _ = app.feed_command(StepInput::Text("MODE".to_string()));
+        let _ = app.feed_command(StepInput::Text("BATCH".to_string()));
+        assert!(!app.prefs.layoff_instant);
+        assert!(app.tabs[i].active_cmd.as_ref().unwrap().selection_gathering().is_some());
+        let _ = app.feed_command(StepInput::Escape);
+        let _ = app.run_command_line("-LAYER ON WALLS");
+        let _ = app.run_command_line("-LAYER ON DIMS");
+        let _ = app.run_command_line("LAYOFF");
+        let _ = app.feed_command(StepInput::SelectionComplete(vec![walls, dims]));
+        assert!(!layer(&app, "WALLS").flags.off);
+        assert!(!layer(&app, "DIMS").flags.off);
+        let _ = app.feed_command(StepInput::Enter);
+        assert!(layer(&app, "WALLS").flags.off);
+        assert!(layer(&app, "DIMS").flags.off);
+    }
+
+    /// LAYOFF and LAYFRZ pick the layers of the selection. The current layer
+    /// cannot be frozen, as `-LAYER FREEZE` refuses it; it can be turned off,
+    /// as `-LAYER OFF` and the layer manager allow, with a warning.
+    #[test]
+    fn layer_tools_freeze_spares_the_current_layer_off_does_not() {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let _ = app.run_command_line("-LAYER NEW WALLS");
@@ -1052,17 +1146,17 @@ mod layer_tool_tests {
         app.tabs[i].scene.select_entities(&[current, other]);
         let _ = app.run_command_line("LAYOFF");
         assert!(
-            !layer(&app, "WALLS").flags.off,
-            "the current layer must stay on"
+            layer(&app, "WALLS").flags.off,
+            "the current layer turns off too"
         );
         assert!(layer(&app, "DIMS").flags.off, "the picked layer still turns off");
 
-        // The one-at-a-time pick path refuses the same layer.
-        let _ = app.run_command_line("-LAYER ON DIMS");
+        // The one-at-a-time pick path turns it off the same way.
+        let _ = app.run_command_line("-LAYER ON WALLS");
         app.set_layer_on_from_command(i, "WALLS", false);
         assert!(
-            !layer(&app, "WALLS").flags.off,
-            "a pick on the current layer must leave it on"
+            layer(&app, "WALLS").flags.off,
+            "a pick on the current layer turns it off"
         );
     }
 }
@@ -1108,11 +1202,11 @@ mod attedit_one_at_a_time_tests {
         let _ = app.feed_script_line("");
 
         assert_eq!(
-            app.attr_editor_handle,
+            app.attribute_editor.attr_editor_handle,
             Some(beta),
             "the editor must open on the reference the block name specification names"
         );
-        assert_eq!(app.attr_editor_rows.len(), 1);
+        assert_eq!(app.attribute_editor.attr_editor_rows.len(), 1);
     }
 }
 
@@ -1134,12 +1228,12 @@ mod viewport_annotation_sync_tests {
             let i = app.active_tab;
             let scene = &mut app.tabs[i].scene;
             scene.add_layout("P1").unwrap();
-            scene.current_layout = "P1".to_string();
+            scene.session.current_layout = "P1".to_string();
             let mut viewport = Viewport::new();
             viewport.width = 200.0;
             viewport.height = 100.0;
             let handle = scene
-                .document
+                .session.document
                 .add_entity_to_layout(EntityType::Viewport(Box::new(viewport)), "P1")
                 .unwrap();
             assert!(scene.add_scale("1:100", 1.0, 100.0));
@@ -1147,19 +1241,19 @@ mod viewport_annotation_sync_tests {
             // Clear the link the render paths see, as a drawing from an
             // older file or a bad reference would carry.
             scene
-                .document
+                .session.document
                 .set_viewport_annotation_scale(handle, document::Handle::NULL);
             assert_eq!(
-                scene.document.viewport_annotation_scale(handle),
+                scene.session.document.viewport_annotation_scale(handle),
                 Some(document::Handle::NULL)
             );
             handle
         };
 
-        let _ = app.update(crate::app::Message::SyncViewportAnnotationScale);
+        let _ = app.update(crate::app::Message::Viewport(crate::ui::messages::ViewportMsg::SyncViewportAnnotationScale));
 
         let scene = &mut app.tabs[app.active_tab].scene;
-        let stored = scene.document.viewport_annotation_scale(handle);
+        let stored = scene.session.document.viewport_annotation_scale(handle);
         let named = scene
             .scale_handle_ensuring("1:100")
             .expect("the 1:100 scale exists");
@@ -1232,7 +1326,7 @@ mod data_extraction_tests {
         );
         let tables: Vec<document::entities::Table> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Table(table) => Some((**table).clone()),
@@ -1314,7 +1408,7 @@ mod attsync_order_tests {
 
         let _ = app.run_command_line("ATTSYNC PANEL");
 
-        let document = &app.tabs[i].scene.document;
+        let document = &app.tabs[i].scene.session.document;
         let EntityType::Insert(insert) = document.get_entity(reference).expect("reference")
         else {
             panic!("not an insert");
@@ -1382,7 +1476,7 @@ mod battman_tests {
             crate::ui::window::attman_dialog::AttManMsg::Apply,
         ));
 
-        let document = &app.tabs[i].scene.document;
+        let document = &app.tabs[i].scene.session.document;
         let EntityType::Insert(insert) = document.get_entity(reference).expect("reference")
         else {
             panic!("not an insert");
@@ -1455,7 +1549,7 @@ mod hatch_panel_edit_tests {
             .add_entity(document::EntityType::Hatch(Box::new(hatch)));
         app.tabs[i].scene.refresh_fill_model(handle);
         assert_eq!(
-            app.tabs[i].scene.hatches.get(&handle).map(|m| m.name.clone()),
+            app.tabs[i].scene.models.hatches.get(&handle).map(|m| m.name.clone()),
             Some("SOLID".to_string())
         );
 
@@ -1465,7 +1559,7 @@ mod hatch_panel_edit_tests {
 
         let model = app.tabs[i]
             .scene
-            .hatches
+            .models.hatches
             .get(&handle)
             .expect("the fill model was rebuilt");
         assert_eq!(model.name, "ANSI31");
@@ -1513,7 +1607,7 @@ mod group_roundtrip_tests {
 
         let groups: Vec<String> = app.tabs[app.active_tab]
             .scene
-            .groups()
+            .session.groups()
             .map(|group| group.name.clone())
             .collect();
         assert_eq!(groups, vec!["FRAME".to_string()]);
@@ -1532,7 +1626,7 @@ mod copy_draw_order_tests {
     fn sort_entries(app: &OpenCADStudio) -> std::collections::HashMap<u64, u64> {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .filter_map(|obj| match obj {
@@ -1586,7 +1680,7 @@ mod copy_draw_order_tests {
         };
         let line_starts: Vec<(document::Handle, f64)> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|e| match e {
                 document::EntityType::Line(l) => Some((e.common().handle, l.start.x)),
@@ -1667,7 +1761,7 @@ mod dim_baseline_chain_tests {
 
         let dims: Vec<_> = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Dimension(dimension) => Some(dimension.clone()),
@@ -1709,7 +1803,7 @@ mod dim_continue_chain_tests {
 
         let dims: Vec<_> = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Dimension(dimension) => Some(dimension.clone()),
@@ -1751,7 +1845,7 @@ mod dim_inspect_window_tests {
         let i = app.active_tab;
         let dim = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::Dimension(_) => Some(entity.common().handle),
@@ -1763,7 +1857,7 @@ mod dim_inspect_window_tests {
         let _ = app.run_command_line("DIMINSPECT");
 
         assert!(
-            app.dim_inspect_dialog.is_some(),
+            app.dialogs.dim_inspect_dialog.is_some(),
             "the window opened on the selected dimension"
         );
 
@@ -1775,20 +1869,20 @@ mod dim_inspect_window_tests {
 
         let entity = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(dim)
             .expect("the dimension survived");
         let inspection = crate::entities::dim_inspect::read(&entity.common().extended_data)
             .expect("the inspection was written");
         assert_eq!(inspection.label.as_deref(), Some("QCS"));
         assert_eq!(inspection.rate.as_deref(), Some("100%"));
-        assert!(app.dim_inspect_dialog.is_none(), "the window closed on Ok");
+        assert!(app.dialogs.dim_inspect_dialog.is_none(), "the window closed on Ok");
 
         // The window reads its current values back from the dimension.
         app.tabs[i].scene.select_entities(&[dim]);
         let _ = app.run_command_line("DIMINSPECT");
         let state = app
-            .dim_inspect_dialog
+            .dialogs.dim_inspect_dialog
             .as_ref()
             .expect("the window reopened");
         assert_eq!(state.label, "QCS", "the stored label is shown");
@@ -1826,7 +1920,7 @@ mod join_command_tests {
 
         let lines: Vec<_> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Line(line) => Some(line.clone()),
@@ -1880,12 +1974,12 @@ mod array_surface_tests {
             out(&app)
         );
         assert!(
-            app.tabs[i].scene.document.get_entity(line).is_none(),
+            app.tabs[i].scene.session.document.get_entity(line).is_none(),
             "the source line is consumed by the array"
         );
         let inserts = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|entity| matches!(entity, document::EntityType::Insert(_)))
             .count();
@@ -1926,7 +2020,7 @@ mod scale_rotate_copy_tests {
 
         let lengths: Vec<f64> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Line(line) => {
@@ -1963,7 +2057,7 @@ mod scale_rotate_copy_tests {
 
         let horizontal = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Line(line) => Some(line.clone()),
@@ -1973,7 +2067,7 @@ mod scale_rotate_copy_tests {
             .count();
         let vertical = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Line(line) => Some(line.clone()),
@@ -2016,12 +2110,12 @@ mod attedit_editor_tests {
         let _ = app.run_command_line("EATTEDIT");
 
         assert_eq!(
-            app.attr_editor_rows.len(),
+            app.attribute_editor.attr_editor_rows.len(),
             1,
             "the editor opened on the reference's one attribute"
         );
         assert_eq!(
-            app.attr_editor_rows[0].value,
+            app.attribute_editor.attr_editor_rows[0].value,
             "old",
             "the row shows the attribute's current value"
         );
@@ -2062,7 +2156,7 @@ mod count_mode_tests {
 
         assert!(out(&app).contains("3 found"), "the count announced: {}", out(&app));
         let mode = app.tabs[i].count.as_ref().expect("count mode is on");
-        assert_eq!(mode.count(&app.tabs[i].scene.document), 3, "the mode counts the picked blocks");
+        assert_eq!(mode.count(&app.tabs[i].scene.session.document), 3, "the mode counts the picked blocks");
     }
 }
 
@@ -2111,6 +2205,7 @@ mod select_by_handle_tests {
 // band over the current selection, the typed fields update its state, and
 // applying commits through the same CreateBlockWithOptions result as -BLOCK.
 mod block_definition_dialog_tests {
+    use crate::ui::window::block_definition::BlockDefMsg;
     use super::super::*;
     use crate::app::Message;
     use document::entities::Line;
@@ -2129,7 +2224,7 @@ mod block_definition_dialog_tests {
         let _ = app.run_command_line("BLOCK");
 
         let state = app
-            .block_definition
+            .block_dialogs.block_definition
             .as_ref()
             .expect("BLOCK opens the definition dialog");
         assert_eq!(
@@ -2142,21 +2237,21 @@ mod block_definition_dialog_tests {
             Some(crate::app::ModalKind::BlockDefinition)
         );
 
-        let _ = app.update(Message::BlockDefName("PANEL".into()));
-        let _ = app.update(Message::BlockDefBaseX("2".into()));
-        let _ = app.update(Message::BlockDefBaseY("3".into()));
+        let _ = app.update(Message::BlockDef(BlockDefMsg::Name("PANEL".into())));
+        let _ = app.update(Message::BlockDef(BlockDefMsg::BaseX("2".into())));
+        let _ = app.update(Message::BlockDef(BlockDefMsg::BaseY("3".into())));
 
-        let _ = app.update(Message::BlockDefApply);
+        let _ = app.update(Message::BlockDef(BlockDefMsg::Apply));
 
         assert!(
-            app.block_definition.is_none(),
+            app.block_dialogs.block_definition.is_none(),
             "applying closes the dialog"
         );
         assert_eq!(app.active_modal, None);
 
         let record = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PANEL")
             .expect("applying defines the named block");
@@ -2165,13 +2260,13 @@ mod block_definition_dialog_tests {
             "the definition holds the converted objects"
         );
         assert!(
-            app.tabs[i].scene.document.get_entity(line).is_none(),
+            app.tabs[i].scene.session.document.get_entity(line).is_none(),
             "convert mode consumes the source objects"
         );
 
         let insert = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::Insert(ins) if ins.block_name == "PANEL" => Some(ins.clone()),
@@ -2184,7 +2279,7 @@ mod block_definition_dialog_tests {
             "the reference sits at the picked base point"
         );
         assert!(
-            app.tabs[i].scene.selected.contains(&insert.common.handle),
+            app.tabs[i].scene.session.selection_set.selected.contains(&insert.common.handle),
             "the new reference is selected"
         );
     }
@@ -2238,7 +2333,7 @@ mod dash_block_command_line_tests {
 
         let record = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("GEAR")
             .expect("the command line defines the named block");
@@ -2247,12 +2342,12 @@ mod dash_block_command_line_tests {
             "the definition holds the preselected objects"
         );
         assert!(
-            app.tabs[i].scene.document.get_entity(line).is_none(),
+            app.tabs[i].scene.session.document.get_entity(line).is_none(),
             "convert mode consumes the preselected objects"
         );
         let insert = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::Insert(ins) if ins.block_name == "GEAR" => Some(ins.clone()),
@@ -2316,7 +2411,7 @@ mod dash_insert_placement_tests {
         assert!(app.command_line.last_error.is_none());
         let insert = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::Insert(ins) if ins.block_name == "GEAR" => Some(ins.clone()),
@@ -2392,7 +2487,7 @@ mod dash_insert_scale_option_tests {
         assert!(app.command_line.last_error.is_none());
         let insert = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::Insert(ins) if ins.block_name == "GEAR" => Some(ins.clone()),
@@ -2400,7 +2495,7 @@ mod dash_insert_scale_option_tests {
             })
             .expect("the option sequence places a reference");
         let base = crate::scene::render_graph::block_base_point(
-            &app.tabs[i].scene.document,
+            &app.tabs[i].scene.session.document,
             "GEAR",
         );
         let xform =
@@ -2438,7 +2533,7 @@ mod bedit_command_line_entry_tests {
         );
         let reference = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(Insert::new(
                 "VALVE",
                 Vector3::new(20.0, 0.0, 0.0),
@@ -2456,7 +2551,7 @@ mod bedit_command_line_entry_tests {
             session.br_handle,
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .get("VALVE")
                 .unwrap()
@@ -2478,7 +2573,7 @@ mod bedit_command_line_entry_tests {
         assert!(!app.block_edit_dirty(i), "BSAVE clears the dirty flag");
         let members: Vec<_> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("VALVE")
             .unwrap()
@@ -2494,7 +2589,7 @@ mod bedit_command_line_entry_tests {
         assert_eq!(app.active_modal, None);
         let members: Vec<_> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("VALVE")
             .unwrap()
@@ -2525,7 +2620,7 @@ mod dynamic_block_command_surface_tests {
     fn authored_lines(app: &OpenCADStudio, insert: document::Handle) -> Vec<(DVec3, DVec3)> {
         let document::EntityType::Insert(reference) = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .get_entity(insert)
             .unwrap()
         else {
@@ -2533,7 +2628,7 @@ mod dynamic_block_command_surface_tests {
         };
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .entities_in_block(&reference.block_name)
             .filter_map(|entity| match entity {
                 document::EntityType::Line(line) => {
@@ -2559,7 +2654,7 @@ mod dynamic_block_command_surface_tests {
         );
         let reference = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(Insert::new("SLIDER", Vector3::ZERO)))
             .unwrap();
         app.tabs[i].dirty = false;
@@ -2573,7 +2668,7 @@ mod dynamic_block_command_surface_tests {
             .br_handle;
         let member = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("SLIDER")
             .unwrap()
@@ -2581,7 +2676,7 @@ mod dynamic_block_command_surface_tests {
 
         let _ = app.run_command_line("BPARAMETER LINEAR 0,0 10,0 5,-2");
         let parameter = actions::parameters(
-            &app.tabs[i].scene.document,
+            &app.tabs[i].scene.session.document,
             definition,
             actions::Kind::Move,
         )[0]
@@ -2589,15 +2684,15 @@ mod dynamic_block_command_surface_tests {
 
         let _ = app.dispatch_command("BACTION MOVE");
         let _ = app.update(Message::CommandInput(parameter.name.clone()));
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
         let _ = app.feed_command(StepInput::SelectionComplete(vec![member]));
         let _ = app.feed_command(StepInput::Enter);
         let _ = app.update(Message::CommandInput("3,4".into()));
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
         assert!(app.tabs[i].active_cmd.is_none(), "the action was authored");
         assert!(app.command_line.last_error.is_none());
         assert_eq!(
-            actions::actions(&app.tabs[i].scene.document, definition).len(),
+            actions::actions(&app.tabs[i].scene.session.document, definition).len(),
             1,
             "one Move action follows the Linear parameter"
         );
@@ -2670,7 +2765,7 @@ mod unsupported_parameter_set_tests {
         );
         let reference = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(Insert::new("PANEL", Vector3::ZERO)))
             .unwrap();
         app.tabs[i].dirty = false;
@@ -2679,7 +2774,7 @@ mod unsupported_parameter_set_tests {
         let i = app.active_tab;
         assert!(app.tabs[i].active_block_edit_session().is_some());
 
-        let before = app.tabs[i].scene.document.clone();
+        let before = app.tabs[i].scene.session.document.clone();
         let history = app.tabs[i].history.undo_stack.len();
 
         let _ = app.run_command_line("BPARAMETERSET Radar Set");
@@ -2689,7 +2784,7 @@ mod unsupported_parameter_set_tests {
             Some("This Parameter Set is not supported yet."),
             "the unsupported label is refused with the advertised message"
         );
-        assert_eq!(app.tabs[i].scene.document, before, "nothing was authored");
+        assert_eq!(app.tabs[i].scene.session.document, before, "nothing was authored");
         assert_eq!(
             app.tabs[i].history.undo_stack.len(),
             history,
@@ -2731,7 +2826,7 @@ mod test_block_persistence_refusal_tests {
         );
         let reference = app.tabs[source]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(Insert::new("PANEL", Vector3::ZERO)))
             .unwrap();
         app.tabs[source].dirty = false;
@@ -2748,7 +2843,7 @@ mod test_block_persistence_refusal_tests {
         let test = app.active_tab;
         assert_ne!(test, source, "the Test Block window is a separate tab");
         assert!(app.tabs[test].block_test.is_some());
-        let before = app.tabs[test].scene.document.clone();
+        let before = app.tabs[test].scene.session.document.clone();
 
         let _ = app.run_command_line("BSAVE");
 
@@ -2758,7 +2853,7 @@ mod test_block_persistence_refusal_tests {
             "the save is refused while the Test Block window is open"
         );
         assert_eq!(
-            app.tabs[test].scene.document, before,
+            app.tabs[test].scene.session.document, before,
             "the refused save changes nothing"
         );
         assert_eq!(app.active_tab, test, "the Test Block window stays in front");
@@ -2833,6 +2928,7 @@ mod wblock_normalized_export_tests {
 // Defining a block under a name that already exists asks for confirmation;
 // only confirming replaces the definition's body.
 mod block_redefinition_dialog_tests {
+    use crate::ui::window::block_definition::BlockDefMsg;
     use super::super::*;
     use crate::app::Message;
     use document::entities::{EntityType, Line};
@@ -2853,7 +2949,7 @@ mod block_redefinition_dialog_tests {
         );
         let old = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PANEL")
             .unwrap()
@@ -2865,35 +2961,35 @@ mod block_redefinition_dialog_tests {
         app.tabs[i].scene.select_entity(replacement, true);
 
         let _ = app.run_command_line("BLOCK");
-        let _ = app.update(Message::BlockDefName("PANEL".into()));
-        let _ = app.update(Message::BlockDefApply);
+        let _ = app.update(Message::BlockDef(BlockDefMsg::Name("PANEL".into())));
+        let _ = app.update(Message::BlockDef(BlockDefMsg::Apply));
 
         assert_eq!(
-            app.block_definition.as_ref().and_then(|s| s.confirm_redefine.as_deref()),
+            app.block_dialogs.block_definition.as_ref().and_then(|s| s.confirm_redefine.as_deref()),
             Some("PANEL"),
             "the existing name asks for confirmation"
         );
-        assert!(app.block_definition.is_some(), "the dialog stays open");
+        assert!(app.block_dialogs.block_definition.is_some(), "the dialog stays open");
         assert!(
-            app.tabs[i].scene.document.get_entity(old).is_some(),
+            app.tabs[i].scene.session.document.get_entity(old).is_some(),
             "the old definition is intact while the dialog waits"
         );
 
-        let _ = app.update(Message::BlockDefConfirmRedefine(false));
+        let _ = app.update(Message::BlockDef(BlockDefMsg::ConfirmRedefine(false)));
         assert_eq!(
-            app.block_definition.as_ref().and_then(|s| s.confirm_redefine.as_deref()),
+            app.block_dialogs.block_definition.as_ref().and_then(|s| s.confirm_redefine.as_deref()),
             None,
             "declining clears the prompt"
         );
-        assert!(app.block_definition.is_some(), "declining keeps the dialog open");
-        assert!(app.tabs[i].scene.document.get_entity(old).is_some());
+        assert!(app.block_dialogs.block_definition.is_some(), "declining keeps the dialog open");
+        assert!(app.tabs[i].scene.session.document.get_entity(old).is_some());
 
-        let _ = app.update(Message::BlockDefApply);
-        let _ = app.update(Message::BlockDefConfirmRedefine(true));
+        let _ = app.update(Message::BlockDef(BlockDefMsg::Apply));
+        let _ = app.update(Message::BlockDef(BlockDefMsg::ConfirmRedefine(true)));
 
-        assert!(app.block_definition.is_none(), "confirming closes the dialog");
+        assert!(app.block_dialogs.block_definition.is_none(), "confirming closes the dialog");
         assert_eq!(app.active_modal, None);
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         assert!(
             doc.get_entity(old).is_none(),
             "the old body entity was removed: old={old:?}"
@@ -2963,7 +3059,7 @@ mod attdef_dialog_automation_tests {
             let reply = field(&mut app, value);
             assert_eq!(reply["ok"], true, "{value}: {reply}");
         }
-        let state = app.attdef_dialog.as_ref().expect("the dialog state is live");
+        let state = app.attribute_dialogs.attdef_dialog.as_ref().expect("the dialog state is live");
         assert_eq!(state.tag, "DRAWING_NO");
         assert_eq!(state.prompt, "Drawing number");
         assert_eq!(state.default, "A-101");
@@ -2973,12 +3069,12 @@ mod attdef_dialog_automation_tests {
         let mut ok_req = serde_json::json!({"op":"action","name":"dialog_ok"});
         let applied = apply_control_request(&mut app, &mut ok_req);
         assert_ne!(applied["code"], "no_dialog", "{applied}");
-        assert!(app.attdef_dialog.is_none(), "Ok closes the dialog state");
+        assert!(app.attribute_dialogs.attdef_dialog.is_none(), "Ok closes the dialog state");
         assert_ne!(app.active_modal, Some(crate::app::ModalKind::AttDef));
 
         let definition = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 EntityType::AttributeDefinition(def) => Some(def.clone()),
@@ -3065,7 +3161,7 @@ mod attsync_prompt_flow_tests {
         assert!(app.command_line.last_error.is_none());
         let document::EntityType::Insert(updated) = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(reference)
             .unwrap()
         else {
@@ -3112,7 +3208,7 @@ mod dash_objectscale_prompt_tests {
             .as_ref()
             .expect("the dash command gathers annotated objects first");
         assert_eq!(command.name(), "-OBJECTSCALE");
-        assert!(command.is_selection_gathering(), "{}", command.prompt());
+        assert!(command.selection_gathering().map_or(false, |cap| cap.is_selection_gathering()), "{}", command.prompt());
         let _ = app.feed_command(StepInput::SelectionComplete(vec![handle]));
         let _ = app.feed_command(StepInput::Enter);
         let command = app.tabs[i]
@@ -3186,7 +3282,7 @@ mod annotative_properties_row_tests {
 
         let document::EntityType::MText(text) = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .unwrap()
         else {
@@ -3218,22 +3314,22 @@ mod annotation_visibility_command_tests {
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
         let at_50 = crate::scene::annotative::ensure_scale_object(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             &Scale::new("1:50".into(), 1.0, 50.0),
         );
         let current = crate::scene::annotative::ensure_scale_object(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             &Scale::new("1:1".into(), 1.0, 1.0),
         );
         let handle = app.tabs[i].scene.add_entity(EntityType::Text(Text::new()));
         assert!(crate::scene::annotative::create_annotation_context(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             handle,
             at_50
         ));
 
         let offscale = |app: &OpenCADStudio| {
-            let doc = &app.tabs[i].scene.document;
+            let doc = &app.tabs[i].scene.session.document;
             let common = doc.get_entity(handle).unwrap().common();
             crate::scene::annotative::annotative_offscale_for(
                 doc,
@@ -3259,6 +3355,7 @@ mod annotation_visibility_command_tests {
 // An annotative block definition carries its flag through the BLOCK dialog
 // into the file, and a placed reference reports the same state in Properties.
 mod annotative_block_end_to_end_tests {
+    use crate::ui::window::block_definition::BlockDefMsg;
     use super::super::*;
     use crate::app::Message;
     use document::entities::{EntityType, Insert, Line};
@@ -3276,14 +3373,14 @@ mod annotative_block_end_to_end_tests {
         app.tabs[i].scene.select_entity(line, true);
 
         let _ = app.run_command_line("BLOCK");
-        let _ = app.update(Message::BlockDefName("ANNOBLOCK".into()));
-        let _ = app.update(Message::BlockDefAnnotative(true));
-        let _ = app.update(Message::BlockDefApply);
+        let _ = app.update(Message::BlockDef(BlockDefMsg::Name("ANNOBLOCK".into())));
+        let _ = app.update(Message::BlockDef(BlockDefMsg::Annotative(true)));
+        let _ = app.update(Message::BlockDef(BlockDefMsg::Apply));
 
-        assert!(app.block_definition.is_none(), "the dialog applied");
+        assert!(app.block_dialogs.block_definition.is_none(), "the dialog applied");
         assert!(
             crate::scene::annotative::block_is_annotative(
-                &app.tabs[i].scene.document,
+                &app.tabs[i].scene.session.document,
                 "ANNOBLOCK"
             ),
             "the Annotative checkbox marked the definition"
@@ -3352,7 +3449,7 @@ mod table_command_line_creation_tests {
         assert!(app.command_line.last_error.is_none());
         let table = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 EntityType::Table(table) => Some(table.clone()),
@@ -3397,7 +3494,7 @@ mod datalink_csv_command_tests {
         let _ = app.feed_command(StepInput::Point(DVec3::new(10.0, 10.0, 0.0)));
 
         assert!(app.command_line.last_error.is_none());
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         let links = crate::app::annotation_data::data_link_entries(doc);
         assert_eq!(
             links.len(),
@@ -3476,7 +3573,7 @@ mod table_cell_block_dialog_tests {
         );
         let block = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("CELLBLK")
             .unwrap()
@@ -3504,7 +3601,7 @@ mod table_cell_block_dialog_tests {
 
         let document::EntityType::Table(table) = app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity(table)
             .unwrap()
         else {
@@ -3544,7 +3641,7 @@ mod vpclip_polygonal_tests {
         let i = app.active_tab;
         let handle = {
             let scene = &mut app.tabs[i].scene;
-            scene.document.add_layout("Sheet").unwrap();
+            scene.session.document.add_layout("Sheet").unwrap();
             scene.set_current_layout("Sheet".into());
             let mut viewport = Viewport::new();
             viewport.id = 2;
@@ -3594,7 +3691,7 @@ mod vpclip_polygonal_tests {
         );
         assert!(app.command_line.last_error.is_none());
         let document::EntityType::Viewport(clipped) =
-            app.tabs[i].scene.document.get_entity(handle).unwrap()
+            app.tabs[i].scene.session.document.get_entity(handle).unwrap()
         else {
             panic!("the viewport remains a Viewport")
         };
@@ -3619,6 +3716,7 @@ mod vpclip_polygonal_tests {
 // PLOTSTYLE's STATUS/CLEAR forms expose the loaded plot style table; no
 // command-surface test covered them.
 mod plotstyle_command_tests {
+    use crate::ui::window::plot::PlotMsg;
     use super::super::*;
     use crate::app::Message;
     use crate::io::plot_style::PickedPlotStyle;
@@ -3629,7 +3727,7 @@ mod plotstyle_command_tests {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
-        let layout = app.tabs[i].scene.current_layout.clone();
+        let layout = app.tabs[i].scene.session.current_layout.clone();
         let mut table = PlotStyleTable::identity("review.ctb".to_string());
         table.named_entries.insert(
             "Normal".into(),
@@ -3644,11 +3742,11 @@ mod plotstyle_command_tests {
             table.to_bytes().unwrap(),
         )
         .unwrap();
-        let _ = app.update(Message::PlotStyleLoaded(
+        let _ = app.update(Message::Plot(PlotMsg::StyleLoaded(
             app.tabs[i].id,
             layout.clone(),
             Ok(Some(picked)),
-        ));
+        )));
 
         let _ = app.run_command_line("PLOTSTYLE STATUS");
         let text = app.command_line.history_plain_text();
@@ -3656,11 +3754,11 @@ mod plotstyle_command_tests {
             text.contains("Plot style: review.ctb"),
             "STATUS reports the active table: {text}"
         );
-        assert!(app.active_plot_style.is_some());
+        assert!(app.plot_style_panel.active_plot_style.is_some());
 
         let clear = app.run_command_line("PLOTSTYLE CLEAR");
         app.drive_headless_task(clear).unwrap();
-        assert!(app.active_plot_style.is_none(), "CLEAR removes the table");
+        assert!(app.plot_style_panel.active_plot_style.is_none(), "CLEAR removes the table");
         let _ = app.run_command_line("PLOTSTYLE STATUS");
         assert!(
             app.command_line.history_plain_text().contains("No plot style table loaded."),
@@ -3673,6 +3771,7 @@ mod plotstyle_command_tests {
 // The External References palette's selection + operation path has no test:
 // opening the panel, selecting a row and detaching it must change the drawing.
 mod xref_palette_op_tests {
+    use crate::ui::window::xref_manager::XrefMsg;
     use super::super::*;
     use crate::app::Message;
     use crate::ui::window::xref_manager::{XrefPaletteOp, XrefRowId};
@@ -3686,25 +3785,25 @@ mod xref_palette_op_tests {
         let mut block = BlockRecord::new("PLAN");
         block.flags.is_xref = true;
         block.xref_path = "plans/plan.dwg".to_string();
-        block.handle = app.tabs[i].scene.document.allocate_handle();
-        app.tabs[i].scene.document.block_records.add(block).unwrap();
+        block.handle = app.tabs[i].scene.session.document.allocate_handle();
+        app.tabs[i].scene.session.document.block_records.add(block).unwrap();
 
         let _ = app.run_command_line("EXTERNALREFERENCES");
-        assert!(app.show_external_references, "the panel opened");
+        assert!(app.panels_shown.show_external_references, "the panel opened");
         let row = app
-            .xref_manager
+            .xref_ui.xref_manager
             .entries
             .iter()
             .find(|entry| entry.name == "PLAN")
             .expect("the palette lists the xref")
             .clone();
         let id = XrefRowId::of(row.key, &row.saved_path);
-        let _ = app.update(Message::XrefManagerSelect(id));
+        let _ = app.update(Message::Xref(XrefMsg::ManagerSelect(id)));
 
-        let _ = app.update(Message::XrefManagerOp(XrefPaletteOp::Detach));
+        let _ = app.update(Message::Xref(XrefMsg::ManagerOp(XrefPaletteOp::Detach)));
 
         assert!(
-            app.tabs[i].scene.document.block_records.get("PLAN").is_none(),
+            app.tabs[i].scene.session.document.block_records.get("PLAN").is_none(),
             "the palette op detached the reference"
         );
         assert!(
@@ -3760,8 +3859,8 @@ mod xref_pathtype_control_tests {
         let mut block = BlockRecord::new("PLAN");
         block.flags.is_xref = true;
         block.xref_path = "plans/plan.dwg".to_string();
-        block.handle = app.tabs[i].scene.document.allocate_handle();
-        app.tabs[i].scene.document.block_records.add(block).unwrap();
+        block.handle = app.tabs[i].scene.session.document.allocate_handle();
+        app.tabs[i].scene.session.document.block_records.add(block).unwrap();
 
         let refs = app.automation_op(r#"{"op":"xrefs"}"#);
         let id = refs["xrefs"][0]["id"].as_str().unwrap().to_string();
@@ -3771,7 +3870,7 @@ mod xref_pathtype_control_tests {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .get("PLAN")
                 .unwrap()
@@ -3784,7 +3883,7 @@ mod xref_pathtype_control_tests {
         assert_eq!(full["ok"], true, "{full}");
         let stored = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PLAN")
             .unwrap()
@@ -3813,14 +3912,14 @@ mod xref_overlay_option_tests {
         let mut block = BlockRecord::new("PLAN");
         block.flags.is_xref = true;
         block.xref_path = "plan.dwg".to_string();
-        block.handle = app.tabs[i].scene.document.allocate_handle();
-        app.tabs[i].scene.document.block_records.add(block).unwrap();
+        block.handle = app.tabs[i].scene.session.document.allocate_handle();
+        app.tabs[i].scene.session.document.block_records.add(block).unwrap();
 
         let _ = app.run_command_line("XREF Overlay PLAN");
 
         let record = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PLAN")
             .unwrap();
@@ -3839,7 +3938,7 @@ mod xref_overlay_option_tests {
         let _ = app.run_command_line("XREF Attach PLAN");
         let record = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PLAN")
             .unwrap();
@@ -3900,14 +3999,14 @@ mod clip_boundary_workflow_tests {
         assert!(app.command_line.last_error.is_none());
         assert!(
             crate::scene::pick::xclip::filter_handle(
-                &app.tabs[i].scene.document,
+                &app.tabs[i].scene.session.document,
                 insert
             )
             .is_some(),
             "the reference now carries a clip filter"
         );
         assert!(
-            app.tabs[i].scene.document.get_entity(insert).is_some(),
+            app.tabs[i].scene.session.document.get_entity(insert).is_some(),
             "the reference itself stays in the drawing"
         );
     }
@@ -3938,7 +4037,7 @@ mod refclose_command_tests {
         );
         let reference = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(Insert::new("PANEL", Vector3::ZERO)))
             .unwrap();
         app.tabs[i].dirty = false;
@@ -3959,7 +4058,7 @@ mod refclose_command_tests {
         );
         let before = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PANEL")
             .unwrap()
@@ -3984,13 +4083,146 @@ mod refclose_command_tests {
         assert!(app.tabs[i].refedit_session.is_none(), "the session closed");
         let after = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PANEL")
             .unwrap()
             .entity_handles
             .len();
         assert_eq!(after, before + 1, "the drawn circle was saved to the definition");
+    }
+
+    /// #5389: a COPY of a working-set object goes into the definition on
+    /// save and leaves no standalone copy behind in the host space.
+    #[test]
+    fn refclose_moves_a_copied_working_object_into_the_definition() {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        app.tabs[i].scene.define_block_raw(
+            "PANEL",
+            Vector3::ZERO,
+            vec![EntityType::Line(Line::from_points(
+                Vector3::ZERO,
+                Vector3::new(10.0, 0.0, 0.0),
+            ))],
+        );
+        let reference = app.tabs[i]
+            .scene
+            .session.document
+            .add_entity(EntityType::Insert(Insert::new("PANEL", Vector3::ZERO)))
+            .unwrap();
+        app.tabs[i].scene.select_entity(reference, true);
+        let _ = app.run_command_line("-REFEDIT");
+        let _ = app.feed_command(StepInput::Text("O".into()));
+        let _ = app.feed_command(StepInput::Enter);
+        let _ = app.feed_command(StepInput::Enter);
+        let working = app.tabs[i].refedit_session.as_ref().unwrap().temp_handles.clone();
+        assert_eq!(working.len(), 1);
+
+        app.tabs[i].scene.select_entity(working[0], true);
+        let result = app.automation_op(r#"{"op":"run","cmd":"COPY 0,0 20,0"}"#);
+        assert_eq!(result["ok"], true, "{result}");
+        app.finish_pending_history(i);
+        let copy = app.tabs[i]
+            .scene
+            .session.document
+            .entities()
+            .map(|e| e.common().handle)
+            .max_by_key(|h| h.value())
+            .unwrap();
+        assert_ne!(copy, working[0]);
+        assert!(
+            !app.tabs[i].scene.is_layer_locked(copy),
+            "the copy is in the working set, so it can be edited"
+        );
+        let _ = app.run_command_line("REFCLOSE");
+        let _ = app.feed_command(StepInput::Enter);
+
+        assert!(app.tabs[i].refedit_session.is_none(), "the session closed");
+        let document = &app.tabs[i].scene.session.document;
+        let in_block = document.block_records.get("PANEL").unwrap().entity_handles.len();
+        assert_eq!(in_block, 2, "the copy was saved to the definition");
+        let model: Vec<_> = document
+            .model_space_entities()
+            .map(|e| crate::entities::traits::entity_type_name(e).to_string())
+            .collect();
+        assert_eq!(model, ["Insert"], "nothing but the reference stays in model space");
+    }
+
+    #[test]
+    fn refclose_brings_a_new_annotative_objects_scales_into_the_definition() {
+        // An annotative object drawn during REFEDIT keeps each scale's copy
+        // in world space; REFCLOSE must bring them into the definition with
+        // the object, or that scale draws it far from the block (#5414).
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        app.tabs[i].scene.define_block_raw(
+            "PANEL",
+            Vector3::ZERO,
+            vec![EntityType::Line(Line::from_points(
+                Vector3::ZERO,
+                Vector3::new(10.0, 0.0, 0.0),
+            ))],
+        );
+        let reference = app.tabs[i]
+            .scene
+            .session.document
+            .add_entity(EntityType::Insert(Insert::new(
+                "PANEL",
+                Vector3::new(1000.0, 500.0, 0.0),
+            )))
+            .unwrap();
+        app.tabs[i].scene.select_entity(reference, true);
+        let _ = app.run_command_line("-REFEDIT");
+        let _ = app.feed_command(StepInput::Text("O".into()));
+        let _ = app.feed_command(StepInput::Enter);
+        let _ = app.feed_command(StepInput::Enter);
+        assert!(app.tabs[i].refedit_session.is_some());
+
+        let scales: Vec<_> = ["1:1", "1:2"]
+            .iter()
+            .map(|name| app.tabs[i].scene.scale_handle_ensuring(name).unwrap())
+            .collect();
+        let document = &mut app.tabs[i].scene.session.document;
+        let text = document
+            .add_entity(EntityType::Text(document::entities::Text::with_value(
+                "A",
+                Vector3::new(1005.0, 500.0, 0.0),
+            )))
+            .unwrap();
+        for scale in &scales {
+            assert!(crate::scene::annotative::create_annotation_context(document, text, *scale));
+        }
+        crate::scene::annotative::set_entity_annotative(document, text, true);
+
+        let _ = app.run_command_line("REFCLOSE");
+        let _ = app.feed_command(StepInput::Enter);
+        assert!(app.tabs[i].refedit_session.is_none(), "the session closed");
+
+        let document = &app.tabs[i].scene.session.document;
+        let saved = document
+            .block_records
+            .get("PANEL")
+            .unwrap()
+            .entity_handles
+            .iter()
+            .filter_map(|h| document.get_entity(*h))
+            .find(|e| matches!(e, EntityType::Text(_)))
+            .expect("the text was saved to the definition");
+        for scale in scales {
+            let shown =
+                crate::scene::annotative::entity_for_annotation_context(document, saved, Some(scale));
+            let EntityType::Text(shown) = shown.as_ref() else {
+                panic!("a text stays a text");
+            };
+            let at = shown.insertion_point;
+            assert!(
+                (at.x - 5.0).abs() < 1e-6 && at.y.abs() < 1e-6,
+                "scale {scale:?} draws the text at {at:?}, not at the block's 5,0"
+            );
+        }
     }
 }
 
@@ -4009,7 +4241,7 @@ mod underlay_command_tests {
         let i = app.active_tab;
         let handle = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Underlay(Underlay::new(UnderlayType::Pdf)))
             .unwrap();
         app.tabs[i].scene.select_entity(handle, true);
@@ -4026,7 +4258,7 @@ mod underlay_command_tests {
         }
 
         let document::EntityType::Underlay(underlay) =
-            app.tabs[i].scene.document.get_entity(handle).unwrap()
+            app.tabs[i].scene.session.document.get_entity(handle).unwrap()
         else {
             panic!("the underlay remains an Underlay")
         };
@@ -4069,7 +4301,7 @@ mod entity_specific_properties_tests {
         let i = app.active_tab;
         let table = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Table(Box::new(Table::new(
                 Vector3::ZERO,
                 2,
@@ -4132,6 +4364,7 @@ mod entity_specific_properties_tests {
 // A quoted 'QSELECT can run transparently inside a command that is asking for
 // objects; that hand-back path had no test.
 mod transparent_qselect_tests {
+    use crate::app::update::qselect::QSelectMsg;
     use super::super::*;
     use crate::app::Message;
     use document::EntityType;
@@ -4145,13 +4378,13 @@ mod transparent_qselect_tests {
         let _ = app.run_command_line("CIRCLE 20,20 5");
         let line = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| matches!(entity, EntityType::Line(_)).then(|| entity.common().handle))
             .unwrap();
         let circle = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| matches!(entity, EntityType::Circle(_)).then(|| entity.common().handle))
             .unwrap();
@@ -4161,24 +4394,24 @@ mod transparent_qselect_tests {
             app.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.is_selection_gathering()),
+                .is_some_and(|command| command.selection_gathering().map_or(false, |cap| cap.is_selection_gathering())),
             "MOVE is asking for objects"
         );
         let _ = app.run_command_line("'QSELECT");
-        assert!(app.qselect.is_some(), "Quick Select opened transparently");
-        assert!(app.transparent_select.is_some(), "MOVE was parked");
+        assert!(app.dialogs.qselect.is_some(), "Quick Select opened transparently");
+        assert!(app.selection_ui.transparent_select.is_some(), "MOVE was parked");
 
-        let _ = app.update(Message::QSelectSetType(Some("Circle".into())));
-        let task = app.update(Message::QSelectApply);
+        let _ = app.update(Message::QSelect(QSelectMsg::SetType(Some("Circle".into()))));
+        let task = app.update(Message::QSelect(QSelectMsg::Apply));
         app.drive_headless_task(task).unwrap();
 
-        assert!(app.qselect.is_none(), "Quick Select closed");
-        assert!(app.transparent_select.is_none(), "the parked command resumed");
+        assert!(app.dialogs.qselect.is_none(), "Quick Select closed");
+        assert!(app.selection_ui.transparent_select.is_none(), "the parked command resumed");
         assert!(
             app.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.is_selection_gathering()
+                .is_some_and(|command| command.selection_gathering().map_or(false, |cap| cap.is_selection_gathering())
                     && command.prompt().starts_with("MOVE")),
             "the parent MOVE command is back at its object prompt: {:?}",
             app.tabs[i]
@@ -4186,7 +4419,7 @@ mod transparent_qselect_tests {
                 .as_ref()
                 .map(|command| (command.name(), command.prompt()))
         );
-        let selected: Vec<_> = app.tabs[i].scene.selected.iter().copied().collect();
+        let selected: Vec<_> = app.tabs[i].scene.session.selection_set.selected.iter().copied().collect();
         assert!(selected.contains(&circle) && !selected.contains(&line), "only the circle was handed back: {selected:?}");
     }
 }
@@ -4208,7 +4441,7 @@ mod dimensional_constraint_properties_tests {
         let i = app.active_tab;
         let line = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| matches!(entity, EntityType::Line(_)).then(|| entity.common().handle))
             .unwrap();
@@ -4256,7 +4489,7 @@ mod dimensional_constraint_properties_tests {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(dimension)
                 .unwrap()
                 .common()
@@ -4271,7 +4504,7 @@ mod dimensional_constraint_properties_tests {
         assert_ne!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(dimension)
                 .unwrap()
                 .common()
@@ -4331,24 +4564,885 @@ fn plugin_command_text_input_routes_single_token_free_text_and_enter() {
         }));
     }
     app.sync_dyn_fields();
-    assert!(app.plugin_dialog_state.is_none());
+    assert!(app.plugins.plugin_dialog_state.is_none());
     assert!(app.tabs[i].dyn_fields.is_empty());
 
     let _ = app.update(crate::app::Message::CommandInput("42".into()));
-    let _ = app.update(crate::app::Message::CommandSubmit);
+    let _ = app.update(crate::app::Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
     assert!(app.tabs[i].active_cmd.is_some());
-    assert!(app.plugin_dialog_state.is_none());
+    assert!(app.plugins.plugin_dialog_state.is_none());
 
     let _ = app.update(crate::app::Message::CommandInput("Hello World".into()));
     assert_eq!(app.command_line.input, "Hello World");
-    let _ = app.update(crate::app::Message::CommandSubmit);
+    let _ = app.update(crate::app::Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
     assert!(app.tabs[i].active_cmd.is_some());
-    assert!(app.plugin_dialog_state.is_none());
+    assert!(app.plugins.plugin_dialog_state.is_none());
 
-    let _ = app.update(crate::app::Message::CommandSubmit);
+    let _ = app.update(crate::app::Message::CommandLine(crate::ui::command_line::CommandLineMsg::Submit));
     assert!(app.tabs[i].active_cmd.is_none());
     assert_eq!(
         *seen.lock().unwrap(),
         vec!["text:42", "text:Hello World", "enter"]
     );
+}
+
+// ADDSELECTED on a block reference starts a pre-seeded INSERT of the same
+// definition instead of refusing the entity type (issue #239 parity).
+mod add_selected_insert_tests {
+    use super::super::*;
+    use document::entities::{Insert, Line};
+    use document::types::Vector3;
+    use document::EntityType;
+
+    #[test]
+    fn add_selected_on_a_reference_starts_an_insert_of_the_same_block() {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        app.tabs[i].scene.define_block_raw(
+            "VALVE",
+            Vector3::ZERO,
+            vec![EntityType::Line(Line::from_points(
+                Vector3::ZERO,
+                Vector3::new(10.0, 0.0, 0.0),
+            ))],
+        );
+        let reference = app.tabs[i]
+            .scene.session.document
+            .add_entity(EntityType::Insert(Insert::new("VALVE", Vector3::ZERO)))
+            .unwrap();
+        app.tabs[i].scene.select_entity(reference, true);
+        app.tabs[i].dirty = false;
+
+        let _ = app.run_command_line("ADDSELECTED");
+
+        assert!(app.command_line.last_error.is_none());
+        let command = app.tabs[i]
+            .active_cmd
+            .as_ref()
+            .expect("a new INSERT command was installed");
+        assert_eq!(command.name(), "-INSERT");
+        assert!(
+            command.prompt().contains("Specify insertion point"),
+            "the command is already at the placement step: {}",
+            command.prompt()
+        );
+        // The name is pre-seeded: feeding the point completes placement with
+        // a reference of the same definition (no name prompt is asked).
+        let _ = app.feed_command(crate::command::StepInput::Point(
+            glam::DVec3::new(20.0, 0.0, 0.0),
+        ));
+        let _ = app.feed_command(crate::command::StepInput::Enter);
+        let _ = app.feed_command(crate::command::StepInput::Enter);
+        let _ = app.feed_command(crate::command::StepInput::Enter);
+        assert!(app.command_line.last_error.is_none());
+        let placed = app.tabs[i]
+            .scene.session.document
+            .entities()
+            .filter_map(|entity| match entity {
+                EntityType::Insert(ins) => Some(ins.block_name.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            placed.iter().filter(|name| name.as_str() == "VALVE").count() == 2,
+            "a second VALVE reference was placed: {placed:?}"
+        );
+
+        // A reference whose definition is not in the drawing is still refused.
+        app.tabs[i].active_cmd = None;
+        let orphan = app.tabs[i]
+            .scene.session.document
+            .add_entity(EntityType::Insert(Insert::new("MISSING", Vector3::ZERO)))
+            .unwrap();
+        app.tabs[i].scene.session.deselect_all();
+        app.tabs[i].scene.select_entity(orphan, true);
+        let _ = app.run_command_line("ADDSELECTED");
+        assert!(
+            app.command_line
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("not defined"),
+            "{}",
+            app.command_line.last_error.as_deref().unwrap_or_default()
+        );
+        assert!(app.tabs[i].active_cmd.is_none());
+    }
+}
+
+
+// DRAFTINGSETTINGS is the canonical AutoCAD command name for the drafting
+// settings window; it opens the same surface as DSETTINGS.
+mod drafting_settings_command_tests {
+    use super::super::*;
+    use crate::app::Message;
+
+    #[test]
+    fn drafting_settings_opens_the_settings_popup() {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let task = app.dispatch_command("DRAFTINGSETTINGS");
+        app.drive_headless_task(task).unwrap();
+        assert!(
+            app.command_line.last_error.is_none(),
+            "{:?}",
+            app.command_line.last_error
+        );
+        assert_eq!(
+            app.active_modal,
+            Some(crate::app::ModalKind::DraftingSettings),
+            "the drafting settings window opened"
+        );
+        let task = app.update(Message::CloseModal);
+        app.drive_headless_task(task).unwrap();
+    }
+}
+
+
+// -HATCH resolves to the same scriptable HATCH command the ribbon uses.
+mod dash_hatch_alias_tests {
+    use super::super::*;
+
+    /// -MTEXT reads its lines on the command line and saves the text without
+    /// opening the editor, as one undo step; MTEXT still opens the editor.
+    #[test]
+    fn dash_mtext_reads_the_text_on_the_command_line() {
+        let texts = |app: &OpenCADStudio| -> Vec<(String, f64)> {
+            app.tabs[app.active_tab]
+                .scene
+                .session
+                .document
+                .entities()
+                .filter_map(|entity| match entity {
+                    document::EntityType::MText(text) => {
+                        Some((text.value.clone(), text.rectangle_width))
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let _ = app.run_command_line(r#"-MTEXT 0,0 20,10 "Hello world" "second line" """#);
+        assert_eq!(texts(&app), [("Hello world\\Psecond line".to_string(), 20.0)]);
+        assert!(app.mtext_editor.is_none());
+        assert!(app.tabs[app.active_tab].active_cmd.is_none());
+        app.undo_active_tab();
+        assert!(texts(&app).is_empty(), "one undo step");
+
+        // No text: nothing is drawn.
+        let _ = app.run_command_line(r#"-MTEXT 0,0 W 30 """#);
+        assert!(texts(&app).is_empty());
+        assert!(app.mtext_editor.is_none());
+
+        let _ = app.run_command_line("MTEXT 0,0 20,10");
+        assert!(app.mtext_editor.is_some());
+    }
+
+    #[test]
+    fn dash_hatch_starts_the_hatch_command() {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let task = app.dispatch_command("-HATCH");
+        app.drive_headless_task(task).unwrap();
+        assert!(app.command_line.last_error.is_none(), "{:?}", app.command_line.last_error);
+        let command = app.tabs[app.active_tab]
+            .active_cmd
+            .as_ref()
+            .expect("HATCH is active");
+        assert!(
+            command.prompt().contains("HATCH"),
+            "{}",
+            command.prompt()
+        );
+    }
+
+    /// Without a closed boundary a script or a headless session gets the
+    /// message, not a window nobody is there to close.
+    #[test]
+    fn a_missed_boundary_opens_no_window_when_nobody_can_close_it() {
+        for (headless, script) in [(true, false), (false, true), (false, false)] {
+            let mut app = OpenCADStudio::new_for_test();
+            let _ = app.automation_op(r#"{"op":"new"}"#);
+            app.lifecycle.headless = headless;
+            app.scripts.script_running = script;
+            app.hatch_boundary_missed(String::new());
+            let window = Some(crate::app::ModalKind::HatchBoundaryWarning);
+            let attended = !headless && !script;
+            assert_eq!(app.active_modal == window, attended, "{headless} {script}");
+            assert_eq!(
+                app.command_line
+                    .history_plain_text()
+                    .contains(&crate::tr!("hatch-cmd", "no-valid-boundary")),
+                !attended,
+            );
+        }
+    }
+}
+
+
+
+// -TEXT resolves to the interactive TEXT command, which accepts command-line
+// which already accept corner points and text from the command line.
+mod dash_text_alias_tests {
+    use super::super::*;
+
+    #[test]
+    fn dash_text_starts_the_text_command() {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        for (cmd, prompt) in [
+
+            ("-TEXT", "TEXT"),
+        ] {
+            app.tabs[app.active_tab].active_cmd = None;
+            let task = app.dispatch_command(cmd);
+            app.drive_headless_task(task).unwrap();
+            assert!(app.command_line.last_error.is_none(), "{cmd}");
+            let active = app.tabs[app.active_tab]
+                .active_cmd
+                .as_ref()
+                .unwrap_or_else(|| panic!("{cmd} did not start a command"));
+            assert!(active.prompt().contains(prompt), "{cmd}: {}", active.prompt());
+        }
+    }
+}
+
+// An edit that splits an object keeps the object: its handle, and with it its
+// groups, dimensions and hatches.
+mod edits_keep_the_object_tests {
+    use super::super::*;
+    use document::EntityType;
+
+    fn drawing(lines: &[&str]) -> (OpenCADStudio, Vec<Handle>) {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        for line in lines {
+            let _ = app.run_command_line(line);
+            assert!(app.command_line.last_error.is_none(), "{line}: {:?}", app.command_line.last_error);
+        }
+        let handles = app.tabs[app.active_tab]
+            .scene
+            .session.document
+            .entities()
+            .map(|entity| entity.common().handle)
+            .collect();
+        (app, handles)
+    }
+
+    fn entity(app: &OpenCADStudio, handle: Handle) -> &EntityType {
+        app.tabs[app.active_tab]
+            .scene
+            .session.document
+            .get_entity(handle)
+            .expect("the edited object is still there")
+    }
+
+    fn start(app: &mut OpenCADStudio, command: &str) {
+        let task = app.dispatch_command(command);
+        app.drive_headless_task(task).unwrap();
+    }
+
+    fn pick(app: &mut OpenCADStudio, handle: Handle, x: f64, y: f64) {
+        let _ = app.feed_command(StepInput::EntityPick(handle, glam::DVec3::new(x, y, 0.0)));
+    }
+
+    #[test]
+    fn fillet_keeps_both_lines() {
+        let (mut app, h) = drawing(&["LINE 0,0 100,0 \"\"", "LINE 0,0 0,100 \"\""]);
+        start(&mut app, "FILLET");
+        let _ = app.feed_active_cmd("R");
+        let _ = app.feed_active_cmd("10");
+        pick(&mut app, h[0], 50.0, 0.0);
+        pick(&mut app, h[1], 0.0, 50.0);
+        for handle in [h[0], h[1]] {
+            let EntityType::Line(line) = entity(&app, handle) else {
+                panic!("a line stays a line");
+            };
+            let length = (line.end.x - line.start.x).hypot(line.end.y - line.start.y);
+            assert!((length - 90.0).abs() < 1e-6, "{length}");
+        }
+    }
+
+    #[test]
+    fn a_polyline_cut_in_two_stays_as_one_of_the_pieces() {
+        let (mut app, h) = drawing(&[
+            "PLINE 0,0 100,0 100,50 \"\"",
+            "LINE 40,-10 40,10 \"\"",
+            "LINE 60,-10 60,10 \"\"",
+        ]);
+        let i = app.active_tab;
+        app.tabs[i].scene.select_entity(h[1], false);
+        app.tabs[i].scene.select_entity(h[2], false);
+        start(&mut app, "TRIM");
+        pick(&mut app, h[0], 50.0, 0.0);
+        assert!(matches!(entity(&app, h[0]), EntityType::LwPolyline(_)));
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), 4);
+    }
+
+    #[test]
+    fn join_keeps_the_first_object_and_splinefit_its_layer() {
+        let (mut app, h) = drawing(&["LINE 0,0 10,0 \"\"", "LINE 10,0 20,0 \"\""]);
+        let _ = app.handle_join_entities(vec![h[0], h[1]]);
+        assert!(matches!(entity(&app, h[0]), EntityType::Line(line) if line.length() == 20.0));
+        let i = app.active_tab;
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), 1);
+        app.undo_active_tab();
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), 2);
+
+        let (mut app, h) = drawing(&["-LAYER M Walls \"\"", "PLINE 0,0 10,0 20,10 \"\""]);
+        let i = app.active_tab;
+        app.tabs[i].scene.select_entity(h[0], true);
+        start(&mut app, "SPLINEFIT");
+        let mut entities = app.tabs[i].scene.session.document.entities();
+        let spline = entities.next().expect("the spline");
+        assert!(matches!(spline, EntityType::Spline(_)));
+        assert_eq!(spline.common().layer, "Walls");
+        assert!(entities.next().is_none());
+    }
+}
+
+#[cfg(test)]
+mod impossible_value_tests {
+    use super::super::*;
+
+    fn drawing(setup: &[&str]) -> OpenCADStudio {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        for line in setup {
+            let _ = app.run_command_line(line);
+        }
+        app
+    }
+
+    fn count(app: &OpenCADStudio) -> usize {
+        app.tabs[app.active_tab].scene.session.document.entities().count()
+    }
+
+    /// A size no object can have is refused with a message. The rest of the
+    /// line does not run, so the closing Enter draws no default either.
+    #[test]
+    fn a_refused_value_ends_the_line_and_draws_nothing() {
+        for line in [
+            "CIRCLE 0,0 0",
+            "CIRCLE 0,0 -3",
+            "CIRCLE 0,0 abc",
+            "CIRCLE 0,0 D 0",
+            "POLYGON 2 0,0 I 5",
+            "POLYGON 2000 0,0 I 5",
+            "POLYGON 6 0,0 I 0",
+            "POLYGON 6 0,0 I -5",
+            "DONUT -1 5 0,0",
+            "PLINE 0,0 W -1",
+            "OFFSET 0",
+            "OFFSET -3",
+            "BOX 0,0 C 0",
+            "BOX 0,0 L 0",
+            "BOX 0,0 5,5 0",
+            "SPHERE 0,0 0",
+            "SPHERE 0,0 -3",
+            "SPHERE 0,0 D 0",
+            "CYLINDER 0,0 0",
+            "CYLINDER 0,0 -3",
+            "CYLINDER 0,0 3 0",
+            "CONE 0,0 0",
+            "CONE 0,0 -3",
+            "TORUS 0,0 0",
+            "TORUS 0,0 5 -1",
+            "PYRAMID 0,0 0",
+            "PYRAMID S 2",
+            "DIMLINEAR 0,0 10,0 R abc",
+            "DIMLINEAR 0,0 10,0 A abc",
+        ] {
+            let mut app = drawing(&[]);
+            let before = count(&app);
+            let errors = app.command_line.error_revision;
+            let _ = app.run_command_line(line);
+            assert_ne!(app.command_line.error_revision, errors, "{line} says why");
+            assert_eq!(count(&app), before, "{line} draws nothing");
+            assert!(
+                app.tabs[app.active_tab].active_cmd.is_none(),
+                "{line} leaves no command open"
+            );
+        }
+    }
+
+    /// What a line drew before the refused value stays.
+    #[test]
+    fn a_refused_arc_angle_keeps_the_segments_before_it() {
+        let mut app = drawing(&[]);
+        let errors = app.command_line.error_revision;
+        let _ = app.run_command_line("PLINE 0,0 10,0 A A 0");
+        assert_ne!(app.command_line.error_revision, errors);
+        assert!(app.tabs[app.active_tab].active_cmd.is_none());
+        let drawn: Vec<_> = app.tabs[app.active_tab]
+            .scene
+            .session
+            .document
+            .entities()
+            .filter_map(|entity| match entity {
+                document::EntityType::LwPolyline(pline) => Some(pline.vertices.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn, [2]);
+    }
+
+    /// A radius or chord that joins nothing ends ARC without an arc.
+    #[test]
+    fn arc_refuses_values_that_give_no_arc() {
+        for line in [
+            "ARC 0,0 E 10,0 R 1",
+            "ARC 0,0 E 10,0 R 0",
+            "ARC C 0,0 5,0 L 100",
+            "ARC C 0,0 5,0 L 0",
+        ] {
+            let mut app = drawing(&[]);
+            let before = count(&app);
+            let _ = app.run_command_line(line);
+            assert_eq!(count(&app), before, "{line} draws nothing");
+            assert!(app.tabs[app.active_tab].active_cmd.is_none(), "{line}");
+        }
+    }
+
+    /// Typed step by step, the prompt stays and takes a good value next.
+    #[test]
+    fn the_prompt_stays_after_a_refused_value() {
+        let mut app = drawing(&[]);
+        let before = count(&app);
+        let task = app.dispatch_command("CIRCLE");
+        app.drive_headless_task(task).unwrap();
+        for word in ["0,0", "-3", "abc", "0"] {
+            let _ = app.feed_active_cmd(word);
+            assert!(app.tabs[app.active_tab].active_cmd.is_some(), "{word}");
+            assert_eq!(count(&app), before, "{word}");
+        }
+        let _ = app.feed_active_cmd("3");
+        assert_eq!(count(&app), before + 1);
+    }
+
+    /// The same for commands that work on an object.
+    #[test]
+    fn divide_and_measure_refuse_impossible_answers() {
+        for (command, value) in [("DIVIDE", "1"), ("DIVIDE", "0"), ("MEASURE", "0"), ("MEASURE", "-2")] {
+            let mut app = drawing(&["LINE 0,0 10,0"]);
+            let line = app.tabs[app.active_tab]
+                .scene
+                .session
+                .document
+                .entities()
+                .next()
+                .unwrap()
+                .common()
+                .handle;
+            let line = &format!("{command} 0x{:X} {value}", line.value());
+            let before = count(&app);
+            let errors = app.command_line.error_revision;
+            let _ = app.run_command_line(line);
+            assert_ne!(app.command_line.error_revision, errors, "{line} says why");
+            assert_eq!(count(&app), before, "{line} adds nothing");
+        }
+    }
+
+    /// SCALE by nothing or less leaves the object as it was.
+    #[test]
+    fn scale_refuses_impossible_factors() {
+        for value in ["0", "-3", "R 0", "R -3", "R 2 0"] {
+            let mut app = drawing(&["CIRCLE 0,0 2"]);
+            let circle = |app: &OpenCADStudio| {
+                app.tabs[app.active_tab]
+                    .scene
+                    .session
+                    .document
+                    .entities()
+                    .find_map(|e| match e {
+                        document::EntityType::Circle(c) => Some((c.common.handle, c.radius)),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let (handle, _) = circle(&app);
+            let errors = app.command_line.error_revision;
+            let line = format!("SCALE 0x{:X} \"\" 0,0 {value}", handle.value());
+            let _ = app.run_command_line(&line);
+            assert_ne!(app.command_line.error_revision, errors, "{line} says why");
+            assert_eq!(circle(&app).1, 2.0, "{line}");
+        }
+    }
+
+    /// A point more than the command asks for does not undo the rest.
+    #[test]
+    fn a_surplus_point_stops_nothing() {
+        let mut app = drawing(&[]);
+        let before = count(&app);
+        let _ = app.run_command_line("CIRCLE 0,0 D 4 9,9");
+        assert_eq!(count(&app), before + 1);
+    }
+
+    /// Good values still work on one line.
+    #[test]
+    fn possible_values_still_draw() {
+        for line in [
+            "CIRCLE 0,0 3",
+            "CIRCLE 0,0 D 4",
+            "POLYGON 6 0,0 I 5",
+            "DONUT 0 5 0,0",
+            "PLINE 0,0 W 1 2 10,0",
+            "RECTANG 0,0 10,5",
+        ] {
+            let mut app = drawing(&[]);
+            let before = count(&app);
+            let _ = app.run_command_line(line);
+            assert_eq!(count(&app), before + 1, "{line}: {}", app.command_line.history_plain_text());
+        }
+    }
+}
+
+#[cfg(test)]
+mod dialog_verb_line_tests {
+    use super::super::*;
+
+    /// BLOCK, INSERT and TABLE open a window or palette by themselves; with
+    /// values on the line they are the command line forms.
+    #[test]
+    fn values_after_a_dialog_verb_go_to_its_command_line_form() {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let run = |app: &mut OpenCADStudio, cmd: &str| {
+            let reply = app.automation_op(&serde_json::json!({"op":"run","cmd":cmd}).to_string());
+            assert!(app.active_modal.is_none(), "{cmd}: {reply:?}");
+            let i = app.active_tab;
+            assert!(app.tabs[i].active_cmd.is_none(), "{cmd}: {reply:?}");
+        };
+        run(&mut app, "CIRCLE 0,0 5");
+        run(&mut app, "BLOCK Hole 0,0 ALL \"\"");
+        run(&mut app, "INSERT Hole 40,20 1 1 0");
+        run(&mut app, "_.insert Hole 60,20 1 1 0");
+        run(&mut app, "TABLE 3 4 90,-5");
+        let i = app.active_tab;
+        let document = &app.tabs[i].scene.session.document;
+        let at = |x: f64| {
+            document.entities().any(|entity| {
+                matches!(entity, document::EntityType::Insert(insert)
+                    if (insert.insert_point.x - x).abs() < 1e-9 && insert.insert_point.y == 20.0)
+            })
+        };
+        assert!(at(40.0) && at(60.0));
+        assert!(document
+            .entities()
+            .any(|entity| matches!(entity, document::EntityType::Table(_))));
+        // Without values the verb still opens its window.
+        let _ = app.run_command_line("BLOCK");
+        assert_eq!(app.active_modal, Some(crate::app::ModalKind::BlockDefinition));
+    }
+}
+
+#[cfg(test)]
+mod derived_object_appearance_tests {
+    use super::*;
+    use document::types::{Color, LineWeight};
+
+    /// Run `command` on two red, heavy lines of layer SOURCE while the current
+    /// properties are ByLayer on layer OTHER, and check the object it adds.
+    fn new_object_looks_like_the_lines(command: &str, options: &[&str]) {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        for line in ["-LAYER Make SOURCE \"\"", "LINE 0,0 40,0", "LINE 50,10 50,60"] {
+            let _ = app.run_command_line(line);
+        }
+        let i = app.active_tab;
+        let handles: Vec<Handle> = app.tabs[i]
+            .scene
+            .session
+            .document
+            .entities()
+            .map(|entity| entity.common().handle)
+            .collect();
+        assert_eq!(handles.len(), 2);
+        for &handle in &handles {
+            let entity = app.tabs[i]
+                .scene
+                .session
+                .document
+                .get_entity_mut(handle)
+                .unwrap();
+            entity.common_mut().color = Color::Index(1);
+            entity.common_mut().line_weight = LineWeight::from_value(50);
+        }
+        let _ = app.run_command_line("-LAYER Make OTHER \"\"");
+
+        let task = app.dispatch_command(command);
+        app.drive_headless_task(task).unwrap();
+        for option in options {
+            let _ = app.feed_active_cmd(option);
+        }
+        for (handle, point) in [
+            (handles[0], glam::DVec3::new(35.0, 0.0, 0.0)),
+            (handles[1], glam::DVec3::new(50.0, 15.0, 0.0)),
+        ] {
+            let _ = app.feed_command(crate::command::StepInput::EntityPick(handle, point));
+        }
+
+        let added: Vec<_> = app.tabs[i]
+            .scene
+            .session
+            .document
+            .entities()
+            .filter(|entity| !handles.contains(&entity.common().handle))
+            .map(|entity| {
+                let common = entity.common();
+                (common.layer.clone(), common.color, common.line_weight)
+            })
+            .collect();
+        assert_eq!(
+            added,
+            [(
+                "SOURCE".to_string(),
+                Color::Index(1),
+                LineWeight::from_value(50)
+            )],
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn a_no_trim_fillet_arc_looks_like_its_line() {
+        new_object_looks_like_the_lines("FILLET", &["R", "5", "T", "N"]);
+    }
+
+    #[test]
+    fn a_no_trim_chamfer_line_looks_like_its_line() {
+        new_object_looks_like_the_lines("CHAMFER", &["D", "5", "5", "T", "N"]);
+    }
+
+    #[test]
+    fn a_blend_spline_looks_like_its_first_curve() {
+        new_object_looks_like_the_lines("BLEND", &[]);
+    }
+}
+
+mod gathered_selection_tests {
+    use super::super::*;
+
+    fn two_circles() -> OpenCADStudio {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        for line in ["CIRCLE 0,0 5", "CIRCLE 30,0 5"] {
+            let _ = app.run_command_line(line);
+        }
+        app
+    }
+
+    fn selected(app: &OpenCADStudio) -> usize {
+        app.tabs[app.active_tab].scene.session.selection_set.selected.len()
+    }
+
+    // The set a command asked for is its own: the next command must not find it.
+    #[test]
+    fn a_command_that_asked_for_its_objects_leaves_none_selected() {
+        for line in [
+            "LIST L \"\"",
+            "CHPROP L \"\" C 1",
+            "DRAWORDER L \"\" F",
+            "SETBYLAYER L \"\" Y Y",
+            "REVERSE L \"\"",
+            "FLATTEN L \"\"",
+            "COPYCLIP L \"\"",
+            "HYPERLINK L \"\" https://example.com",
+        ] {
+            let mut app = two_circles();
+            let _ = app.run_command_line(line);
+            assert!(app.tabs[app.active_tab].active_cmd.is_none(), "{line}");
+            assert_eq!(selected(&app), 0, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_next_command_works_on_the_object_it_is_given() {
+        let mut app = two_circles();
+        let _ = app.run_command_line("LIST L \"\"");
+        let _ = app.run_command_line("ERASE 5,0 \"\"");
+        let i = app.active_tab;
+        let left: Vec<f64> = app.tabs[i]
+            .scene
+            .session
+            .document
+            .entities()
+            .filter_map(|e| match e {
+                document::EntityType::Circle(c) => Some(c.center.x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(left, [30.0], "{}", app.command_line.history_plain_text());
+        // Previous still brings the last set back.
+        let _ = app.run_command_line("LIST ALL \"\"");
+        let _ = app.run_command_line("ERASE P \"\"");
+        assert_eq!(app.tabs[i].scene.session.document.entities().count(), 0);
+    }
+
+    #[test]
+    fn select_leaves_its_objects_selected() {
+        let mut app = two_circles();
+        let _ = app.run_command_line("SELECT ALL \"\"");
+        assert_eq!(selected(&app), 2);
+        // A set selected before the command stays as it was.
+        let _ = app.run_command_line("LIST");
+        assert_eq!(selected(&app), 2);
+    }
+}
+
+#[cfg(test)]
+mod box_corner_height_tests {
+    use super::super::*;
+
+    fn box_bounds(line: &str) -> Option<[f64; 6]> {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let _ = app.run_command_line(line);
+        let found = app.automation_op(r#"{"op":"query","detail":"full"}"#);
+        let bounds = &found["entities"].as_array().expect("entities").first()?["bounds"];
+        let value = |end: &str, k: usize| (bounds[end][k].as_f64().unwrap() * 1000.0).round() / 1000.0;
+        Some([
+            value("min", 0),
+            value("min", 1),
+            value("min", 2),
+            value("max", 0),
+            value("max", 1),
+            value("max", 2),
+        ])
+    }
+
+    #[test]
+    fn two_corners_at_different_heights_span_the_box() {
+        assert_eq!(box_bounds("BOX 0,0,0 10,8,5"), Some([0.0, 0.0, 0.0, 10.0, 8.0, 5.0]));
+        assert_eq!(box_bounds("BOX 0,0,0 10,8,-5"), Some([0.0, 0.0, -5.0, 10.0, 8.0, 0.0]));
+    }
+
+    #[test]
+    fn corners_at_one_height_still_ask_for_the_height() {
+        assert_eq!(box_bounds("BOX 0,0 10,8 5"), Some([0.0, 0.0, 0.0, 10.0, 8.0, 5.0]));
+        assert_eq!(box_bounds("BOX 0,0,2 10,8,2 5"), Some([0.0, 0.0, 2.0, 10.0, 8.0, 7.0]));
+    }
+}
+
+#[cfg(test)]
+mod array_base_point_tests {
+    use super::super::*;
+
+    #[test]
+    fn the_base_point_of_a_rectangular_array_is_asked_for_and_reads_as_a_point() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let _ = app.run_command_line("CIRCLE 5,5 1");
+        let i = app.active_tab;
+        let circle = app.tabs[i].scene.session.document.entities().next().unwrap().common().handle;
+        app.tabs[i].scene.select_entity(circle, true);
+        let task = app.dispatch_command("ARRAYRECT");
+        app.drive_headless_task(task).unwrap();
+        let prompt = |app: &OpenCADStudio| app.tabs[i].active_cmd.as_ref().expect("still asking").prompt();
+        let rows = prompt(&app);
+
+        let _ = app.feed_active_cmd("B");
+        assert!(prompt(&app).contains("base point"), "{}", prompt(&app));
+        let _ = app.feed_command(StepInput::Enter);
+        assert_eq!(prompt(&app), rows, "Enter goes back to the row count");
+
+        // A point, not a list of plain numbers: feet and inches are read too.
+        let _ = app.feed_active_cmd("B");
+        let _ = app.feed_active_cmd("1',2'");
+        assert_eq!(prompt(&app), rows);
+        for value in ["2", "2", "10", "10"] {
+            let _ = app.feed_active_cmd(value);
+        }
+        assert!(app.tabs[i].active_cmd.is_none(), "{}", app.command_line.history_plain_text());
+    }
+}
+
+#[cfg(test)]
+mod typed_point_picks_drawn_objects_tests {
+    use super::super::*;
+
+    fn left_after(lines: &[&str]) -> (usize, String) {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        for line in lines {
+            let _ = app.run_command_line(line);
+        }
+        // The lines of a table's picture sit in a block of their own.
+        let scene = &app.tabs[app.active_tab].scene;
+        let space = scene.model_space_block_handle();
+        let left = scene
+            .session
+            .document
+            .entities()
+            .filter(|entity| entity.common().owner_handle == space)
+            .count();
+        (left, app.command_line.history_plain_text())
+    }
+
+    #[test]
+    fn a_point_on_what_an_object_draws_selects_it() {
+        for lines in [
+            &["BOX 0,0 10,10 5", "ERASE 5,0 \"\""][..],
+            &["CIRCLE 0,0 5", "REGION L \"\"", "ERASE 5,0 \"\""],
+            &["SOLID 0,0 10,0 0,10 10,10 \"\"", "ERASE 5,0 \"\""],
+            &["3DFACE 0,0 10,0 10,10 0,10 \"\"", "ERASE 5,0 \"\""],
+            &["MLINE J Z S 1 0,0 10,0 \"\"", "ERASE 5,0.5 \"\""],
+            &["WIPEOUT 0,0 10,0 10,10 \"\"", "ERASE 5,0 \"\""],
+            &["TABLE 2 2 0,0", "ERASE 0,0 \"\""],
+        ] {
+            let (left, said) = left_after(lines);
+            assert_eq!(left, 0, "{lines:?}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_point_beside_them_still_opens_a_window() {
+        let (left, _) = left_after(&["BOX 0,0 10,10 5", "ERASE -3,-3 12,12 \"\""]);
+        assert_eq!(left, 0, "the window takes the box");
+        let (left, _) = left_after(&["BOX 0,0 10,10 5", "ERASE 20,20 30,30 \"\""]);
+        assert_eq!(left, 1, "an empty window takes nothing");
+    }
+
+    #[test]
+    fn a_line_over_a_solid_is_still_found_first() {
+        let (left, _) = left_after(&["LINE 0,0 10,0 \"\"", "BOX 0,0 10,10 5", "ERASE 5,0 \"\""]);
+        assert_eq!(left, 1);
+    }
+    /// The volume of the only solid, and what the command line said.
+    fn volume_after(lines: &[&str]) -> (f64, String) {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        for line in lines {
+            let _ = app.run_command_line(line);
+        }
+        let i = app.active_tab;
+        let handle = app.tabs[i]
+            .scene
+            .session
+            .document
+            .entities()
+            .find(|entity| matches!(entity, document::EntityType::Solid3D(_)))
+            .map(|entity| entity.common().handle)
+            .expect("the solid");
+        app.tabs[i].scene.restore_solid_models(&[handle]);
+        let volume = ocs_solid::model::volume(&app.tabs[i].scene.models.solid_models[&handle]).expect("a volume");
+        (volume, app.command_line.history_plain_text())
+    }
+
+    #[test]
+    fn a_point_on_a_face_picks_that_face() {
+        let (volume, said) = volume_after(&["BOX 0,0 10,10 5", "SOLIDEDIT F E 5,5,5 \"\" 3"]);
+        assert!((volume - 800.0).abs() < 1.0e-6, "{volume}: {said}");
+    }
+
+    #[test]
+    fn a_miss_at_a_face_prompt_is_reported() {
+        let (volume, said) = volume_after(&["BOX 0,0 10,10 5", "SOLIDEDIT F E 5,5,40"]);
+        assert!((volume - 500.0).abs() < 1.0e-6);
+        assert!(said.contains("Nothing found at that point."), "{said}");
+        let (_, said) = volume_after(&["BOX 0,0 10,10 5", "SOLIDEDIT F E ALL"]);
+        assert!(said.contains("Select a 3D solid."), "{said}");
+    }
 }

@@ -5,7 +5,7 @@
 //!
 //! Measures the REAL selection-rebuild aggregation entry production calls:
 //! `aggregate_sections` (reached through the `#[doc(hidden)]`
-//! `PropSection::aggregate_selection` bridge), exactly as the selection-rebuild
+//! `app::aggregate_selection` bridge), exactly as the selection-rebuild
 //! block in `src/app/properties.rs::refresh_properties` invokes it for a
 //! multi-selection: identity working plane (no UCS transform), document-free
 //! rows, `text_style_names` collected from the document's text-style table.
@@ -121,7 +121,7 @@ fn scenario_entity(i: usize, identical: bool) -> EntityType {
 fn sink_of(sections: &[PropSection]) -> (u64, u64) {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut rows = 0u64;
-    let mut mix = |hash: &mut u64, bytes: &[u8]| {
+    let mix = |hash: &mut u64, bytes: &[u8]| {
         for byte in bytes {
             *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
@@ -147,7 +147,7 @@ fn run_scenario(label: &str, n: usize, identical: bool) {
         handles.push(scene.add_entity(scenario_entity(i, identical)));
     }
     let text_style_names: Vec<String> = scene
-        .document
+        .session.document
         .text_styles
         .iter()
         .map(|style| style.name.clone())
@@ -159,7 +159,7 @@ fn run_scenario(label: &str, n: usize, identical: bool) {
         .map(|&handle| {
             (
                 handle,
-                scene.document.get_entity(handle).expect("committed entity"),
+                scene.session.document.get_entity(handle).expect("committed entity"),
             )
         })
         .collect();
@@ -170,8 +170,10 @@ fn run_scenario(label: &str, n: usize, identical: bool) {
     let calls = WARMUP + RUNS * ITERATIONS;
 
     for _ in 0..WARMUP {
-        let sections =
-            PropSection::aggregate_selection(black_box(&selected), black_box(&text_style_names));
+        let sections = OpenCADStudio::app::aggregate_selection(
+            black_box(&selected),
+            black_box(&text_style_names),
+        );
         let (rows, hash) = sink_of(&sections);
         rows_acc = rows_acc.wrapping_add(rows);
         hash_acc = hash_acc.wrapping_add(hash);
@@ -180,7 +182,7 @@ fn run_scenario(label: &str, n: usize, identical: bool) {
         let mut acc_ms = 0.0;
         for _ in 0..ITERATIONS {
             let start = Instant::now();
-            let sections = PropSection::aggregate_selection(
+            let sections = OpenCADStudio::app::aggregate_selection(
                 black_box(&selected),
                 black_box(&text_style_names),
             );
@@ -216,7 +218,7 @@ build-only pass {build_ms:.4} ms ({build_rows} pre-merge rows)"
 fn main() {
     println!(
         "properties selection aggregation: production entry `aggregate_sections` \
-(`PropSection::aggregate_selection` bridge), {RUNS}x{ITERATIONS} calls/sample + {WARMUP} warmup"
+(`app::aggregate_selection` bridge), {RUNS}x{ITERATIONS} calls/sample + {WARMUP} warmup"
     );
     run_scenario("(a) 500 identical lines      ", 500, true);
     run_scenario("(b) 500 mixed lines/circles  ", 500, false);

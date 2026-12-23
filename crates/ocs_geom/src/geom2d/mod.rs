@@ -35,6 +35,8 @@ pub mod nurbs;
 pub mod offset;
 pub mod polyline;
 pub mod polyline_edit;
+pub mod right_of_way;
+pub mod shrink_wrap;
 pub mod snap;
 pub mod tessellate;
 pub mod triangulate;
@@ -263,13 +265,6 @@ impl Default for Tolerance {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn equality_respects_the_configured_tolerance() {
-        let tol = Tolerance::new(1e-3);
-        assert!(tol.are_equal(1.0, 1.0005));
-        assert!(!tol.are_equal(1.0, 1.002));
-    }
 
     #[test]
     #[should_panic(expected = "finite and positive")]

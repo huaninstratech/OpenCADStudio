@@ -104,121 +104,24 @@ fn main() {
         }
     );
 
-    write_command_summaries();
-
-    write_icon_pairs();
-
-    // Release builds generate the icon before compiling.
+    // Release builds generate the icon before compiling. The script runs on
+    // the host, but it is the target that says whether there is a Windows
+    // program to embed the icon in: a Windows machine building the web app or
+    // the Android app has none, and no resource can be compiled for them.
     #[cfg(windows)]
     {
-        println!("cargo:rerun-if-changed=packaging/windows/AppIcon.ico");
-        if Path::new("packaging/windows/AppIcon.ico").exists() {
+        let windows_target = std::env::var("TARGET").is_ok_and(|t| t.contains("-windows-"));
+        if windows_target && Path::new("packaging/windows/AppIcon.ico").exists() {
+            println!("cargo:rerun-if-changed=packaging/windows/AppIcon.ico");
             let mut res = winresource::WindowsResource::new();
             res.set_icon("packaging/windows/AppIcon.ico");
             res.set("ProductVersion", &full_version);
             res.set("FileVersion", &app_version);
             if let Err(e) = res.compile() {
-                println!("cargo:warning=failed to embed Windows icon: {e}");
+                panic!("failed to embed Windows icon: {e}");
             }
         }
     }
-}
-
-/// Pair every icon drawn for 32 px (`assets/icons/32/<p>`) with its 16 px
-/// drawing (`assets/icons/<p>`) in `$OUT_DIR/icon_pairs.rs`, so the UI can
-/// find the large art from the small art's bytes.
-fn write_icon_pairs() {
-    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
-    let icons = manifest.join("assets").join("icons");
-    // A missing watched path makes Cargo rerun the script on every build.
-    if icons.is_dir() {
-        println!("cargo:rerun-if-changed=assets/icons");
-    }
-    let large_root = icons.join("32");
-    let mut relative = Vec::new();
-    collect_svgs(&large_root, &large_root, &mut relative);
-    relative.sort();
-
-    let mut source = String::from("pub static ICON_PAIRS: &[(&[u8], &[u8])] = &[\n");
-    for path in &relative {
-        let small = icons.join(path);
-        if !small.is_file() {
-            println!(
-                "cargo:warning=assets/icons/32/{} has no 16 px partner",
-                path.display()
-            );
-            continue;
-        }
-        let large = large_root.join(path);
-        source.push_str(&format!(
-            "    (include_bytes!({:?}), include_bytes!({:?})),\n",
-            small.display().to_string(),
-            large.display().to_string()
-        ));
-    }
-    source.push_str("];\n");
-    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("icon_pairs.rs");
-    std::fs::write(out, source).expect("write icon_pairs.rs");
-}
-
-/// Every `.svg` below `dir`, as a path relative to `root`.
-fn collect_svgs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_svgs(root, &path, out);
-        } else if path.extension().is_some_and(|ext| ext == "svg") {
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_path_buf());
-            }
-        }
-    }
-}
-
-/// One-line summaries of commands and system variables, taken from the
-/// `summary:` front matter of the wiki source pages, as a sorted
-/// `(NAME, summary)` table for the command line's suggestion list.
-fn write_command_summaries() {
-    let mut entries: Vec<(String, String)> = Vec::new();
-    for dir in ["docs/wiki/commands", "docs/wiki/sysvars"] {
-        let Ok(files) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        println!("cargo:rerun-if-changed={dir}");
-        for file in files.flatten() {
-            let path = file.path();
-            if path.extension().is_none_or(|ext| ext != "md") {
-                continue;
-            }
-            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let summary = text
-                .lines()
-                .skip(1)
-                .take_while(|line| *line != "---")
-                .find_map(|line| line.strip_prefix("summary:"))
-                .map(|s| s.trim().replace('`', ""));
-            if let Some(summary) = summary.filter(|s| !s.is_empty()) {
-                entries.push((name.to_ascii_uppercase(), summary));
-            }
-        }
-    }
-    entries.sort();
-    entries.dedup_by(|a, b| a.0 == b.0);
-    let mut out = String::from("&[\n");
-    for (name, summary) in &entries {
-        out.push_str(&format!("    ({name:?}, {summary:?}),\n"));
-    }
-    out.push_str("]\n");
-    let path = Path::new(&std::env::var("OUT_DIR").expect("OUT_DIR")).join("command_summaries.rs");
-    std::fs::write(path, out).expect("write command summaries");
 }
 
 /// Watch actual Git paths: `.git` is a file in linked worktrees. Missing

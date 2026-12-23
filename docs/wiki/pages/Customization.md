@@ -16,7 +16,7 @@
 | **Drafting** | Drafting rotation, polar tracking increment, snap marker size, and the Drafting Settings. |
 | **Modeling** | 3D display tools: the ViewCube and the UCS icon. |
 | **Selection** | Pickbox and aperture size, selection modes (Shift to add, the picker for overlapping objects), visual effects. |
-| **User Preferences** | Navigation style, mouse wheel and touchpad zoom, text and dimension behaviour, the 3D mouse. |
+| **User Preferences** | Navigation style, mouse wheel and touchpad zoom, how typed numbers are read, text and dimension behaviour, the 3D mouse. |
 | **Graphics** | The graphics backend and display quality. |
 
 Settings are stored in the settings folder; see [Installation](Installation#where-your-settings-live).
@@ -44,7 +44,7 @@ WALL,   *MLINE
 Elsewhere:
 
 - **Quick Access Toolbar**: the arrow at its end adds or removes commands.
-- **Right-click menus**: **Customize…** at the bottom of a right-click menu hides rows you do not use and adds your own commands under **My commands**.
+- **Right-click menus**: **Customize…** at the bottom of a right-click menu hides rows you do not use and adds your own commands under **My commands**. Your commands show at the bottom of the menu, just above **Customize…**. In the add field, type a command name or alias (the matching commands are listed under it, click one to add it), `--` for a separator line, or `>Name` to start a group: the commands after it, up to the next line, open from a submenu called *Name*.
 
 <img src="images/icons/cui_export.svg" width="24" alt=""> `CUIEXPORT` saves your keyboard shortcuts to a file and <img src="images/icons/cui_import.svg" width="24" alt=""> `CUIIMPORT` loads them, for example on another computer.
 

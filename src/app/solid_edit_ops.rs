@@ -274,17 +274,9 @@ fn carried(before: &Brep, after: &Brep, faces: &FaceColors, edges: &EdgeColors) 
     (out_faces, out_edges)
 }
 
-/// The planar faces `picked` moved by the rigid motion `point`/`vector`, one at a time: a face
-/// sliding within its plane stays, one moving along its normal is offset, one that turns is
-/// drafted about where its old and new planes meet. `None` for a curved face.
-// ponytail: planar faces only. Solidcore has no general face tweak yet, so a curved face (a
-// hole's wall) is refused until it has one.
-fn moved_planar_faces(
-    body: &Brep,
-    picked: &[u32],
-    point: impl Fn(DVec3) -> DVec3,
-    vector: impl Fn(DVec3) -> DVec3,
-) -> Option<Brep> {
+/// The faces `picked` turned `angle` about `axis` through `origin`, then moved by `shift`, one
+/// at a time; their neighbours extend or trim to meet them.
+fn moved_faces(body: &Brep, picked: &[u32], shift: DVec3, origin: DVec3, axis: DVec3, angle: f64) -> Option<Brep> {
     let surfaces = picked
         .iter()
         .map(|face| body.faces.get(*face as usize).map(|node| node.surface.clone()))
@@ -293,29 +285,7 @@ fn moved_planar_faces(
     for surface in surfaces {
         // Earlier faces' edits renumber the faces; an unmoved face keeps its surface.
         let face = out.faces.iter().position(|node| node.surface == surface)? as u32;
-        let (origin, normal) = model::face_plane(&out, face)?;
-        let (p, n) = (DVec3::from_array(origin), DVec3::from_array(normal));
-        let (p2, n2) = (point(p), vector(n).try_normalize()?);
-        let hinge = n.cross(n2);
-        if hinge.length() <= 1e-9 {
-            let distance = (p2 - p).dot(n);
-            if distance.abs() > 1e-12 {
-                out = model::offset_faces(&out, &[face], distance).ok()?;
-            }
-            continue;
-        }
-        let h = hinge.normalize();
-        let c = n.dot(n2);
-        let (a, b) = (n.dot(p), n2.dot(p2));
-        let on_hinge = ((a - b * c) * n + (b - a * c) * n2) / (1.0 - c * c);
-        // The face is parallel to the pull and turns about the hinge in the neutral plane.
-        let pull = h.cross(n);
-        let mut along = n2.cross(h);
-        if along.dot(pull) < 0.0 {
-            along = -along;
-        }
-        let angle = (-along.dot(n)).atan2(along.dot(pull));
-        out = model::draft(&out, &[face], on_hinge.to_array(), pull.to_array(), pull.to_array(), angle).ok()?;
+        out = model::transform_face(&out, face, shift.to_array(), origin.to_array(), axis.to_array(), angle).ok()?;
     }
     Some(out)
 }
@@ -328,13 +298,77 @@ fn fresh_common(source: &EntityCommon) -> EntityCommon {
 }
 
 impl super::OpenCADStudio {
+    /// Outline the faces the active solid edit has picked so far (they stay
+    /// shown after the click, until the command ends). Rebuilt only when
+    /// the picks change.
+    pub(in crate::app) fn refresh_picked_faces(&mut self, i: usize) {
+        use std::hash::{Hash, Hasher};
+        let tab = &mut self.tabs[i];
+        let picks = tab
+            .active_cmd
+            .as_ref()
+            .and_then(|command| command.host_display().and_then(|c| c.picked_faces()));
+        let key = picks.map_or(0, |(handle, picks)| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            handle.value().hash(&mut hasher);
+            for pick in picks {
+                match pick {
+                    FacePick::Add(p) => (0u8, p.to_array().map(f64::to_bits)).hash(&mut hasher),
+                    FacePick::Remove(p) => (1u8, p.to_array().map(f64::to_bits)).hash(&mut hasher),
+                    FacePick::All => 2u8.hash(&mut hasher),
+                }
+            }
+            hasher.finish() | 1
+        });
+        if picks.is_none() {
+            // Other part picks (surface edges, mesh faces): each keeps the
+            // halo of what it named.
+            let parts = tab
+                .active_cmd
+                .as_ref()
+                .and_then(|command| command.entity_pick_options())
+                .map_or(Vec::new(), |c| c.entity_picked_parts());
+            let key = if parts.is_empty() {
+                0
+            } else {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                for (handle, point, part) in &parts {
+                    (handle.value(), point.to_array().map(f64::to_bits), *part as u8).hash(&mut hasher);
+                }
+                hasher.finish() | 1
+            };
+            if key != tab.scene.picked_faces_key() {
+                tab.scene.set_picked_part_points(key, &parts);
+            }
+            return;
+        }
+        if key == tab.scene.picked_faces_key() {
+            return;
+        }
+        let edges = tab
+            .active_cmd
+            .as_ref()
+            .is_some_and(|command| command.host_display().is_some_and(|c| c.picks_edges()));
+        let parts = picks.and_then(|(handle, picks)| {
+            tab.scene.restore_solid_models(&[handle]);
+            let body = tab.scene.models.solid_models.get(&handle)?;
+            let parts = if edges { picked_edges(body, picks) } else { picked_faces(body, picks) };
+            Some((handle, parts.unwrap_or_default()))
+        });
+        tab.scene.set_picked_parts(
+            key,
+            parts.as_ref().map(|(handle, parts)| (*handle, &parts[..])),
+            edges,
+        );
+    }
+
     pub(super) fn solid_edit(&mut self, request: SolidEditRequest) -> Task<Message> {
         let i = self.active_tab;
         let handle = request.handle;
         if self.reject_locked_edit(i, handle) {
             return Task::none();
         }
-        let Some(source) = self.tabs[i].scene.document.get_entity(handle).cloned() else {
+        let Some(source) = self.tabs[i].scene.session.document.get_entity(handle).cloned() else {
             return Task::none();
         };
         if !matches!(source, EntityType::Solid3D(_)) {
@@ -344,7 +378,7 @@ impl super::OpenCADStudio {
         }
         let solid = acis_of(&source).and_then(painted).or_else(|| {
             self.tabs[i].scene.restore_solid_models(&[handle]);
-            let body = self.tabs[i].scene.solid_models.get(&handle)?.clone();
+            let body = self.tabs[i].scene.models.solid_models.get(&handle)?.clone();
             Some(Painted { body, faces: HashMap::new(), edges: HashMap::new() })
         });
         let Some(Painted { body, mut faces, mut edges }) = solid else {
@@ -378,8 +412,7 @@ impl super::OpenCADStudio {
                 let Some(picked) = picked_faces(&body, &request.picks) else {
                     return unresolved(self);
                 };
-                let shift = *to - *from;
-                moved_planar_faces(&body, &picked, |p| p + shift, |v| v)
+                moved_faces(&body, &picked, *to - *from, DVec3::ZERO, DVec3::Z, 0.0)
             }
             SolidEditAction::RotateFaces { origin, axis, angle } => {
                 let Some(picked) = picked_faces(&body, &request.picks) else {
@@ -388,10 +421,7 @@ impl super::OpenCADStudio {
                 let Some(axis) = axis.try_normalize() else {
                     return failed(self);
                 };
-                let (sin, cos) = angle.sin_cos();
-                let turn = move |v: DVec3| v * cos + axis.cross(v) * sin + axis * axis.dot(v) * (1.0 - cos);
-                let origin = *origin;
-                moved_planar_faces(&body, &picked, move |p| origin + turn(p - origin), turn)
+                moved_faces(&body, &picked, DVec3::ZERO, *origin, axis, *angle)
             }
             SolidEditAction::OffsetFaces { distance } => {
                 let Some(picked) = picked_faces(&body, &request.picks) else {
@@ -533,7 +563,7 @@ impl super::OpenCADStudio {
                 .push_error(crate::t!("The solid could not be updated.").as_ref());
             return false;
         }
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         self.tabs[i].scene.select_entity(handle, false);
         self.tabs[i].dirty = true;
         self.refresh_properties();
@@ -588,7 +618,7 @@ impl super::OpenCADStudio {
         delete_tool: bool,
     ) -> Task<Message> {
         let i = self.active_tab;
-        let Some(tool_entity) = self.tabs[i].scene.document.get_entity(tool).cloned() else {
+        let Some(tool_entity) = self.tabs[i].scene.session.document.get_entity(tool).cloned() else {
             return Task::none();
         };
         let result = if let Some(tool_body) = acis_of(&tool_entity).and_then(painted) {
@@ -699,13 +729,13 @@ impl super::OpenCADStudio {
         let i = self.active_tab;
         let mut entities = Vec::new();
         for handle in handles {
-            let Some(entity) = self.tabs[i].scene.document.get_entity(*handle) else {
+            let Some(entity) = self.tabs[i].scene.session.document.get_entity(*handle) else {
                 continue;
             };
             let common = fresh_common(entity.common());
             let solid = acis_of(entity).and_then(painted).or_else(|| {
                 self.tabs[i].scene.restore_solid_models(&[*handle]);
-                let body = self.tabs[i].scene.solid_models.get(handle)?.clone();
+                let body = self.tabs[i].scene.models.solid_models.get(handle)?.clone();
                 Some(Painted { body, faces: HashMap::new(), edges: HashMap::new() })
             });
             let Some(solid) = solid else {
@@ -763,4 +793,155 @@ fn entity_curves(entity: &EntityType) -> Option<Vec<(solidcore_ops::sweep::Curve
         }
         _ => return None,
     })
+}
+
+/// Points along an edge curve over `span`, its ends included.
+fn edge_points(curve: &r::Curve, span: [f64; 2], count: usize) -> Vec<DVec3> {
+    (0..=count)
+        .filter_map(|k| {
+            let t = span[0] + (span[1] - span[0]) * k as f64 / count as f64;
+            ocs_solid::geometry::point_on(curve, t).map(DVec3::from_array)
+        })
+        .collect()
+}
+
+fn polyline_distance(p: DVec3, points: &[DVec3]) -> f64 {
+    points
+        .windows(2)
+        .map(|w| {
+            let d = w[1] - w[0];
+            let t = if d.length_squared() > 0.0 { ((p - w[0]).dot(d) / d.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+            p.distance(w[0] + d * t)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+impl super::OpenCADStudio {
+    /// The curves where the surfaces and solids `handles` meet one another: each edge imprinting
+    /// one on another adds, drawn in the first one's layer and colour.
+    pub(super) fn extract_intersections(&mut self, i: usize, handles: &[Handle]) -> Result<String, String> {
+        let bodies: Vec<(EntityCommon, Brep)> = handles
+            .iter()
+            .filter_map(|h| {
+                let common = fresh_common(self.tabs[i].scene.session.document.get_entity(*h)?.common());
+                Some((common, self.surfacing_body(i, *h)?))
+            })
+            .collect();
+        if bodies.len() < 2 {
+            return Err(crate::t!("Select at least two surfaces or solids.").into_owned());
+        }
+        let mut entities = Vec::new();
+        for a in 0..bodies.len() {
+            for b in a + 1..bodies.len() {
+                let (body, tool) = (&bodies[a].1, &bodies[b].1);
+                let Ok((imprinted, true)) = model::imprint(body, tool) else { continue };
+                let tolerance = model::size(body).max(1e-9) * 1e-6;
+                let old: Vec<Vec<DVec3>> = body
+                    .edges
+                    .iter()
+                    .filter_map(|e| ocs_solid::geometry::labelled(body, e))
+                    .map(|(c, span)| edge_points(&c, span, 64))
+                    .collect();
+                // An edge is new where its middle lies on no edge the body had.
+                let new: Vec<u32> = imprinted
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, e)| {
+                        let (c, span) = ocs_solid::geometry::labelled(&imprinted, e)?;
+                        let middle = DVec3::from_array(ocs_solid::geometry::point_on(&c, (span[0] + span[1]) / 2.0)?);
+                        old.iter().all(|points| polyline_distance(middle, points) > tolerance).then_some(k as u32)
+                    })
+                    .collect();
+                entities.extend(edge_entities(&imprinted, &new, &EdgeColors::new(), &bodies[a].0, DVec3::ZERO));
+            }
+        }
+        if entities.is_empty() {
+            return Err(crate::t!("The objects do not intersect.").into_owned());
+        }
+        self.push_undo_snapshot(i, "EXTRACTINTERSECTIONS");
+        let count = self.commit_new_curves(entities);
+        Ok(crate::tf!("{count} intersection curve(s) extracted.").into_owned())
+    }
+
+    /// OFFSETEDGE: the outer edges of the planar face picked at `at` on `handle`, offset in its
+    /// plane through `through` as a closed polyline; `rounded` rounds the corners.
+    pub(super) fn offset_edge(&mut self, i: usize, handle: Handle, at: DVec3, through: DVec3, rounded: bool) -> Result<String, String> {
+        let (body, face) = self.surfacing_face(i, handle, at).ok_or_else(|| crate::t!("Select a planar face.").into_owned())?;
+        let (origin, normal) = model::face_plane(&body, face).ok_or_else(|| crate::t!("Select a planar face.").into_owned())?;
+        let node = &body.faces[face as usize];
+        let Some(r::Loop::Edges { edges }) = node.loops.first() else {
+            return Err(crate::t!("Select a planar face.").into_owned());
+        };
+        // The loop in the face plane's object coordinates: circular edges as bulged spans (at
+        // most a half turn each), other curves divided finely.
+        let normal = DVec3::from_array(normal);
+        let (ax, ay) = ocs_axes(normal);
+        let flat = |p: DVec3| [p.dot(ax), p.dot(ay)];
+        let elevation = DVec3::from_array(origin).dot(normal);
+        use ocs_geom::geom2d::{offset_polyline_with_gap, OffsetGap, Polyline, PolylineVertex};
+        let mut vertices: Vec<PolylineVertex> = Vec::new();
+        for used in edges {
+            let edge = body.edges.get(used.edge as usize).ok_or("no edge")?;
+            let (curve, span) = ocs_solid::geometry::labelled(&body, edge).ok_or("no edge")?;
+            if let r::Curve::Circle { frame, .. } = &curve {
+                let axis = DVec3::from_array(frame.x_axis).cross(DVec3::from_array(frame.y_axis));
+                let total = span[1] - span[0];
+                let mut sweep = if axis.dot(normal) > 0.0 { total } else { -total };
+                if !used.forward {
+                    sweep = -sweep;
+                }
+                let count = (total / std::f64::consts::PI).ceil().max(1.0) as usize;
+                for k in 0..count {
+                    let share = total * k as f64 / count as f64;
+                    let t = if used.forward { span[0] + share } else { span[1] - share };
+                    let point = ocs_solid::geometry::point_on(&curve, t).ok_or("no edge")?;
+                    vertices.push(PolylineVertex { position: flat(DVec3::from_array(point)), bulge: (sweep / count as f64 / 4.0).tan() });
+                }
+                continue;
+            }
+            let count = if matches!(curve, r::Curve::Line { .. }) { 1 } else { 48 };
+            let mut points = edge_points(&curve, span, count);
+            if !used.forward {
+                points.reverse();
+            }
+            points.pop();
+            vertices.extend(points.iter().map(|p| PolylineVertex { position: flat(*p), bulge: 0.0 }));
+        }
+        if vertices.len() < 2 {
+            return Err(crate::t!("Select a planar face.").into_owned());
+        }
+        let source = Polyline { vertices, closed: true };
+        let side = flat(through);
+        let distance = ocs_geom::geom2d::distance_to(&ocs_geom::geom2d::Curve::Polyline(source.clone()), side);
+        let gap = if rounded { OffsetGap::Fillet } else { OffsetGap::Extend };
+        let offsets = offset_polyline_with_gap(&source, distance, side, gap);
+        if offsets.is_empty() {
+            return Err(crate::t!("The face cannot be offset that far.").into_owned());
+        }
+        let common = fresh_common(self.tabs[i].scene.session.document.get_entity(handle).ok_or("no object")?.common());
+        let entities: Vec<EntityType> = offsets
+            .iter()
+            .map(|polyline| {
+                let mut entity = document::entities::LwPolyline::new();
+                entity.vertices = polyline
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        let mut vertex = document::entities::LwVertex::from_coords(v.position[0], v.position[1]);
+                        vertex.bulge = v.bulge;
+                        vertex
+                    })
+                    .collect();
+                entity.is_closed = polyline.closed;
+                entity.elevation = elevation;
+                entity.normal = vector(normal.to_array());
+                entity.common = common.clone();
+                EntityType::LwPolyline(entity)
+            })
+            .collect();
+        self.push_undo_snapshot(i, "OFFSETEDGE");
+        self.commit_new_curves(entities);
+        Ok(String::new())
+    }
 }

@@ -21,7 +21,7 @@ mod bedit_characterization_tests {
         );
         let insert = app.tabs[tab]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(Insert::new(
                 "BLK",
                 Vector3::new(100.0, 0.0, 0.0),
@@ -34,7 +34,7 @@ mod bedit_characterization_tests {
     fn block_members(app: &OpenCADStudio, name: &str) -> Vec<Handle> {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .block_records
             .get(name)
             .map(|br| br.entity_handles.clone())
@@ -48,7 +48,7 @@ mod bedit_characterization_tests {
         block_members(app, name)
             .into_iter()
             .map(|h| {
-                let e = app.tabs[tab].scene.document.get_entity(h);
+                let e = app.tabs[tab].scene.session.document.get_entity(h);
                 (h, format!("{e:?}"))
             })
             .collect()
@@ -115,7 +115,7 @@ mod bedit_characterization_tests {
         let tab = app.active_tab;
         let line = app.tabs[tab]
             .scene
-            .document
+            .session.document
             .add_entity(document::EntityType::Line(Line::from_points(
                 Vector3::ZERO,
                 Vector3::new(1.0, 0.0, 0.0),
@@ -166,7 +166,7 @@ mod bedit_characterization_tests {
         let tab = app.active_tab;
         app.tabs[tab]
             .scene
-            .document
+            .session.document
             .block_records
             .get_mut("BLK")
             .expect("block record")
@@ -302,7 +302,7 @@ mod bedit_characterization_tests {
         app.push_undo_snapshot(tab, "modify inside BEDIT");
         app.tabs[tab]
             .scene
-            .document
+            .session.document
             .get_entity_mut(line)
             .map(|e| {
                 if let EntityType::Line(l) = e {
@@ -350,7 +350,7 @@ mod bedit_characterization_tests {
         );
         let dangling = members
             .iter()
-            .filter(|h| app.tabs[tab].scene.document.get_entity(**h).is_none())
+            .filter(|h| app.tabs[tab].scene.session.document.get_entity(**h).is_none())
             .count();
         assert_eq!(dangling, 0, "every member must have an entity");
         assert!(
@@ -393,7 +393,7 @@ mod bedit_characterization_tests {
         );
         let other_insert = app.tabs[tab]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(Insert::new(
                 "OTHER",
                 Vector3::new(200.0, 0.0, 0.0),
@@ -438,14 +438,6 @@ mod bedit_characterization_tests {
     /// earlier behaviour.
     #[test]
     fn picklocked_off_makes_locked_layer_objects_unselectable() {
-        struct Restore(bool);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                crate::scene::set_pick_locked(self.0);
-            }
-        }
-        let _restore = Restore(crate::scene::pick_locked());
-
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
         let tab = app.active_tab;
@@ -463,7 +455,7 @@ mod bedit_characterization_tests {
             .add_entity(document::EntityType::Line(line));
         app.tabs[tab]
             .scene
-            .document
+            .session.document
             .layers
             .get_mut("BASE")
             .expect("the layer of the line exists")
@@ -476,7 +468,7 @@ mod bedit_characterization_tests {
         app.tabs[tab].scene.select_entity(free, false);
 
         let _ = app.run_command_line("SETVAR PICKLOCKED 0");
-        assert!(!crate::scene::pick_locked());
+        assert!(!app.prefs.pick_locked);
         let scene = &mut app.tabs[tab].scene;
         assert!(scene.passes_selection_filter(free));
         assert!(!scene.passes_selection_filter(locked));
@@ -486,7 +478,7 @@ mod bedit_characterization_tests {
             .map(|(h, _)| h)
             .collect();
         assert_eq!(selected, vec![free], "the locked line left the selection");
-        scene.deselect_all();
+        scene.session.deselect_all();
         assert_eq!(
             scene.select_all_visible(),
             1,
@@ -521,7 +513,7 @@ mod bedit_characterization_tests {
 
         app.tabs[tab]
             .scene
-            .document
+            .session.document
             .layers
             .get_mut("LOCKED_LAYER")
             .expect("LOCKED_LAYER must exist")
@@ -548,6 +540,17 @@ mod bedit_characterization_tests {
             fn on_enter(&mut self) -> CmdResult {
                 CmdResult::Done
             }
+
+            fn selection_options(&self) -> Option<&dyn crate::command::SelectionOptions> {
+                Some(self)
+            }
+
+            fn selection_options_mut(&mut self) -> Option<&mut dyn crate::command::SelectionOptions> {
+                Some(self)
+            }
+        }
+
+        impl crate::command::SelectionOptions for MockCmd {
             fn selection_rejects_locked_layers(&self) -> bool {
                 self.rejects
             }

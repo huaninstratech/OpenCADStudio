@@ -3,6 +3,7 @@ use crate::scene::model::object::PropValue;
 use document::entities::{Insert, Line};
 use document::types::Vector3;
 use document::{EntityType, Handle};
+use crate::ui::properties::PropMsg;
 
 /// The fixture reference is given its own evaluated `*U` copy, the way a
 /// visibility state change isolates an instance, and the definition carries a
@@ -11,13 +12,13 @@ fn anonymous_reference(app: &mut OpenCADStudio) -> Handle {
     let i = app.active_tab;
     let definition = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get("EDIT_ME")
         .unwrap()
         .handle;
     let parameter = {
-        let doc = &mut app.tabs[i].scene.document;
+        let doc = &mut app.tabs[i].scene.session.document;
         if let Some(record) = doc.block_records.get_mut("EDIT_ME") {
             record.units = 1;
         }
@@ -30,7 +31,7 @@ fn anonymous_reference(app: &mut OpenCADStudio) -> Handle {
     let _ = parameter;
     let reference = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new(
             "EDIT_ME",
             Vector3::new(0., 120., 0.),
@@ -66,7 +67,7 @@ fn block_reference_properties_hide_internal_records_and_name_the_definition() {
     let (mut app, _) = fixture();
     let reference = anonymous_reference(&mut app);
     let i = app.active_tab;
-    app.tabs[i].scene.selected.clear();
+    app.tabs[i].scene.session.selection_set.selected.clear();
     app.tabs[i].scene.select_entity(reference, true);
     app.tabs[i].selected_handle = Some(reference);
     app.refresh_properties();
@@ -99,7 +100,7 @@ fn block_reference_name_row_stays_editable_through_its_definition() {
     let (mut app, _) = fixture();
     let reference = anonymous_reference(&mut app);
     let i = app.active_tab;
-    app.tabs[i].scene.selected.clear();
+    app.tabs[i].scene.session.selection_set.selected.clear();
     app.tabs[i].scene.select_entity(reference, true);
     app.tabs[i].selected_handle = Some(reference);
     app.refresh_properties();
@@ -119,16 +120,16 @@ fn block_reference_name_row_stays_editable_through_its_definition() {
         options.iter().any(|option| option == "EDIT_ME"),
         "{options:?}"
     );
-    let evaluated = match app.tabs[i].scene.document.get_entity(reference) {
+    let evaluated = match app.tabs[i].scene.session.document.get_entity(reference) {
         Some(EntityType::Insert(insert)) => insert.block_name.clone(),
         _ => panic!("the reference vanished"),
     };
     assert!(evaluated.starts_with("*U"), "{evaluated}");
-    let _ = app.update(Message::PropGeomChoiceChanged {
+    let _ = app.update(Message::Prop(PropMsg::GeomChoiceChanged {
         field: "block",
         value: "EDIT_ME".into(),
-    });
-    let doc = &app.tabs[i].scene.document;
+    }));
+    let doc = &app.tabs[i].scene.session.document;
     let Some(EntityType::Insert(insert)) = doc.get_entity(reference) else {
         panic!("the reference vanished");
     };
@@ -146,7 +147,7 @@ fn block_reference_name_typing_renames_the_authored_definition() {
     let (mut app, _) = fixture();
     let reference = anonymous_reference(&mut app);
     let i = app.active_tab;
-    app.tabs[i].scene.selected.clear();
+    app.tabs[i].scene.session.selection_set.selected.clear();
     app.tabs[i].scene.select_entity(reference, true);
     app.tabs[i].selected_handle = Some(reference);
     app.refresh_properties();
@@ -154,8 +155,8 @@ fn block_reference_name_typing_renames_the_authored_definition() {
         crate::ui::properties::FieldKey::Geom("block"),
         "RENAMED".into(),
     );
-    let _ = app.update(Message::PropGeomCommit("block"));
-    let doc = &app.tabs[i].scene.document;
+    let _ = app.update(Message::Prop(PropMsg::GeomCommit("block")));
+    let doc = &app.tabs[i].scene.session.document;
     assert!(
         doc.block_records.get("RENAMED").is_some(),
         "the definition was not renamed"
@@ -212,24 +213,24 @@ fn block_reference_name_choice_drops_the_evaluated_link() {
             Vector3::UNIT_Y,
         ))],
     );
-    if let Some(record) = app.tabs[i].scene.document.block_records.get_mut("OTHER") {
+    if let Some(record) = app.tabs[i].scene.session.document.block_records.get_mut("OTHER") {
         record.units = 6;
     }
-    app.tabs[i].scene.selected.clear();
+    app.tabs[i].scene.session.selection_set.selected.clear();
     app.tabs[i].scene.select_entity(reference, true);
     app.tabs[i].selected_handle = Some(reference);
     app.refresh_properties();
     assert_eq!(row(&app, "block_unit"), "Inches");
-    let evaluated = match app.tabs[i].scene.document.get_entity(reference) {
+    let evaluated = match app.tabs[i].scene.session.document.get_entity(reference) {
         Some(EntityType::Insert(insert)) => insert.block_name.clone(),
         _ => panic!("the reference vanished"),
     };
-    let _ = app.update(Message::PropGeomChoiceChanged {
+    let _ = app.update(Message::Prop(PropMsg::GeomChoiceChanged {
         field: "block",
         value: "OTHER".into(),
-    });
+    }));
     app.refresh_properties();
-    let doc = &app.tabs[i].scene.document;
+    let doc = &app.tabs[i].scene.session.document;
     let Some(EntityType::Insert(insert)) = doc.get_entity(reference) else {
         panic!("the reference vanished");
     };
@@ -263,7 +264,7 @@ fn block_reference_name_choice_drops_the_evaluated_link() {
 fn add_unrelated_data(app: &mut OpenCADStudio, reference: Handle) -> Handle {
     use document::objects::{Dictionary, ObjectType};
     use document::xdata::{ExtendedDataRecord, XDataValue};
-    let doc = &mut app.tabs[app.active_tab].scene.document;
+    let doc = &mut app.tabs[app.active_tab].scene.session.document;
     if let Some(EntityType::Insert(insert)) = doc.get_entity_mut(reference) {
         let mut record = ExtendedDataRecord::new("OCS_KEEP");
         record.add_value(XDataValue::String("keep".into()));
@@ -297,11 +298,11 @@ fn block_reference_name_typing_an_existing_block_repoints_the_reference() {
             Vector3::UNIT_Y,
         ))],
     );
-    if let Some(record) = app.tabs[i].scene.document.block_records.get_mut("OTHER") {
+    if let Some(record) = app.tabs[i].scene.session.document.block_records.get_mut("OTHER") {
         record.units = 6;
     }
     let sibling = add_unrelated_data(&mut app, reference);
-    app.tabs[i].scene.selected.clear();
+    app.tabs[i].scene.session.selection_set.selected.clear();
     app.tabs[i].scene.select_entity(reference, true);
     app.tabs[i].selected_handle = Some(reference);
     app.refresh_properties();
@@ -309,8 +310,8 @@ fn block_reference_name_typing_an_existing_block_repoints_the_reference() {
         crate::ui::properties::FieldKey::Geom("block"),
         "OTHER".into(),
     );
-    let _ = app.update(Message::PropGeomCommit("block"));
-    let doc = &app.tabs[i].scene.document;
+    let _ = app.update(Message::Prop(PropMsg::GeomCommit("block")));
+    let doc = &app.tabs[i].scene.session.document;
     let Some(EntityType::Insert(insert)) = doc.get_entity(reference) else {
         panic!("the reference vanished");
     };
@@ -368,21 +369,21 @@ fn block_reference_name_pick_survives_a_save_and_reopen() {
             Vector3::UNIT_Y,
         ))],
     );
-    app.tabs[i].scene.selected.clear();
+    app.tabs[i].scene.session.selection_set.selected.clear();
     app.tabs[i].scene.select_entity(reference, true);
     app.tabs[i].selected_handle = Some(reference);
     app.refresh_properties();
-    let _ = app.update(Message::PropGeomChoiceChanged {
+    let _ = app.update(Message::Prop(PropMsg::GeomChoiceChanged {
         field: "block",
         value: "OTHER".into(),
-    });
-    let live = &app.tabs[i].scene.document;
+    }));
+    let live = &app.tabs[i].scene.session.document;
     assert_eq!(
         live.dynamic_definition_for_insert(reference),
         live.block_records.get("OTHER").map(|record| record.handle),
         "the pick left the reference on the evaluated definition"
     );
-    let doc = app.tabs[i].scene.document.clone();
+    let doc = app.tabs[i].scene.session.document.clone();
     for saved in [
         document::DxfReader::from_reader(Cursor::new(
             document::DxfWriter::new(&doc).write_to_vec().unwrap(),

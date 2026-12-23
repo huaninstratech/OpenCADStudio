@@ -106,6 +106,13 @@ fn is_release_notes(path: &str) -> bool {
     path == "CHANGELOG.md" || path.starts_with("changelogs/")
 }
 
+/// Whether `path` is a dependency lockfile. npm's repeats every package's
+/// `funding` address, and some of them are sponsor pages: generated text
+/// about other projects' code, not a feature of this build.
+fn is_lockfile(path: &str) -> bool {
+    path.ends_with("package-lock.json")
+}
+
 /// `where_` (a path, or `path:line`) and the offending text of every file
 /// name and line of `files` that `offends`, twenty at most per file.
 fn offences(files: &[(String, String)], offends: impl Fn(&str, &str) -> bool) -> Vec<String> {
@@ -156,12 +163,12 @@ fn solicits_donations(path: &str, line: &str) -> bool {
 }
 
 /// Every file of the repository that is the product: all but the release
-/// notes, in path order.
+/// notes and the lockfiles, in path order.
 fn product_files() -> Vec<(String, String)> {
     let mut files = Vec::new();
     text_files(&repo_root(), &mut files);
     files.sort();
-    files.retain(|(path, _)| !is_release_notes(path));
+    files.retain(|(path, _)| !is_release_notes(path) && !is_lockfile(path));
     files
 }
 

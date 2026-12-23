@@ -4,6 +4,10 @@ use iced::futures::{executor::block_on, stream, FutureExt, StreamExt};
 use iced_test::core::{renderer::Headless, shell, window};
 use iced_test::futures::subscription;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
+use crate::ui::window::shortcuts::ShortcutMsg;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::ContextMenuMsg;
 
 fn apply_focus_task(
     app: &OpenCADStudio,
@@ -35,6 +39,15 @@ fn apply_focus_task(
                     }
                 }
                 iced_runtime::Action::Output(message) => messages.push(message),
+                // A headless test has no system clipboard: a read finds no
+                // text, so Ctrl+V pastes the drawing's own copy.
+                iced_runtime::Action::Clipboard(iced_runtime::clipboard::Action::Read {
+                    channel,
+                    ..
+                }) => {
+                    let _ = channel
+                        .send(Err(iced_runtime::core::clipboard::Error::ContentNotAvailable));
+                }
                 _ => {}
             }
         }
@@ -133,7 +146,7 @@ fn check_copy_after(start: Option<Message>, typed: &str, expected: usize) {
     .expect("headless renderer");
     let mut cache = Cache::default();
     if let Some(start) = start {
-        if matches!(start, Message::CommandSubmit) {
+        if matches!(start, Message::CommandLine(CommandLineMsg::Submit)) {
             app.command_line.input = typed.into();
         }
         let _ = apply_focus_task(&app, &mut renderer, &mut cache, app.focus_cmd_input());
@@ -143,19 +156,19 @@ fn check_copy_after(start: Option<Message>, typed: &str, expected: usize) {
         assert_eq!(statuses[1], iced::event::Status::Captured);
         assert!(!messages
             .iter()
-            .any(|m| matches!(m, Message::ShortcutPressed(_))));
-        assert!(app.clipboard.is_empty());
+            .any(|m| matches!(m, Message::Shortcut(ShortcutMsg::Pressed(_)))));
+        assert!(app.copied.clipboard.is_empty());
         let task = app.update(start);
         let _ = apply_focus_task(&app, &mut renderer, &mut cache, task);
     }
     // Baseline (no start): the same committed selection used by a canvas pick.
-    assert_eq!(app.tabs[i].scene.selected.len(), expected);
+    assert_eq!(app.tabs[i].scene.session.selection_set.selected.len(), expected);
     assert!(app.tabs[i].active_cmd.is_none());
     let (messages, statuses) = key_messages(&app, &mut renderer, &mut cache, &copy_events());
     assert!(
         messages
             .iter()
-            .any(|m| matches!(m, Message::ShortcutPressed(_))),
+            .any(|m| matches!(m, Message::Shortcut(ShortcutMsg::Pressed(_)))),
         "Ctrl+C did not reach the shortcut subscription; widget status: {:?}",
         statuses[1]
     );
@@ -163,7 +176,7 @@ fn check_copy_after(start: Option<Message>, typed: &str, expected: usize) {
         let _ = app.update(message);
     }
     assert_eq!(
-        app.clipboard.len(),
+        app.copied.clipboard.len(),
         expected,
         "COPYCLIP must copy the committed selection"
     );
@@ -172,9 +185,9 @@ fn check_copy_after(start: Option<Message>, typed: &str, expected: usize) {
 #[test]
 fn context_menu_select_similar_copies_via_iced_keyboard() {
     check_copy_after(
-        Some(Message::ContextMenuPick(
+        Some(Message::ContextMenu(ContextMenuMsg::Pick(
             crate::ui::popup::context_menu::MenuAction::SelectSimilar,
-        )),
+        ))),
         "",
         2,
     );
@@ -184,9 +197,9 @@ fn context_menu_select_similar_copies_via_iced_keyboard() {
 fn context_menu_invert_selection_copies_via_iced_keyboard() {
     // One of the two lines is selected; inverting leaves the other one.
     check_copy_after(
-        Some(Message::ContextMenuPick(
+        Some(Message::ContextMenu(ContextMenuMsg::Pick(
             crate::ui::popup::context_menu::MenuAction::InvertSelection,
-        )),
+        ))),
         "",
         1,
     );
@@ -194,13 +207,13 @@ fn context_menu_invert_selection_copies_via_iced_keyboard() {
 
 #[test]
 fn typed_select_all_copies_via_iced_keyboard() {
-    check_copy_after(Some(Message::CommandSubmit), "SELECTALL", 2);
+    check_copy_after(Some(Message::CommandLine(CommandLineMsg::Submit)), "SELECTALL", 2);
 }
 
 #[test]
 fn typed_select_similar_copies_via_iced_keyboard() {
     // CommandSubmit is the real message published by the command text_input.
-    check_copy_after(Some(Message::CommandSubmit), "SELECTSIMILAR", 2);
+    check_copy_after(Some(Message::CommandLine(CommandLineMsg::Submit)), "SELECTSIMILAR", 2);
 }
 
 #[test]
@@ -262,8 +275,8 @@ fn copied_blocks_follow_cursor_when_pasted_via_iced_keyboard() {
             pending.extend(apply_focus_task(&app, &mut renderer, &mut cache, task));
         }
     }
-    assert_eq!(app.clipboard.len(), 2);
-    let base = app.clipboard_base;
+    assert_eq!(app.copied.clipboard.len(), 2);
+    let base = app.copied.clipboard_base;
     let command = app.tabs[i]
         .active_cmd
         .as_mut()
@@ -296,7 +309,7 @@ fn copied_blocks_follow_cursor_when_pasted_via_iced_keyboard() {
     // the committed document rather than relying on a post-command selection.
     let pasted: Vec<_> = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter_map(|entity| match entity {
             EntityType::Insert(insert) if !handles.contains(&insert.common.handle) => Some(insert),
@@ -328,7 +341,7 @@ fn a_polygon_picked_from_a_clicked_box_copies_via_iced_keyboard() {
         line([30.0, 30.0], [32.0, 30.0]),
     ]);
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 900.);
-    app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         glam::DVec3::new(-2., -2., 0.),
         glam::DVec3::new(34., 34., 0.),
         1600. / 900.,
@@ -347,7 +360,7 @@ fn a_polygon_picked_from_a_clicked_box_copies_via_iced_keyboard() {
         let (w, h) = scene.selection.borrow().view.vp_size;
         let b = scene.active_model_tile_bounds(w, h);
         let s = scene
-            .camera
+            .view_state.camera
             .borrow()
             .project(
                 glam::DVec3::new(x, y, 0.0),
@@ -366,12 +379,12 @@ fn a_polygon_picked_from_a_clicked_box_copies_via_iced_keyboard() {
     for (x, y, typed) in steps {
         let at = screen(&app, x, y);
         let mut messages = vec![
-            Message::ViewportLeftPressAt(at),
-            Message::ViewportLeftRelease,
+            Message::Viewport(ViewportMsg::LeftPressAt(at)),
+            Message::Viewport(ViewportMsg::LeftRelease),
         ];
         if let Some(text) = typed {
             messages.push(Message::CommandInput(text.to_string()));
-            messages.push(Message::CommandSubmit);
+            messages.push(Message::CommandLine(CommandLineMsg::Submit));
         }
         let mut pending = std::collections::VecDeque::from(messages);
         while let Some(message) = pending.pop_front() {
@@ -383,7 +396,7 @@ fn a_polygon_picked_from_a_clicked_box_copies_via_iced_keyboard() {
     assert_eq!(
         app.tabs[i]
             .scene
-            .selected
+            .session.selection_set.selected
             .iter()
             .copied()
             .collect::<Vec<_>>(),
@@ -393,7 +406,7 @@ fn a_polygon_picked_from_a_clicked_box_copies_via_iced_keyboard() {
     assert!(
         messages
             .iter()
-            .any(|m| matches!(m, Message::ShortcutPressed(_))),
+            .any(|m| matches!(m, Message::Shortcut(ShortcutMsg::Pressed(_)))),
         "Ctrl+C did not reach the shortcut subscription; widget status: {:?}",
         statuses[1]
     );
@@ -401,7 +414,7 @@ fn a_polygon_picked_from_a_clicked_box_copies_via_iced_keyboard() {
         let _ = app.update(message);
     }
     assert_eq!(
-        app.clipboard.len(),
+        app.copied.clipboard.len(),
         1,
         "COPYCLIP must copy what the polygon selected"
     );
@@ -435,7 +448,7 @@ fn objects_gathered_by_select_copy_via_iced_keyboard() {
     for typed in ["SELECT", "ALL", ""] {
         let mut pending = std::collections::VecDeque::from([
             Message::CommandInput(typed.to_string()),
-            Message::CommandSubmit,
+            Message::CommandLine(CommandLineMsg::Submit),
         ]);
         while let Some(message) = pending.pop_front() {
             let task = app.update(message);
@@ -443,12 +456,12 @@ fn objects_gathered_by_select_copy_via_iced_keyboard() {
         }
     }
     assert!(app.tabs[i].active_cmd.is_none());
-    assert_eq!(app.tabs[i].scene.selected.len(), 2);
+    assert_eq!(app.tabs[i].scene.session.selection_set.selected.len(), 2);
     let (messages, statuses) = key_messages(&app, &mut renderer, &mut cache, &copy_events());
     assert!(
         messages
             .iter()
-            .any(|m| matches!(m, Message::ShortcutPressed(_))),
+            .any(|m| matches!(m, Message::Shortcut(ShortcutMsg::Pressed(_)))),
         "Ctrl+C did not reach the shortcut subscription; widget status: {:?}",
         statuses[1]
     );
@@ -456,7 +469,7 @@ fn objects_gathered_by_select_copy_via_iced_keyboard() {
         let _ = app.update(message);
     }
     assert_eq!(
-        app.clipboard.len(),
+        app.copied.clipboard.len(),
         2,
         "COPYCLIP must copy what SELECT gathered"
     );
@@ -548,7 +561,7 @@ mod esc_keyboard {
         pump(h, ms);
     }
     fn shift_d(h: &mut H) -> (bool, iced::event::Status) {
-        let before = h.app.quad;
+        let before = h.app.prefs.quad;
         let st = key(
             h,
             Key::Character("D".into()),
@@ -556,14 +569,14 @@ mod esc_keyboard {
             Modifiers::SHIFT,
             Code::KeyD,
         );
-        (h.app.quad != before, st)
+        (h.app.prefs.quad != before, st)
     }
     fn new() -> H {
         let mut app = OpenCADStudio::new_for_test();
         let _ = app.automation_op(r#"{"op":"new"}"#);
-        app.shortcut_bindings
+        app.shortcut_editor.shortcut_bindings
             .insert("SHIFT+D".into(), "QUADTOGGLE".into());
-        app.shortcut_bindings
+        app.shortcut_editor.shortcut_bindings
             .insert("SHIFT+L".into(), "LINE".into());
         let r = block_on(iced::Renderer::new(
             iced_test::core::renderer::Settings::default(),

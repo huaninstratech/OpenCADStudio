@@ -249,17 +249,6 @@ impl CadCommand for SpellSelectCommand {
         crate::t!("Select objects:").into_owned()
     }
 
-    fn is_selection_gathering(&self) -> bool {
-        true
-    }
-
-    fn on_selection_complete(&mut self, handles: Vec<Handle>) -> CmdResult {
-        if handles.is_empty() {
-            return CmdResult::NeedPoint;
-        }
-        CmdResult::Dispatch(format!("_SPELLSELECTED {}", hex(&handles)))
-    }
-
     fn on_point(&mut self, _pt: DVec3) -> CmdResult {
         CmdResult::NeedPoint
     }
@@ -270,6 +259,26 @@ impl CadCommand for SpellSelectCommand {
 
     fn on_escape(&mut self) -> CmdResult {
         CmdResult::Dispatch("_SPELLSELECTED".to_string())
+    }
+
+    fn selection_gathering(&self) -> Option<&dyn crate::command::SelectionGathering> {
+        Some(self)
+    }
+
+    fn selection_gathering_mut(&mut self) -> Option<&mut dyn crate::command::SelectionGathering> {
+        Some(self)
+    }
+}
+
+impl crate::command::SelectionGathering for SpellSelectCommand {
+    fn is_selection_gathering(&self) -> bool {
+        true
+    }
+    fn on_selection_complete(&mut self, handles: Vec<Handle>) -> CmdResult {
+        if handles.is_empty() {
+            return CmdResult::NeedPoint;
+        }
+        CmdResult::Dispatch(format!("_SPELLSELECTED {}", hex(&handles)))
     }
 }
 
@@ -303,8 +312,8 @@ impl OpenCADStudio {
             let languages = available_languages();
             // American English first, as the reference offers; else the
             // system's own language.
-            let language = if !self.spell_prefs.language.is_empty() {
-                self.spell_prefs.language.clone()
+            let language = if !self.prefs.spell.language.is_empty() {
+                self.prefs.spell.language.clone()
             } else if languages.iter().any(|(tag, _)| tag == "en-US") {
                 "en-US".to_string()
             } else {
@@ -313,8 +322,8 @@ impl OpenCADStudio {
             SpellState {
                 language,
                 languages,
-                options: self.spell_prefs.options,
-                custom: self.spell_prefs.custom.clone(),
+                options: self.prefs.spell.options,
+                custom: self.prefs.spell.custom.clone(),
                 ..Default::default()
             }
         });
@@ -325,11 +334,12 @@ impl OpenCADStudio {
         state.running = false;
         state.current = None;
         state.status.clear();
-        self.tabs[i].scene.deselect_all();
+        state.list_keys.active = false;
+        self.tabs[i].scene.session.deselect_all();
         self.spell = Some(state);
         self.active_modal = Some(crate::app::ModalKind::Spell);
-        self.modal_offset = iced::Vector::ZERO;
-        self.modal_resize = iced::Vector::ZERO;
+        self.modal_frame.modal_offset = iced::Vector::ZERO;
+        self.modal_frame.modal_resize = iced::Vector::ZERO;
     }
 
     /// The objects the check reads, in drawing order.
@@ -340,7 +350,7 @@ impl OpenCADStudio {
             _ => None,
         };
         scene
-            .document
+            .session.document
             .entities()
             .filter(|e| checked_text(e, &state.options).is_some())
             .map(|e| e.common().handle)
@@ -362,12 +372,12 @@ impl OpenCADStudio {
         state.suggestions.clear();
         state.replacement.clear();
         let language = state.language.clone();
-        let extra = custom_words_extra(&self.spell_prefs);
+        let extra = custom_words_extra(&self.prefs.spell);
         while state.cursor.0 < state.targets.len() {
             let handle = state.targets[state.cursor.0];
             let text = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(handle)
                 .and_then(|e| checked_text(e, &state.options))
                 .unwrap_or_default();
@@ -398,7 +408,7 @@ impl OpenCADStudio {
                         text,
                     });
                     // The object with the word shows selected.
-                    self.tabs[i].scene.deselect_all();
+                    self.tabs[i].scene.session.deselect_all();
                     self.tabs[i].scene.select_entity(handle, true);
                     self.spell = Some(state);
                     return;
@@ -408,7 +418,7 @@ impl OpenCADStudio {
         }
         state.running = false;
         state.status = crate::tr!("spell", "complete");
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         self.spell = Some(state);
     }
 
@@ -422,7 +432,7 @@ impl OpenCADStudio {
         replacement: &str,
         nth: Option<usize>,
     ) -> Option<(Handle, EntityType)> {
-        let before = self.tabs[i].scene.document.get_entity(handle)?.clone();
+        let before = self.tabs[i].scene.session.document.get_entity(handle)?.clone();
         let matcher = TextMatcher::new(word.to_string(), true, true, false);
         let replace_plain = |value: &str| -> Option<String> {
             let hits = matcher.find_all_in(value);
@@ -479,7 +489,7 @@ impl OpenCADStudio {
         self.apply_property_op(i, "SPELL", &[handle], |app, h| {
             if let Some(e) = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities_mut()
                 .find(|e| e.common().handle == h)
             {
@@ -516,7 +526,15 @@ impl OpenCADStudio {
                 state.status.clear();
                 self.spell_advance(i);
             }
-            SpellMsg::Replacement(v) | SpellMsg::Suggestion(v) => state.replacement = v,
+            SpellMsg::Replacement(v) => {
+                state.list_keys.active = false;
+                state.replacement = v;
+            }
+            SpellMsg::Suggestion(v) => {
+                state.list_keys.active = true;
+                state.replacement = v;
+            }
+            SpellMsg::ListScrolled(view) => state.list_keys.view = Some(view),
             SpellMsg::Change | SpellMsg::ChangeAll => {
                 let Some(found) = state.current.clone() else {
                     return Task::none();
@@ -569,7 +587,7 @@ impl OpenCADStudio {
                     {
                         state.custom.push(found.word.clone());
                     }
-                    self.spell_prefs.custom = state.custom.clone();
+                    self.prefs.spell.custom = state.custom.clone();
                     self.save_config();
                 }
                 self.spell_advance(i);
@@ -586,7 +604,7 @@ impl OpenCADStudio {
                     };
                     if let Some(e) = app.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .entities_mut()
                         .find(|e| e.common().handle == h)
                     {
@@ -602,19 +620,19 @@ impl OpenCADStudio {
             SpellMsg::Language(name) => {
                 if let Some((tag, _)) = state.languages.iter().find(|(_, n)| *n == name) {
                     state.language = tag.clone();
-                    self.spell_prefs.language = tag.clone();
+                    self.prefs.spell.language = tag.clone();
                     self.save_config();
                 }
             }
             SpellMsg::ToggleSettings => state.show_settings = !state.show_settings,
             SpellMsg::Setting(setting, on) => {
                 state.options.set(setting, on);
-                self.spell_prefs.options = state.options;
+                self.prefs.spell.options = state.options;
                 self.save_config();
             }
             SpellMsg::RemoveWord(word) => {
                 state.custom.retain(|w| *w != word);
-                self.spell_prefs.custom = state.custom.clone();
+                self.prefs.spell.custom = state.custom.clone();
                 self.save_config();
             }
             SpellMsg::Help => {
@@ -626,3 +644,8 @@ impl OpenCADStudio {
 }
 
 inventory::submit!(crate::command::CommandRegistration { names: &["SPELL"] });
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 340,
+    dispatch: |app, cmd, i| app.dispatch_spell(cmd, i),
+});

@@ -1,13 +1,20 @@
 use super::*;
 use super::super::util::*;
+use crate::ui::messages::MTextMsg;
+use crate::ui::messages::ImageMsg;
+use crate::command::result::DocumentEdit;
+use crate::ui::messages::ClipboardMsg;
+use crate::ui::messages::TextInlineMsg;
 
 /// Which text input, if any, holds focus when Ctrl+V arrives: a focused
 /// text input pastes natively, so the shortcut must not paste again.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct PasteFocusProbe {
-    /// The id of the text input whose `focusable` call comes next.
-    pending: Option<Option<iced::advanced::widget::Id>>,
+    /// The id and the bounds of the last text input. Its `focusable` call
+    /// comes next, with the same bounds, unless the input is disabled: then
+    /// there is none, and the next call is another widget's.
+    pending: Option<(Option<iced::advanced::widget::Id>, iced::Rectangle)>,
     focus: Option<crate::app::PasteFocus>,
 }
 
@@ -16,21 +23,21 @@ impl iced::advanced::widget::Operation<crate::app::PasteFocus> for PasteFocusPro
     fn text_input(
         &mut self,
         id: Option<&iced::advanced::widget::Id>,
-        _bounds: iced::Rectangle,
+        bounds: iced::Rectangle,
         _state: &mut dyn iced::advanced::widget::operation::TextInput,
     ) {
-        self.pending = Some(id.cloned());
+        self.pending = Some((id.cloned(), bounds));
     }
 
     fn focusable(
         &mut self,
         _id: Option<&iced::advanced::widget::Id>,
-        _bounds: iced::Rectangle,
+        bounds: iced::Rectangle,
         state: &mut dyn iced::advanced::widget::operation::Focusable,
     ) {
         // A text input reports `text_input` then `focusable`; other
         // focusables (text editors) only the latter.
-        let Some(id) = self.pending.take() else {
+        let Some((id, _)) = self.pending.take().filter(|(_, at)| *at == bounds) else {
             return;
         };
         if state.is_focused() {
@@ -93,6 +100,18 @@ fn save_pasted_png(
     Ok(path)
 }
 
+/// Save a clipboard image as a PNG in `folder`: its path and bytes.
+#[cfg(not(target_arch = "wasm32"))]
+fn save_clipboard_image(
+    image: Option<iced::clipboard::Image>,
+    folder: Option<std::path::PathBuf>,
+) -> Option<(String, Vec<u8>)> {
+    let (image, folder) = image.zip(folder)?;
+    let png = clipboard_png(image.size.width, image.size.height, &image.rgba)?;
+    let path = save_pasted_png(&folder, &pasted_image_stem(), &png).ok()?;
+    Some((path.to_string_lossy().into_owned(), png))
+}
+
 impl OpenCADStudio {
     pub(in crate::app) fn on_paste_shortcut(&mut self) -> Task<Message> {
         if self.mtext_editor.is_some() {
@@ -100,10 +119,10 @@ impl OpenCADStudio {
             // sync clipboard read returns nothing there); native uses
             // iced's clipboard.
             #[cfg(target_arch = "wasm32")]
-            return Task::perform(crate::sys::read_clipboard_text(), Message::MTextPasteClip);
+            return Task::perform(crate::sys::read_clipboard_text(), |v0| Message::MText(MTextMsg::PasteClip(v0)));
             #[cfg(not(target_arch = "wasm32"))]
             return iced::clipboard::read_text()
-                .map(|result| Message::MTextPasteClip(result.ok().map(|text| (*text).clone())));
+                .map(|result| Message::MText(MTextMsg::PasteClip(result.ok().map(|text| (*text).clone()))));
         }
         if self.text_inline.is_some() {
             // Web: the iced text_input can't reach the async clipboard,
@@ -112,7 +131,7 @@ impl OpenCADStudio {
             #[cfg(target_arch = "wasm32")]
             return Task::perform(
                 crate::sys::read_clipboard_text(),
-                Message::TextInlinePasteClip,
+                |v0| Message::TextInline(TextInlineMsg::PasteClip(v0)),
             );
             #[cfg(not(target_arch = "wasm32"))]
             return Task::none();
@@ -120,11 +139,11 @@ impl OpenCADStudio {
         #[cfg(not(target_arch = "wasm32"))]
         {
             iced::advanced::widget::operate(PasteFocusProbe::default())
-                .map(Message::PasteShortcutResolved)
+                .map(|v0| Message::Clipboard(ClipboardMsg::PasteShortcutResolved(v0)))
         }
         #[cfg(target_arch = "wasm32")]
         {
-            if self.clipboard.is_empty() {
+            if self.copied.clipboard.is_empty() {
                 self.read_system_clipboard_for_paste()
             } else {
                 Task::done(Message::Command("PASTECLIP".to_string()))
@@ -136,10 +155,10 @@ impl OpenCADStudio {
         #[cfg(target_arch = "wasm32")]
         {
             Task::perform(crate::sys::read_clipboard_text(), |text| {
-                Message::SystemClipboardPaste(match text {
+                Message::Clipboard(ClipboardMsg::SystemClipboardPaste(match text {
                     Some(text) if !text.is_empty() => crate::app::SystemClipboardText::Text(text),
                     _ => crate::app::SystemClipboardText::EmptyOrUnsupported,
-                })
+                }))
             })
         }
 
@@ -158,7 +177,7 @@ impl OpenCADStudio {
                     Err(Error::ClipboardOccupied) => Text::Occupied,
                     Err(Error::ConversionFailure) => Text::ConversionFailed,
                 };
-                Message::SystemClipboardPaste(result)
+                Message::Clipboard(ClipboardMsg::SystemClipboardPaste(result))
             })
         }
     }
@@ -175,12 +194,15 @@ impl OpenCADStudio {
             Task::perform(
                 async {
                     let text = crate::sys::read_clipboard_text().await;
-                    let picture = crate::sys::read_clipboard_image()
-                        .await
+                    let picture = crate::sys::read_clipboard_image(
+                        crate::scene::model::image_model::has_source,
+                        crate::scene::model::image_model::register_source,
+                    )
+                    .await
                         .and_then(|(name, bytes)| EmbeddedImage::from_bytes(name, bytes).ok());
                     (text, picture)
                 },
-                |(text, picture)| Message::PasteSpecial(text, picture, None),
+                |(text, picture)| Message::Clipboard(ClipboardMsg::PasteSpecial(text, picture, None)),
             )
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -198,7 +220,7 @@ impl OpenCADStudio {
                             source: None,
                         })
                     });
-                    Message::PasteSpecial(text.clone(), picture, crate::sys::clipboard_link::read())
+                    Message::Clipboard(ClipboardMsg::PasteSpecial(text.clone(), picture, crate::sys::clipboard_link::read()))
                 })
             })
         }
@@ -215,7 +237,7 @@ impl OpenCADStudio {
         embedded: bool,
     ) -> Task<Message> {
         if embedded {
-            return self.update(Message::ImageEmbedPickResult(Ok(image)));
+            return self.update(Message::Image(ImageMsg::EmbedPickResult(Ok(image))));
         }
         // The web has no folder to save in: the read left the picture in
         // the image registry under its name.
@@ -230,9 +252,9 @@ impl OpenCADStudio {
                 save_pasted_png(&folder, stem, &image.bytes)
             })
             .map_err(|error| error.to_string());
-        self.update(Message::ImagePickResult(
+        self.update(Message::Image(ImageMsg::PickResult(
             saved.map(|path| (path, image.pixel_width, image.pixel_height)),
-        ))
+        )))
     }
 
     /// Where a pasted picture is saved: beside the drawing, or in the config
@@ -256,29 +278,46 @@ impl OpenCADStudio {
         #[cfg(target_arch = "wasm32")]
         {
             Task::perform(
-                crate::sys::read_clipboard_image(),
-                Message::SystemClipboardPasteImage,
+                crate::sys::read_clipboard_image(
+                    crate::scene::model::image_model::has_source,
+                    crate::scene::model::image_model::register_source,
+                ),
+                |v0| Message::Clipboard(ClipboardMsg::SystemClipboardPasteImage(v0)),
             )
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let folder = self.pasted_image_folder();
             iced::clipboard::read_image().map(move |image| {
-                let saved = image.ok().zip(folder.clone()).and_then(|(image, folder)| {
-                    let png = clipboard_png(image.size.width, image.size.height, &image.rgba)?;
-                    let path = save_pasted_png(&folder, &pasted_image_stem(), &png).ok()?;
-                    Some((path.to_string_lossy().into_owned(), png))
-                });
-                Message::SystemClipboardPasteImage(saved)
+                Message::Clipboard(ClipboardMsg::SystemClipboardPasteImage(save_clipboard_image(
+                    image.ok(),
+                    folder.clone(),
+                )))
             })
         }
     }
 
+    /// Paste the image on the system clipboard (saved as a PNG the way
+    /// [`Self::read_system_clipboard_image`] saves it), or send `otherwise`
+    /// when the clipboard holds no image.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn clipboard_image_or(
+        folder: Option<std::path::PathBuf>,
+        otherwise: Message,
+    ) -> Task<Message> {
+        iced::clipboard::read_image().map(move |image| {
+            match save_clipboard_image(image.ok(), folder.clone()) {
+                Some(saved) => Message::Clipboard(ClipboardMsg::SystemClipboardPasteImage(Some(saved))),
+                None => otherwise.clone(),
+            }
+        })
+    }
+
     /// Attach a clipboard image (a pasted screenshot) the way the IMAGE
-    /// command's pick does: register the bytes name-keyed, decode for the
-    /// file's true pixel size, then commit the entity — but placed directly
-    /// at the cursor (0,0 before any pointer move) with the command's
-    /// default width, skipping the pick prompts a paste should not run.
+    /// command does: register the bytes name-keyed, decode for the file's
+    /// true pixel size, then ask for the insertion point (the outline follows
+    /// the cursor) and place it at the IMAGE command's default width, one
+    /// unit per 100 px.
     pub(in crate::app) fn paste_clipboard_image(&mut self, name: String, bytes: Vec<u8>) -> Task<Message> {
         let i = self.active_tab;
         if self.tabs[i].is_start {
@@ -294,26 +333,7 @@ impl OpenCADStudio {
             return Task::none();
         };
         let (pixels_w, pixels_h) = (decoded.source_width, decoded.source_height);
-        // Same default footprint as the IMAGE command's Enter placement: one
-        // world unit per 100 px (min 1), height from the true aspect ratio.
-        let width = (pixels_w as f64 / 100.0).max(1.0);
-        let aspect = if pixels_h == 0 {
-            1.0
-        } else {
-            pixels_w as f64 / pixels_h as f64
-        };
-        let height = width / aspect;
-        let origin = self.tabs[i].last_cursor_world;
-        let mut image = document::entities::RasterImage::with_size(
-            &name,
-            document::types::Vector3::new(origin.x, origin.y, origin.z),
-            pixels_w as f64,
-            pixels_h as f64,
-            width,
-            height,
-        );
-        image.flags = document::entities::ImageDisplayFlags::SHOW_IMAGE
-            | document::entities::ImageDisplayFlags::USE_CLIPPING_BOUNDARY;
+        use crate::command::CadCommand;
         let short = std::path::Path::new(&name)
             .file_name()
             .and_then(|n| n.to_str())
@@ -329,9 +349,28 @@ impl OpenCADStudio {
             )
             .as_ref(),
         );
-        self.apply_cmd_result(crate::command::CmdResult::CommitAndExit(
-            document::EntityType::RasterImage(image),
-        ))
+        let mut cmd = crate::modules::draw::draw::raster_image::ImageCommand::pasted(
+            name, pixels_w, pixels_h,
+        );
+        self.reset_command_start_state(i);
+        // A selection left on screen goes, so only the image is in hand.
+        self.tabs[i].scene.session.deselect_all();
+        self.refresh_properties();
+        let plane = if self.tabs[i].editing_model_space() {
+            self.tabs[i].ucs_xform().working_plane()
+        } else {
+            crate::command::WorkingPlane::default()
+        };
+        cmd.set_working_plane(plane);
+        self.command_line.push_info(&cmd.prompt());
+        self.tabs[i].active_cmd = Some(Box::new(cmd));
+        self.sync_dyn_fields();
+        self.refresh_active_cmd_preview(i);
+        self.focus_cmd_input()
     }
 
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "clipboard_focus_tests.rs"]
+mod clipboard_focus_tests;

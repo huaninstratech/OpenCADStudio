@@ -8,6 +8,7 @@ use document::EntityType;
 use iced::Task;
 
 use super::super::{Message, OpenCADStudio};
+use crate::ui::messages::FileImportMsg;
 
 /// Cell of a tag the block does not carry; ATTIN leaves it alone.
 const MISSING: &str = "<>";
@@ -94,7 +95,7 @@ pub(crate) fn attin_rows(text: &str) -> Result<Vec<(Handle, Vec<(String, String)
 }
 
 /// File bytes as text: UTF-16 (a spreadsheet's "Unicode text") or UTF-8.
-fn decode(bytes: &[u8]) -> String {
+pub(super) fn decode(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(
             &rest
@@ -127,7 +128,7 @@ impl OpenCADStudio {
                         .await?;
                     Some(decode(&handle.read().await))
                 },
-                Message::AttInPicked,
+                |v0| Message::FileImport(FileImportMsg::AttInPicked(v0)),
             )),
             _ => None,
         }
@@ -145,7 +146,7 @@ impl OpenCADStudio {
             self.tabs[i].active_cmd = Some(Box::new(command));
             return Task::none();
         }
-        let Some(text) = attout_text(&self.tabs[i].scene.document, &handles) else {
+        let Some(text) = attout_text(&self.tabs[i].scene.session.document, &handles) else {
             self.command_line
                 .push_error(crate::t!("ATTOUT: no blocks with attributes selected.").as_ref());
             return Task::none();
@@ -168,7 +169,7 @@ impl OpenCADStudio {
                     .map(|h| crate::sys::handle_path(&h));
                 (text, path)
             },
-            |(text, path)| Message::AttOutSave(text, path),
+            |(text, path)| Message::FileImport(FileImportMsg::AttOutSave(text, path)),
         )
     }
 
@@ -209,7 +210,7 @@ impl OpenCADStudio {
         let edits: Vec<_> = rows
             .into_iter()
             .filter_map(|(handle, values)| {
-                let Some(EntityType::Insert(insert)) = scene.document.get_entity(handle) else {
+                let Some(EntityType::Insert(insert)) = scene.session.document.get_entity(handle) else {
                     return None;
                 };
                 if scene.is_layer_locked(handle) {
@@ -232,7 +233,7 @@ impl OpenCADStudio {
             let mut changed = Vec::with_capacity(edits.len());
             for (handle, changes) in edits {
                 if let Some(EntityType::Insert(insert)) =
-                    self.tabs[i].scene.document.get_entity_mut(handle)
+                    self.tabs[i].scene.session.document.get_entity_mut(handle)
                 {
                     for (tag, value) in changes {
                         if let Some(attribute) = insert
@@ -254,3 +255,8 @@ impl OpenCADStudio {
             .push_output(crate::tf!("ATTIN: {count} block(s) updated.").as_ref());
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 370,
+    dispatch: |app, cmd, i| app.dispatch_attout(cmd, i),
+});

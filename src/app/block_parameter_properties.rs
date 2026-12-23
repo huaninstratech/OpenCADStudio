@@ -11,7 +11,8 @@ use iced::Task;
 ///
 /// LUNITS can print a length as a fraction, as feet-and-inches or in
 /// scientific notation, none of which reads as arithmetic, so the display
-/// forms are tried after the expression grammar.
+/// forms are tried after the expression grammar. It does not know what the
+/// value is: a block row reads with [`parse_row_value`], which does.
 pub(crate) fn parse_value(raw: &str) -> Option<f64> {
     let text = raw.trim();
     super::expr_eval::eval_number(text)
@@ -20,15 +21,30 @@ pub(crate) fn parse_value(raw: &str) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
+/// Read a dynamic block row's value as its component: a position or a
+/// distance as a length in the drawing's unit, an angle in degrees.
+///
+/// The rows print angles as plain degrees whatever AUNITS is, so a plain
+/// number is degrees; a unit name (`100g`) converts.
+pub(crate) fn parse_row_value(raw: &str, component: BlockParameterComponent) -> Option<f64> {
+    use crate::entities::common::{parse_prop, parse_typed_angle, parse_typed_length, PropKind};
+    match component {
+        BlockParameterComponent::Angle => parse_prop(raw, PropKind::Factor)
+            .or_else(|| parse_typed_angle(raw).map(f64::to_degrees)),
+        _ => parse_typed_length(raw),
+    }
+    .filter(|value| value.is_finite())
+}
+
 impl OpenCADStudio {
     pub(super) fn nested_block_property_session(&self, i: usize, insert: Handle) -> Option<u64> {
         let tab = &self.tabs[i];
         let session = tab.active_block_edit_session()?;
-        let entity = tab.scene.document.get_entity(insert)?;
+        let entity = tab.scene.session.document.get_entity(insert)?;
         let document::EntityType::Insert(reference) = entity else {
             return None;
         };
-        let definition = tab.scene.document.dynamic_definition_for_insert(insert)?;
+        let definition = tab.scene.session.document.dynamic_definition_for_insert(insert)?;
         if reference.common.owner_handle != session.br_handle || definition == session.br_handle {
             return None;
         }
@@ -48,8 +64,8 @@ impl OpenCADStudio {
         // A BricsCAD parametric block's references, whether they show the
         // block or a copy of it, share the block.
         let definition = |handle| {
-            crate::scene::bricscad_parameters::master_block(&tab.scene.document, handle).or_else(
-                || crate::scene::block_actions::instance::definition(&tab.scene.document, handle),
+            crate::scene::bricscad_parameters::master_block(&tab.scene.session.document, handle).or_else(
+                || crate::scene::block_actions::instance::definition(&tab.scene.session.document, handle),
             )
         };
         let first = definition(handles[0])?;
@@ -73,7 +89,7 @@ impl OpenCADStudio {
         let (_, editor_session) = self.batch_block_scope(i, handles)?;
         let tab = &self.tabs[i];
         let rows = |insert| {
-            let doc = &tab.scene.document;
+            let doc = &tab.scene.session.document;
             let mut rows = native::properties(doc, None, tab.id, insert);
             rows.extend(Self::indexed_visibility_property(doc, tab.id, insert));
             rows.extend(Self::bricscad_visibility_properties(
@@ -183,13 +199,13 @@ impl OpenCADStudio {
         }
         let definition = if matches!(key.component, BlockParameterComponent::Visibility(_)) {
             tab.scene
-                .document
+                .session.document
                 .dynamic_visibility_for_insert(key.insert)
                 .map(|(definition, _)| definition)
         } else if matches!(key.component, BlockParameterComponent::Bricscad(_)) {
-            crate::scene::bricscad_parameters::master_block(&tab.scene.document, key.insert)
+            crate::scene::bricscad_parameters::master_block(&tab.scene.session.document, key.insert)
         } else {
-            crate::scene::block_actions::instance::definition(&tab.scene.document, key.insert)
+            crate::scene::block_actions::instance::definition(&tab.scene.session.document, key.insert)
         };
         self.property_target_handles(i).as_slice() == [key.insert]
             && definition == Some(key.definition)
@@ -210,7 +226,7 @@ impl OpenCADStudio {
             let Some(raw) = self.tabs[i].properties.edit_buf.get(&field) else {
                 return Task::none();
             };
-            let Some(value) = parse_value(raw) else {
+            let Some(value) = parse_row_value(raw, key.component) else {
                 self.command_line
                     .push_error(crate::t!("Specify a finite numeric parameter value.").as_ref());
                 return Task::none();
@@ -232,7 +248,7 @@ impl OpenCADStudio {
                 .source_handles
                 .iter()
                 .try_for_each(|&insert| {
-                    let source = staged.as_ref().unwrap_or(&tab.scene.document);
+                    let source = staged.as_ref().unwrap_or(&tab.scene.session.document);
                     let target = BlockParameterKey {
                         insert,
                         batch_generation: None,
@@ -256,12 +272,12 @@ impl OpenCADStudio {
         } else {
             match (key.component, input) {
                 (BlockParameterComponent::Visibility(_), Input::Choice(state)) => {
-                    Self::stage_visibility_property(&tab.scene.document, key, state)
+                    Self::stage_visibility_property(&tab.scene.session.document, key, state)
                 }
                 (BlockParameterComponent::Bricscad(_), Input::Choice(state)) => {
-                    Self::stage_bricscad_visibility(&tab.scene.document, key, state)
+                    Self::stage_bricscad_visibility(&tab.scene.session.document, key, state)
                 }
-                _ => native::evaluate(&tab.scene.document, baseline, key, input),
+                _ => native::evaluate(&tab.scene.session.document, baseline, key, input),
             }
         };
         match result {

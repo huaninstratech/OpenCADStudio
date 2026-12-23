@@ -390,9 +390,12 @@ pub fn replace_mtext_safe(
 
     let mut doc = document::entities::mtext_format::parse_mtext(raw, true);
     let mut total_replaced = 0;
+    // A span holds plain text, where a paragraph break would be stored as
+    // the characters `\P` (#5331): such a replacement goes to the raw path.
+    let breaks_paragraph = raw_replacement.contains("\\P");
 
     // First attempt: replace within individual parsed spans (preserves fine-grained formatting)
-    for para in &mut doc.paragraphs {
+    for para in doc.paragraphs.iter_mut().filter(|_| !breaks_paragraph) {
         for span in &mut para.spans {
             if span.stacking.is_none() {
                 let (new_text, count) =
@@ -753,10 +756,11 @@ impl OpenCADStudio {
     pub(crate) fn control_text_search(&self, req: &Value) -> Result<Value, Value> {
         let find = req["find"]
             .as_str()
+            .or_else(|| req["text"].as_str())
             .or_else(|| req["search"].as_str())
             .unwrap_or("");
         if find.is_empty() {
-            return Err(failure("missing_find", "Supply 'find' parameter"));
+            return Err(failure("missing_find", "Supply 'find' (or 'text') parameter"));
         }
 
         let match_case = req["match_case"].as_bool().unwrap_or(false);
@@ -779,7 +783,8 @@ impl OpenCADStudio {
             self.active_tab
         };
         let scene = &self.tabs[i].scene;
-        let doc = &scene.document;
+        let doc = &scene.session.document;
+        let layout_target = crate::app::control::sheets::optional_layout_target(scene, req)?;
 
         let mut matches = Vec::new();
 
@@ -787,12 +792,18 @@ impl OpenCADStudio {
             let common = entity.common();
             let handle = common.handle;
 
-            // Scope filter
+            // Layout or scope filter
             let in_active = scene.entity_belongs_to_active_space(handle);
-            match scope {
-                "active_space" | "model_space" if !in_active => continue,
-                "blocks" if in_active => continue,
-                _ => {}
+            if let Some((_, block_handle)) = &layout_target {
+                if common.owner_handle != *block_handle {
+                    continue;
+                }
+            } else {
+                match scope {
+                    "active_space" | "model_space" if !in_active => continue,
+                    "blocks" if in_active => continue,
+                    _ => {}
+                }
             }
 
             // Layer filter
@@ -985,7 +996,7 @@ impl OpenCADStudio {
         let mut check_hit_counts = vec![0usize; check_matchers.len()];
 
         let scene = &self.tabs[i].scene;
-        let doc = &scene.document;
+        let doc = &scene.session.document;
 
         let mut entities_scanned = 0usize;
         let mut entities_matched = 0usize;
@@ -1371,7 +1382,7 @@ impl OpenCADStudio {
         // Collect all entity handles that match filters
         let candidate_handles: Vec<Handle> = {
             let scene = &self.tabs[i].scene;
-            let doc = &scene.document;
+            let doc = &scene.session.document;
             let mut candidates = Vec::new();
             for entity in doc.entities() {
                 let common = entity.common();
@@ -1422,7 +1433,7 @@ impl OpenCADStudio {
         };
 
         // Mutate matching entities
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         for handle in candidate_handles {
             let Some(entity) = doc.get_entity_mut(handle) else {
                 continue;
@@ -1715,6 +1726,13 @@ mod tests {
             replace_mtext_safe(raw1, &matcher1, "Security \nGuard Booth", true);
         assert_eq!(count1, 1);
         assert_eq!(replaced1, "Security \\PGuard Booth");
+
+        // A break in the replacement of a one-line match is a real break (#5331).
+        let matcher = TextMatcher::new("XX".into(), false, false, true);
+        for with in ["\n", "\\P"] {
+            let (replaced, count) = replace_mtext_safe("AAA XX BBB", &matcher, with, true);
+            assert_eq!((replaced.as_str(), count), ("AAA \\P BBB", 1));
+        }
 
         // Test 2: Multiline with complex formatting codes preserved
         let raw2 = "\\pxqc;{\\fCentury Gothic|b1|i0|c0|p34;ACCÈS ET SORTIE\\PMARCHANDISES}";

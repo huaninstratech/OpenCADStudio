@@ -8,182 +8,13 @@ use crate::modules::insert::block_cmdline::{
     DashWblockCommand, WblockSource,
 };
 use iced::Task;
+use crate::ui::window::wblock::WblockMsg;
+
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["INSBASE"]));
 
 impl OpenCADStudio {
-    pub(super) fn dispatch_block_cmdline(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
-        use crate::command::CadCommand;
-        match cmd {
-            "-BLOCK" | "-BMAKE" => {
-                let preselected: Vec<_> = self.tabs[i]
-                    .scene
-                    .selected_entities()
-                    .into_iter()
-                    .map(|(h, _)| h)
-                    .collect();
-                let table = BlockTable::of(&self.tabs[i].scene.document);
-                let units = self.tabs[i].scene.document.header.insertion_units;
-                let command =
-                    DashBlockCommand::new(table, self.tabs[i].ucs_xform(), preselected, units);
-                self.command_line.push_output(&command.settings_line());
-                self.start_block_cmdline(i, Box::new(command));
-            }
-            "-WBLOCK" | "-WB" => {
-                let preselected: Vec<_> = self.tabs[i].scene.selected.iter().copied().collect();
-                let table = BlockTable::of(&self.tabs[i].scene.document);
-                let command = DashWblockCommand::new(table, preselected);
-                self.command_line.push_output(&command.settings_line());
-                if crate::sys::file_dia() {
-                    // FILEDIA 1: the output file comes from the file dialog,
-                    // the rest from the command line.
-                    return Some(Task::done(Message::WblockSave("-".to_string())));
-                }
-                self.start_block_cmdline(i, Box::new(command));
-            }
-            cmd if cmd.starts_with("_-WBLOCKFILE ") => {
-                let path = cmd["_-WBLOCKFILE ".len()..].trim().to_string();
-                let preselected: Vec<_> = self.tabs[i].scene.selected.iter().copied().collect();
-                let table = BlockTable::of(&self.tabs[i].scene.document);
-                let mut command = DashWblockCommand::new(table, preselected);
-                let _ = command.on_text_input(&path);
-                self.start_block_cmdline(i, Box::new(command));
-            }
-            cmd if cmd.starts_with("_WBLOCKWRITE ") => {
-                self.tabs[i].active_cmd = None;
-                let Ok(request) =
-                    serde_json::from_str::<serde_json::Value>(&cmd["_WBLOCKWRITE ".len()..])
-                else {
-                    return Some(Task::none());
-                };
-                let path = std::path::PathBuf::from(request["path"].as_str().unwrap_or(""));
-                let source = &request["source"];
-                let source = if let Some(name) = source["block"].as_str() {
-                    WblockSource::Block(name.to_string())
-                } else if source["drawing"].as_bool() == Some(true) {
-                    WblockSource::Drawing
-                } else {
-                    let handles = source["handles"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_u64())
-                                .map(document::Handle::new)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let b = &source["base"];
-                    let base = glam::DVec3::new(
-                        b[0].as_f64().unwrap_or(0.0),
-                        b[1].as_f64().unwrap_or(0.0),
-                        b[2].as_f64().unwrap_or(0.0),
-                    );
-                    let mode = crate::modules::insert::block_cmdline::mode_from_code(
-                        source["mode"].as_u64().unwrap_or(0) as u8,
-                    );
-                    WblockSource::Objects {
-                        handles,
-                        base,
-                        mode,
-                    }
-                };
-                let unit = self.tabs[i].scene.document.header.insertion_units;
-                return Some(self.wblock_write(i, source, path, unit));
-            }
-            "-BEDIT" => {
-                if self.tabs[i].refedit_session.is_some() {
-                    self.command_line.push_error(
-                        crate::t!("BEDIT: finish the active REFEDIT (REFCLOSE) first.").as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-                let table = BlockTable::of(&self.tabs[i].scene.document);
-                self.start_block_cmdline(i, Box::new(DashBeditCommand::new(table)));
-            }
-            "ATTSYNC" => {
-                let doc = &self.tabs[i].scene.document;
-                let table = BlockTable::of(doc);
-                let references = doc
-                    .entities()
-                    .filter_map(|entity| match entity {
-                        document::EntityType::Insert(insert) => {
-                            Some((insert.common.handle, insert.block_name.clone()))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                self.start_block_cmdline(i, Box::new(AttsyncCommand::new(table, references)));
-            }
-            cmd if cmd.starts_with("_ATTSYNCBLOCK ") => {
-                self.tabs[i].active_cmd = None;
-                let block = cmd["_ATTSYNCBLOCK ".len()..].trim().to_string();
-                self.attsync_block(i, &block);
-                self.command_line.push_output("ATTSYNC complete.");
-            }
-            // ATTREDEF — take the attributes of an existing reference as the
-            // block's new attribute definitions, then bring every reference
-            // in line with them.
-            "ATTREDEF" => {
-                use crate::command::FreeTextValuePromptCommand;
-                let command = FreeTextValuePromptCommand::new(
-                    "ATTREDEF",
-                    "ATTREDEF  Enter name of block to redefine:",
-                );
-                self.command_line.push_info(&command.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(command));
-            }
-            cmd if cmd.starts_with("ATTREDEF ") => {
-                let name = cmd["ATTREDEF ".len()..].trim().to_string();
-                if name.is_empty() {
-                    self.command_line
-                        .push_info(crate::t!("Usage: ATTREDEF <block name>").as_ref());
-                    return Some(Task::none());
-                }
-                self.attredef_block(i, &name);
-            }
-            // BLOCKREPLACE — retarget references of one block to another and
-            // rebuild their attributes from the new definition.
-            "BLOCKREPLACE" => {
-                let table = BlockTable::of(&self.tabs[i].scene.document);
-                let command = BlockReplaceCommand::new(table);
-                self.command_line.push_info(&command.prompt());
-                self.start_block_cmdline(i, Box::new(command));
-            }
-            cmd if cmd.starts_with("_BLOCKREPLACE_APPLY ") => {
-                self.tabs[i].active_cmd = None;
-                let rest = &cmd["_BLOCKREPLACE_APPLY ".len()..];
-                let Some((old, new)) = rest.split_once('\t') else {
-                    return None;
-                };
-                self.blockreplace(i, old.trim(), new.trim());
-            }
-            "INSBASE" => {
-                let base = self.current_insertion_base(i);
-                let command = crate::modules::insert::base_point::BaseCommand::insbase(base);
-                self.start_block_cmdline(i, Box::new(command));
-            }
-            cmd if cmd == "ATTMAN"
-                || cmd == "BATTMAN"
-                || cmd.starts_with("ATTMAN ")
-                || cmd.starts_with("BATTMAN ") =>
-            {
-                if BlockTable::of(&self.tabs[i].scene.document)
-                    .attributed
-                    .is_empty()
-                {
-                    self.command_line
-                        .push_output("This drawing contains no attributed blocks.");
-                    return Some(Task::none());
-                }
-                let preselected = self.tabs[i].scene.selected_handles_in_order();
-                return Some(self.open_attman(i, &preselected));
-            }
-            cmd if cmd == "_ATTMAN_PICK" || cmd.starts_with("_ATTMAN_PICK ") => {
-                self.tabs[i].active_cmd = None;
-                return Some(self.attman_picked(i, cmd["_ATTMAN_PICK".len()..].trim()));
-            }
-            _ => return None,
-        }
-        Some(self.finish_dispatch(cmd))
-    }
 
     fn start_block_cmdline(&mut self, i: usize, command: Box<dyn crate::command::CadCommand>) {
         self.command_line.push_info(&command.prompt());
@@ -193,8 +24,8 @@ impl OpenCADStudio {
 
     /// The insertion base of the active space (INSBASE / BASE).
     pub(in crate::app) fn current_insertion_base(&self, i: usize) -> glam::DVec3 {
-        let header = &self.tabs[i].scene.document.header;
-        let base = if self.tabs[i].scene.current_layout != "Model" {
+        let header = &self.tabs[i].scene.session.document.header;
+        let base = if self.tabs[i].scene.session.current_layout != "Model" {
             header.paper_space_insertion_base
         } else {
             header.model_space_insertion_base
@@ -209,6 +40,17 @@ impl OpenCADStudio {
     /// attributes whose definition is gone are dropped.
     pub(in crate::app) fn attsync_block(&mut self, i: usize, block: &str) {
         self.attsync_block_with(i, block, true);
+    }
+
+    /// [`Self::attsync_block`] for several blocks in one undo step.
+    pub(in crate::app) fn attsync_blocks(&mut self, i: usize, blocks: &[String]) {
+        if let [block] = blocks {
+            return self.attsync_block(i, block);
+        }
+        self.push_undo_snapshot(i, "ATTSYNC");
+        for block in blocks {
+            self.attsync_block_with(i, block, false);
+        }
     }
 
     /// [`Self::attsync_block`], opening its own undo step only when `undo`.
@@ -228,7 +70,7 @@ impl OpenCADStudio {
         block: &str,
         undo: bool,
     ) -> Vec<(document::Handle, crate::scene::ChangeKind)> {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let attdefs = block_attribute_definitions(doc, block);
         let base = crate::scene::render_graph::block_base_point(doc, block);
         // A dynamic block's references point at their own anonymous
@@ -264,7 +106,7 @@ impl OpenCADStudio {
             let rebuilt = self.rebuild_block_attributes(i, handle, &attdefs, base);
             let fielded = attribute_fields
                 && !crate::entities::field::attach_attribute_fields(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     handle,
                 )
                 .is_empty();
@@ -289,7 +131,7 @@ impl OpenCADStudio {
         base: document::types::Vector3,
     ) -> bool {
         use document::Entity as _;
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let Some(document::EntityType::Insert(ins)) = document.get_entity(handle) else {
             return false;
         };
@@ -312,12 +154,12 @@ impl OpenCADStudio {
         }
         for attribute in &mut rebuilt {
             if attribute.common.handle.is_null() {
-                attribute.common.handle = self.tabs[i].scene.document.allocate_handle();
+                attribute.common.handle = self.tabs[i].scene.session.document.allocate_handle();
             }
             // The definition's own text object cannot be shared with the
             // attribute that copies it, any more than its handle can be.
             if let Some(model) = &mut attribute.embedded_mtext {
-                model.common.handle = self.tabs[i].scene.document.allocate_handle();
+                model.common.handle = self.tabs[i].scene.session.document.allocate_handle();
                 model.common.owner_handle = attribute.common.handle;
                 model.common.raw_record = None;
                 model.common.xdictionary_handle = None;
@@ -329,10 +171,10 @@ impl OpenCADStudio {
         } else if let Some(end) = had_end {
             Some(end)
         } else {
-            Some(self.tabs[i].scene.document.allocate_handle())
+            Some(self.tabs[i].scene.session.document.allocate_handle())
         };
         if let Some(document::EntityType::Insert(ins)) =
-            self.tabs[i].scene.document.get_entity_mut(handle)
+            self.tabs[i].scene.session.document.get_entity_mut(handle)
         {
             ins.attributes = rebuilt;
             ins.seqend_handle = end;
@@ -350,7 +192,7 @@ impl OpenCADStudio {
         use document::entities::{AttributeDefinition, EntityType};
         use document::Entity as _;
 
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let Some(record) = doc
             .block_records
             .iter()
@@ -384,7 +226,7 @@ impl OpenCADStudio {
         // Prefer a selected reference as the template; otherwise the first
         // reference of the block is the one whose attributes are kept.
         let selected: rustc_hash::FxHashSet<_> =
-            self.tabs[i].scene.selected.iter().copied().collect();
+            self.tabs[i].scene.session.selection_set.selected.iter().copied().collect();
         let references: Vec<document::Handle> = doc
             .entities()
             .filter_map(|entity| match entity {
@@ -459,7 +301,7 @@ impl OpenCADStudio {
         }
 
         self.push_undo_snapshot(i, "ATTREDEF");
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         let replaced: rustc_hash::FxHashSet<document::Handle> =
             old_attdefs.iter().copied().collect();
         for handle in old_attdefs.drain(..) {
@@ -505,21 +347,33 @@ impl OpenCADStudio {
         );
     }
 
-    /// BLOCKREPLACE: point every reference of `old` at `new`, then rebuild its
-    /// attributes from the new definition. Values whose tag survives are kept;
-    /// tags only the new block defines take their default; tags only the old
-    /// block had are dropped.
-    pub(in crate::app) fn blockreplace(&mut self, i: usize, old: &str, new: &str) {
-        let doc = &self.tabs[i].scene.document;
-        let Some(old_name) = doc
-            .block_records
-            .iter()
-            .find(|record| record.name.eq_ignore_ascii_case(old))
-            .map(|record| record.name.clone())
-        else {
-            self.command_line
-                .push_error(crate::tf!("BLOCKREPLACE: no block named \"{old}\".").as_ref());
-            return;
+    /// BLOCKREPLACE: point every reference of `old` at `new` (or, when `only`
+    /// names references, just those), then rebuild their attributes from the
+    /// new definition. Values whose tag survives are kept; tags only the new
+    /// block defines take their default; tags only the old block had are
+    /// dropped. Returns the names of the blocks that were replaced.
+    pub(in crate::app) fn blockreplace(
+        &mut self,
+        i: usize,
+        old: &str,
+        new: &str,
+        only: &[document::Handle],
+    ) -> Option<Vec<String>> {
+        let doc = &self.tabs[i].scene.session.document;
+        let old_name = if only.is_empty() {
+            let Some(name) = doc
+                .block_records
+                .iter()
+                .find(|record| record.name.eq_ignore_ascii_case(old))
+                .map(|record| record.name.clone())
+            else {
+                self.command_line
+                    .push_error(crate::tf!("BLOCKREPLACE: no block named \"{old}\".").as_ref());
+                return None;
+            };
+            name
+        } else {
+            String::new()
         };
         let Some(new_name) = doc
             .block_records
@@ -529,19 +383,22 @@ impl OpenCADStudio {
         else {
             self.command_line
                 .push_error(crate::tf!("BLOCKREPLACE: no block named \"{new}\".").as_ref());
-            return;
+            return None;
         };
         if old_name.eq_ignore_ascii_case(&new_name) {
             self.command_line.push_info(
                 crate::tf!("BLOCKREPLACE: \"{new_name}\" already is the target.").as_ref(),
             );
-            return;
+            return None;
         }
+        let shown = reference_blocks(doc);
         let targets: Vec<document::Handle> = doc
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Insert(insert)
-                    if insert.block_name.eq_ignore_ascii_case(&old_name) =>
+                    if (only.is_empty() && insert.block_name.eq_ignore_ascii_case(&old_name))
+                        || (only.contains(&insert.common.handle)
+                            && !insert.block_name.eq_ignore_ascii_case(&new_name)) =>
                 {
                     Some(insert.common.handle)
                 }
@@ -549,18 +406,31 @@ impl OpenCADStudio {
             })
             .collect();
         if targets.is_empty() {
-            self.command_line.push_info(
-                crate::tf!("BLOCKREPLACE: no references of \"{old_name}\" to replace.").as_ref(),
-            );
-            return;
+            if only.is_empty() {
+                self.command_line.push_info(
+                    crate::tf!("BLOCKREPLACE: no references of \"{old_name}\" to replace.").as_ref(),
+                );
+            } else {
+                self.command_line.push_info(
+                    crate::tf!("BLOCKREPLACE: the selected references already use \"{new_name}\".").as_ref(),
+                );
+            }
+            return None;
         }
+        let mut old_names: Vec<String> = if only.is_empty() {
+            vec![old_name]
+        } else {
+            targets.iter().filter_map(|handle| shown.get(handle).cloned()).collect()
+        };
+        old_names.sort_unstable();
+        old_names.dedup();
         let attdefs = block_attribute_definitions(doc, &new_name);
         let base = crate::scene::render_graph::block_base_point(doc, &new_name);
 
         self.push_undo_snapshot(i, "BLOCKREPLACE");
         for handle in &targets {
             if let Some(document::EntityType::Insert(insert)) =
-                self.tabs[i].scene.document.get_entity_mut(*handle)
+                self.tabs[i].scene.session.document.get_entity_mut(*handle)
             {
                 insert.block_name = new_name.clone();
             }
@@ -575,11 +445,13 @@ impl OpenCADStudio {
         self.tabs[i].dirty = true;
         self.command_line.push_output(
             crate::tf!(
-                "BLOCKREPLACE: {} reference(s) of \"{old_name}\" now use \"{new_name}\".",
-                targets.len()
+                "BLOCKREPLACE: {} reference(s) of \"{}\" now use \"{new_name}\".",
+                targets.len(),
+                old_names.join("\", \"")
             )
             .as_ref(),
         );
+        Some(old_names)
     }
 }
 
@@ -605,3 +477,327 @@ fn block_attribute_definitions(
         })
         .unwrap_or_default()
 }
+
+inventory::submit!(crate::command::CommandStart::new(&["ATTREDEF"], || {
+    Box::new(crate::command::FreeTextValuePromptCommand::new(
+        "ATTREDEF",
+        "ATTREDEF  Enter name of block to redefine:",
+    ))
+}));
+
+fn start_block(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let preselected: Vec<_> = app.tabs[i]
+        .scene
+        .selected_entities()
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect();
+    let table = BlockTable::of(&app.tabs[i].scene.session.document);
+    let units = app.tabs[i].scene.session.document.header.insertion_units;
+    let command =
+        DashBlockCommand::new(table, app.tabs[i].ucs_xform(), preselected, units);
+    app.command_line.push_output(&command.settings_line());
+    app.start_block_cmdline(i, Box::new(command));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["-BLOCK", "-BMAKE"],
+    start_block
+));
+
+fn start_wblock(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.lifecycle.read_only {
+        app.command_line.push_error(
+            crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    let preselected: Vec<_> = app.tabs[i].scene.session.selection_set.selected.iter().copied().collect();
+    let table = BlockTable::of(&app.tabs[i].scene.session.document);
+    let command = DashWblockCommand::new(table, preselected);
+    app.command_line.push_output(&command.settings_line());
+    let typed = command_text.starts_with("_-WBLOCKFILE");
+    if crate::sys::file_dia() && !app.lifecycle.headless && !typed {
+        // FILEDIA 1: the output file comes from the file dialog,
+        // the rest from the command line.
+        return Some(Task::done(Message::Wblock(WblockMsg::Save("-".to_string()))));
+    }
+    app.start_block_cmdline(i, Box::new(command));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["-WBLOCK", "-WB"],
+    start_wblock
+));
+
+// `-WBLOCK` with the file name on the same line.
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_-WBLOCKFILE"],
+    start_wblock
+));
+
+fn start_bedit(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.tabs[i].refedit_session.is_some() {
+        app.command_line.push_error(
+            crate::t!("BEDIT: finish the active REFEDIT (REFCLOSE) first.").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    let table = BlockTable::of(&app.tabs[i].scene.session.document);
+    app.start_block_cmdline(i, Box::new(DashBeditCommand::new(table)));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["-BEDIT"],
+    start_bedit
+));
+
+/// BLOCKREPLACE — retarget references of one block to another and
+/// rebuild their attributes from the new definition.
+fn start_blockreplace(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let doc = &app.tabs[i].scene.session.document;
+    let preselected: Vec<_> = app.tabs[i].scene.session.selection_set.selected.iter().copied().collect();
+    let command = BlockReplaceCommand::new(BlockTable::of(doc), reference_blocks(doc), &preselected);
+    app.command_line.push_info(&crate::command::CadCommand::prompt(&command));
+    app.start_block_cmdline(i, Box::new(command));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["BLOCKREPLACE"],
+    start_blockreplace
+));
+
+fn start_insbase(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let base = app.current_insertion_base(i);
+    let command = crate::modules::insert::base_point::BaseCommand::insbase(base);
+    app.start_block_cmdline(i, Box::new(command));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["INSBASE"],
+    start_insbase
+));
+
+fn start_wblockfile_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    if app.lifecycle.read_only {
+        app.command_line.push_error(
+            crate::t!("Read-only session (--read-only): saving is disabled.").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    let path = cmd["_-WBLOCKFILE ".len()..].trim().to_string();
+    let preselected: Vec<_> = app.tabs[i].scene.session.selection_set.selected.iter().copied().collect();
+    let table = BlockTable::of(&app.tabs[i].scene.session.document);
+    let mut command = DashWblockCommand::new(table, preselected);
+    let _ = crate::command::CadCommand::on_text_input(&mut command, &path);
+    app.start_block_cmdline(i, Box::new(command));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "_-WBLOCKFILE ",
+    start: start_wblockfile_args,
+});
+
+fn start_wblockwrite_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    app.tabs[i].active_cmd = None;
+    let Ok(request) =
+        serde_json::from_str::<serde_json::Value>(&cmd["_WBLOCKWRITE ".len()..])
+    else {
+        return Some(Task::none());
+    };
+    let path = std::path::PathBuf::from(request["path"].as_str().unwrap_or(""));
+    let source = &request["source"];
+    let source = if let Some(name) = source["block"].as_str() {
+        WblockSource::Block(name.to_string())
+    } else if source["drawing"].as_bool() == Some(true) {
+        WblockSource::Drawing
+    } else {
+        let handles = source["handles"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_u64())
+                    .map(document::Handle::new)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let b = &source["base"];
+        let base = glam::DVec3::new(
+            b[0].as_f64().unwrap_or(0.0),
+            b[1].as_f64().unwrap_or(0.0),
+            b[2].as_f64().unwrap_or(0.0),
+        );
+        let mode = crate::modules::insert::block_cmdline::mode_from_code(
+            source["mode"].as_u64().unwrap_or(0) as u8,
+        );
+        WblockSource::Objects {
+            handles,
+            base,
+            mode,
+        }
+    };
+    let unit = app.tabs[i].scene.session.document.header.insertion_units;
+    Some(app.wblock_write(i, source, path, unit))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "_WBLOCKWRITE ",
+    start: start_wblockwrite_args,
+});
+
+fn start_attsyncblock_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    app.tabs[i].active_cmd = None;
+    // Several blocks (a wildcard name) are separated by tabs and share one
+    // undo step.
+    let blocks: Vec<String> = cmd["_ATTSYNCBLOCK ".len()..]
+        .split('\t')
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+        .collect();
+    app.attsync_blocks(i, &blocks);
+    app.command_line.push_output("ATTSYNC complete.");
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "_ATTSYNCBLOCK ",
+    start: start_attsyncblock_args,
+});
+
+fn start_attredef_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let name = cmd["ATTREDEF ".len()..].trim().to_string();
+    if name.is_empty() {
+        app.command_line
+            .push_error(crate::t!("Usage: ATTREDEF <block name>").as_ref());
+        return Some(Task::none());
+    }
+    app.attredef_block(i, &name);
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "ATTREDEF ",
+    start: start_attredef_args,
+});
+
+fn start_blockreplace_apply_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    app.tabs[i].active_cmd = None;
+    let rest = &cmd["_BLOCKREPLACE_APPLY ".len()..];
+    let mut parts = rest.split('\t');
+    let (Some(old), Some(new)) = (parts.next(), parts.next()) else {
+        return None;
+    };
+    let purge = parts.next() == Some("Y");
+    let only: Vec<document::Handle> = parts
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .filter_map(|h| u64::from_str_radix(h, 16).ok().map(document::Handle::new))
+        .collect();
+    let replaced = app.blockreplace(i, old.trim(), new.trim(), &only);
+    if !only.is_empty() {
+        app.tabs[i].scene.session.deselect_all();
+    }
+    let finished = app.finish_dispatch(command_text);
+    if let (Some(old_names), true) = (replaced, purge) {
+        // An old definition goes when nothing refers to it any more; a
+        // space or comma in its name would split PURGE's name list.
+        let pattern = old_names
+            .iter()
+            .map(|name| name.chars().map(|c| if c == ' ' || c == ',' { '?' } else { c }).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(",");
+        return Some(Task::batch([finished, app.dispatch_command(&format!("PURGE BLOCKS {pattern}"))]));
+    }
+    Some(finished)
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "_BLOCKREPLACE_APPLY ",
+    start: start_blockreplace_apply_args,
+});
+
+fn start_attman_pick_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    app.tabs[i].active_cmd = None;
+    Some(app.attman_picked(i, cmd["_ATTMAN_PICK".len()..].trim()))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["_ATTMAN_PICK"],
+    start_attman_pick_args
+));
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "_ATTMAN_PICK ",
+    start: start_attman_pick_args,
+});
+
+/// The block each reference in the drawing shows: a dynamic block's own
+/// definition, not its anonymous variant.
+fn reference_blocks(doc: &document::Document) -> rustc_hash::FxHashMap<document::Handle, String> {
+    doc.entities()
+        .filter_map(|entity| match entity {
+            document::EntityType::Insert(insert) => {
+                let name = doc
+                    .dynamic_definition_for_insert(insert.common.handle)
+                    .and_then(|h| doc.block_records.iter().find(|r| r.handle == h))
+                    .map_or_else(|| insert.block_name.clone(), |r| r.name.clone());
+                Some((insert.common.handle, name))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn start_attsync(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let doc = &app.tabs[i].scene.session.document;
+    let table = BlockTable::of(doc);
+    let references = reference_blocks(doc);
+    app.start_block_cmdline(i, Box::new(AttsyncCommand::new(table, references)));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ATTSYNC"],
+    start_attsync
+));
+
+fn start_attman_args(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    if BlockTable::of(&app.tabs[i].scene.session.document)
+        .attributed
+        .is_empty()
+    {
+        app.command_line
+            .push_output("This drawing contains no attributed blocks.");
+        return Some(Task::none());
+    }
+    let preselected = app.tabs[i].scene.selected_handles_in_order();
+    Some(app.open_attman(i, &preselected))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ATTMAN", "BATTMAN"],
+    start_attman_args
+));
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "ATTMAN ",
+    start: start_attman_args,
+});
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "BATTMAN ",
+    start: start_attman_args,
+});

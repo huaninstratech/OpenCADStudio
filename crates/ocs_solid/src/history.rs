@@ -592,14 +592,19 @@ fn embedded_sweep_path(
         if place.scale().is_none() {
             return Err(HistoryRebuildError::InvalidTransform);
         }
-        if spans.iter().all(|span| matches!(span.curve, r::Curve::Line { .. })) {
+        if !spans.is_empty() && spans.iter().all(|span| matches!(span.curve, r::Curve::Line { .. })) {
             let mut points = std::iter::once(spans[0].start)
                 .chain(spans.iter().map(|span| span.end))
                 .map(|point| place.point(point))
                 .collect::<Vec<_>>();
             let closed = points.len() > 2
-                && Vec3::from(points[0]).distance(Vec3::from(*points.last().unwrap()))
-                    <= coplanarity_tolerance(&points).max(1e-9);
+                && points
+                    .last()
+                    .copied()
+                    .is_some_and(|last| {
+                        Vec3::from(points[0]).distance(Vec3::from(last))
+                            <= coplanarity_tolerance(&points).max(1e-9)
+                    });
             if closed {
                 points.pop();
             }
@@ -1052,8 +1057,11 @@ pub fn extrude_region(plane: &Plane, wires: &[Vec<Curve>], direction: [f64; 3], 
     let length = Vec3::from(direction).length();
     let unit = Vec3::from(direction).normalize().ok_or(model::Error::Argument)?.to_array();
     let loops = sweep::profile_loops(plane, wires).ok_or(model::Error::Argument)?;
+    let Some((outer, _)) = loops.first() else {
+        return Err(model::Error::Argument);
+    };
     let cap = !surface && loops.iter().all(|(_, closed)| *closed);
-    let mut body = model::extrude(&loops[0].0, unit, length, draft, cap)?;
+    let mut body = model::extrude(outer, unit, length, draft, cap)?;
     if cap {
         for (hole, _) in &loops[1..] {
             let cut = model::extrude(hole, unit, length, draft, true)?;
@@ -1087,6 +1095,9 @@ pub fn rebuild_extrusion_with_mode(value: &SolidHistorySweep, surface: bool) -> 
             return Err(HistoryRebuildError::Unsupported);
         }
         let pieces = &wires[0];
+        if pieces.is_empty() {
+            return Err(HistoryRebuildError::InvalidParameters);
+        }
         let path = placed_curve(embedded_curve(path)?, path_transform)?;
         // The profile swept from where it stands, the path moved to its centre.
         let profile_center = pieces.iter().map(|piece| Vec3::from(plane.point_at(piece.point_at(0.0)))).fold(Vec3::ZERO, |sum, point| sum + point) / pieces.len() as f64;
@@ -1139,8 +1150,11 @@ fn rebuild_revolve(value: &SolidHistoryRevolve) -> Result<Brep, HistoryRebuildEr
 /// a solid when `cap`.
 pub fn revolve(plane: &Plane, pieces: &[Curve], origin: [f64; 3], axis: [f64; 3], angle: f64, cap: bool) -> Result<Brep, model::Error> {
     let loops = sweep::profile_loops(plane, &[pieces.to_vec()]).ok_or(model::Error::Argument)?;
+    let Some((outer, closed)) = loops.first() else {
+        return Err(model::Error::Argument);
+    };
     let (angle, axis) = if angle < 0.0 { (-angle, axis.map(|a| -a)) } else { (angle, axis) };
-    model::record(&sc::revolve(&loops[0].0, origin, axis, angle, cap && loops[0].1)?)
+    model::record(&sc::revolve(outer, origin, axis, angle, cap && *closed)?)
 }
 
 /// A loft's section: a profile in its plane, or a point.
@@ -1211,9 +1225,14 @@ pub fn loft_section_geometry(entities: &[EmbeddedEntity]) -> Result<LoftSection,
     let scale = curves.iter().map(|curve| curve.control_points().iter().map(|point| point[0].hypot(point[1]))
         .fold(1.0_f64, f64::max)).fold(1.0_f64, f64::max);
     let tolerance = scale * 1e-8;
+    if curves.is_empty() {
+        return Err("Empty joined section.".into());
+    }
     let mut chain = vec![curves.remove(0)];
     while !curves.is_empty() {
-        let end = chain.last().unwrap().point_at(1.0);
+        let Some(end) = chain.last().map(|c| c.point_at(1.0)) else {
+            return Err("Empty joined section.".into());
+        };
         if let Some((at, reverse)) = curves.iter().enumerate().find_map(|(at, curve)| {
             if distance(end, curve.point_at(0.0)) <= tolerance { Some((at, false)) }
             else if distance(end, curve.point_at(1.0)) <= tolerance { Some((at, true)) }
@@ -1223,7 +1242,9 @@ pub fn loft_section_geometry(entities: &[EmbeddedEntity]) -> Result<LoftSection,
             chain.push(if reverse { curve.reversed() } else { curve });
             continue;
         }
-        let start = chain.first().unwrap().point_at(0.0);
+        let Some(start) = chain.first().map(|c| c.point_at(0.0)) else {
+            return Err("Empty joined section.".into());
+        };
         if let Some((at, reverse)) = curves.iter().enumerate().find_map(|(at, curve)| {
             if distance(start, curve.point_at(1.0)) <= tolerance { Some((at, false)) }
             else if distance(start, curve.point_at(0.0)) <= tolerance { Some((at, true)) }
@@ -1233,7 +1254,10 @@ pub fn loft_section_geometry(entities: &[EmbeddedEntity]) -> Result<LoftSection,
             chain.insert(0, if reverse { curve.reversed() } else { curve });
         } else { return Err("Joined section edges must form one connected chain.".into()); }
     }
-    let closed = distance(chain[0].point_at(0.0), chain.last().unwrap().point_at(1.0)) <= tolerance;
+    let (Some(first), Some(last)) = (chain.first(), chain.last()) else {
+        return Err("Empty joined section.".into());
+    };
+    let closed = distance(first.point_at(0.0), last.point_at(1.0)) <= tolerance;
     Ok(LoftSection::Profile { plane, wires: vec![chain.into_iter().map(Curve::Nurbs).collect()], closed })
 }
 
@@ -1246,6 +1270,9 @@ pub fn loft_path_geometry(entity: &EmbeddedEntity) -> Result<Vec<sc::Curve>, Str
             Ok(profile.into_iter().next().map(|(curves, _)| curves).unwrap_or_default())
         }
         HistorySweepPath::Polyline3d { points, closed } => {
+            if points.is_empty() {
+                return Err("Empty loft guide or path.".into());
+            }
             let mut points = points;
             if closed && points.first() != points.last() {
                 points.push(points[0]);
@@ -1257,10 +1284,13 @@ pub fn loft_path_geometry(entity: &EmbeddedEntity) -> Result<Vec<sc::Curve>, Str
 }
 
 /// First creation, Properties changes and reload all use this same builder. Ruled sections
-/// (normals 0) loft straight, any other setting smoothly; guides make a railed loft; a point
-/// section at either end a loft to that point.
-// ponytail: draft angles, magnitudes, continuity, bulge and a loft path are not passed on:
-// Solidcore's loft takes none of them yet.
+/// (normals 0) loft straight, any other setting smoothly; guides make a railed loft, a path a
+/// loft along it; a point section at either end a loft to that point. First, last, ends and
+/// all normals, and draft angles of 90 degrees, leave the end sections square to their planes,
+/// their magnitudes setting how far the skin runs on square.
+// ponytail: other draft angles, and point-end continuity and bulge, are not passed on:
+// Solidcore's loft ends are square or free only, and its rounded loft to a point is a quarter
+// ellipse with no bulge.
 pub fn rebuild_loft_with_options(value: &SolidHistoryLoft) -> Result<Brep, String> {
     let settings = value.parameters.clone().unwrap_or_else(|| document::objects::SolidHistoryLoftParameters { normals: 0, ..Default::default() });
     let counts = if settings.section_counts.is_empty() { vec![1; value.cross_sections.len()] } else { settings.section_counts.clone() };
@@ -1274,13 +1304,62 @@ pub fn rebuild_loft_with_options(value: &SolidHistoryLoft) -> Result<Brep, Strin
         offset += count;
     }
     let guides = value.guides.iter().map(loft_path_geometry).collect::<Result<Vec<_>, _>>()?;
-    let body = loft_sections(&sections, &guides, settings.surface, settings.normals == 0, settings.closed)?;
+    let path = settings.path_entity.as_ref().or(value.path_entity.as_ref());
+    let body = match path {
+        Some(path) if guides.is_empty() => loft_along(&sections, path, settings.surface)?,
+        _ => loft_sections_with_ends(&sections, &guides, settings.surface, settings.normals == 0, settings.closed, loft_ends(&settings))?,
+    };
     let place = placement(value.base.transform).map_err(|error| error.to_string())?;
     model::placed(&body, &place).map_err(|_| "Invalid loft placement.".into())
 }
 
+/// How the loft leaves its first section and arrives at its last: square to the section's plane
+/// for first (2), last (3), ends (4) and all (5) normals, and for a 90 degree draft angle (6).
+/// A magnitude is the length the skin runs on square, as a share of the gap to the next
+/// section; none runs it at the straight way's speed.
+fn loft_ends(settings: &document::objects::SolidHistoryLoftParameters) -> [sc::LoftEnd; 2] {
+    let square = |magnitude: f64| sc::LoftEnd::Square { weight: if magnitude.is_finite() && magnitude > 0.0 { magnitude } else { 1.0 }, order: 1 };
+    let right = |angle: f64| (angle - std::f64::consts::FRAC_PI_2).abs() <= 1e-9;
+    let (start, end) = match settings.normals {
+        2 => (true, false),
+        3 => (false, true),
+        4 | 5 => (true, true),
+        6 => (right(settings.start_draft_angle), right(settings.end_draft_angle)),
+        _ => (false, false),
+    };
+    [
+        if start { square(settings.start_magnitude) } else { sc::LoftEnd::Free },
+        if end { square(settings.end_magnitude) } else { sc::LoftEnd::Free },
+    ]
+}
+
+/// Profile sections lofted along `path`, each carried by the path's rotation-minimising frame.
+fn loft_along(sections: &[LoftSection], path: &EmbeddedEntity, surface: bool) -> Result<Brep, String> {
+    let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let path = embedded_sweep_path(path, identity).map_err(|error| format!("Invalid loft path: {error}"))?;
+    let pieces = sweep::centerline_pieces(path.borrowed()).ok_or("A loft path must be lines and arcs.")?;
+    let mut rail_sections = Vec::new();
+    let mut closed = true;
+    for section in sections {
+        let LoftSection::Profile { plane, wires, closed: shut } = section else {
+            return Err("A loft along a path takes no point sections.".into());
+        };
+        let loops = sweep::profile_loops(plane, wires).ok_or("Unsupported loft section curve")?;
+        let (curves, _) = loops.into_iter().next().ok_or("An empty loft section")?;
+        closed &= *shut;
+        rail_sections.push(sc::railed::RailSection { origin: plane.origin, normal: plane.normal().unwrap_or([0.0, 0.0, 1.0]), curves });
+    }
+    let err = |e: model::Error| format!("{e:?}");
+    model::record(&sc::centerline::loft_centerline(&rail_sections, &pieces, !surface && closed).map_err(err)?).map_err(err)
+}
+
 /// Sections lofted in order.
 pub fn loft_sections(sections: &[LoftSection], guides: &[Vec<sc::Curve>], surface: bool, ruled: bool, closed: bool) -> Result<Brep, String> {
+    loft_sections_with_ends(sections, guides, surface, ruled, closed, [sc::LoftEnd::Free; 2])
+}
+
+/// Sections lofted in order, leaving the first and arriving at the last as `ends` say.
+fn loft_sections_with_ends(sections: &[LoftSection], guides: &[Vec<sc::Curve>], surface: bool, ruled: bool, closed: bool, ends: [sc::LoftEnd; 2]) -> Result<Brep, String> {
     let mut point_at_start = None;
     let mut point_at_end = None;
     let mut profiles = Vec::new();
@@ -1303,12 +1382,23 @@ pub fn loft_sections(sections: &[LoftSection], guides: &[Vec<sc::Curve>], surfac
         (Some(_), Some(_), _) => return Err("A loft between two points has no section to skin.".into()),
         _ => {}
     }
+    if profiles.is_empty() {
+        return Err("Loft requires at least two cross-sections.".into());
+    }
     let mut curves: Vec<Vec<sc::Curve>> = profiles.iter().map(|(c, ..)| c.clone()).collect();
     if closed {
-        curves.push(curves[0].clone());
+        if let Some(first) = curves.first().cloned() {
+            curves.push(first);
+        }
+    }
+    if curves.len() < 2 {
+        return Err("Loft requires at least two cross-sections.".into());
     }
     if !guides.is_empty() {
         let rails: Vec<sc::Curve> = guides.iter().filter_map(|g| g.first().cloned()).collect();
+        if rails.is_empty() {
+            return Err("Loft guides cannot be empty.".into());
+        }
         let rail_sections = profiles
             .iter()
             .map(|(curves, _, plane)| sc::railed::RailSection {
@@ -1320,7 +1410,10 @@ pub fn loft_sections(sections: &[LoftSection], guides: &[Vec<sc::Curve>], surfac
         let how = sc::railed::RailLoft { cap, ..sc::railed::RailLoft::new(1e-6) };
         return model::record(&sc::railed::loft_rails(&rail_sections, &rails, &how).map_err(err)?).map_err(err);
     }
-    let degree = if ruled { 1 } else { (curves.len() as u32 - 1).clamp(1, 3) };
+    if !ruled && !closed && ends != [sc::LoftEnd::Free; 2] {
+        return model::record(&sc::loft_with_ends(&curves, cap, ends).map_err(err)?).map_err(err);
+    }
+    let degree = if ruled { 1 } else { (curves.len().saturating_sub(1) as u32).clamp(1, 3) };
     model::loft(&curves, degree, cap).map_err(err)
 }
 
@@ -1409,8 +1502,30 @@ fn rebuild_step(operation: &SolidHistoryOperation, operands: &[Brep]) -> Result<
     let (rebuilt, transform) = match (operation, operands) {
         (SolidHistoryOperation::Fillet(value), [body]) => {
             let edges = selected_edges(body.edges.len(), &value.edges)?;
-            let radius = *value.radii.first().ok_or(HistoryRebuildError::InvalidParameters)?;
-            (model::fillet(body, &edges, radius)?, value.base.transform)
+            // One radius for every edge, or one each.
+            let radii = match value.radii.len() {
+                0 => return Err(HistoryRebuildError::InvalidParameters),
+                n if n == edges.len() => value.radii.clone(),
+                _ => vec![value.radii[0]],
+            };
+            // Each edge's setbacks at its start and end corners, the longest where corners meet.
+            let mut setbacks: Vec<(u32, f64)> = Vec::new();
+            for (index, edge) in edges.iter().enumerate() {
+                let vertices = body.edges[*edge as usize].vertices;
+                for (vertex, distance) in [(vertices[0], value.start_setbacks.get(index)), (vertices[1], value.end_setbacks.get(index))] {
+                    let Some(&distance) = distance.filter(|d| d.is_finite() && **d > 0.0) else { continue };
+                    match setbacks.iter_mut().find(|(v, _)| *v == vertex) {
+                        Some(found) => found.1 = found.1.max(distance),
+                        None => setbacks.push((vertex, distance)),
+                    }
+                }
+            }
+            // A corner the kernel does not set back keeps its rounds meeting there, as before.
+            let rounded = model::fillet_with(body, &edges, &radii, &setbacks).or_else(|error| match setbacks.is_empty() {
+                true => Err(error),
+                false => model::fillet_with(body, &edges, &radii, &[]),
+            })?;
+            (rounded, value.base.transform)
         }
         (SolidHistoryOperation::Chamfer(value), [body]) => {
             let base_face = u32::try_from(value.base_face).ok().filter(|f| (*f as usize) < body.faces.len()).ok_or(HistoryRebuildError::InvalidParameters)?;
@@ -1448,13 +1563,13 @@ mod tests {
 
     fn cube(id: i32, size: [f64; 3]) -> SolidHistoryTree {
         SolidHistoryTree {
-            operation: SolidHistoryOperation::Box(SolidHistoryBox {
+            operation: SolidHistoryOperation::Box(Box::new(SolidHistoryBox {
                 base: SolidHistoryNodeBase::new(id),
                 length: size[0],
                 width: size[1],
                 height: size[2],
                 ..SolidHistoryBox::default()
-            }),
+            })),
             operands: Vec::new(),
         }
     }
@@ -1462,13 +1577,13 @@ mod tests {
     #[test]
     fn a_boolean_step_rebuilds_from_both_operands() {
         let mut tree = SolidHistoryTree {
-            operation: SolidHistoryOperation::Boolean(SolidHistoryBoolean {
+            operation: SolidHistoryOperation::Boolean(Box::new(SolidHistoryBoolean {
                 base: SolidHistoryNodeBase::new(3),
                 operation: SolidHistoryBoolean::SUBTRACT,
                 first_operand: 1,
                 second_operand: 2,
                 ..SolidHistoryBoolean::default()
-            }),
+            })),
             operands: vec![cube(1, [4.0, 4.0, 4.0]), cube(2, [2.0, 2.0, 8.0])],
         };
         let body = rebuild_history_tree(&tree).expect("a box with a square hole");
@@ -1479,5 +1594,13 @@ mod tests {
         tool.length = 1.0;
         let body = rebuild_history_tree(&tree).expect("a box with a narrower hole");
         assert!((model::volume(&body).unwrap() - 56.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn empty_and_single_section_builders_return_errors_without_panicking() {
+        assert!(loft_sections(&[], &[], false, false, false).is_err());
+        assert!(loft_sections(&[LoftSection::Point([0.0; 3])], &[], false, false, false).is_err());
+        assert!(loft_sections(&[], &[vec![]], false, false, false).is_err());
+        assert!(extrude_region(&Plane::XY, &[], [0.0, 0.0, 1.0], 0.0, false).is_err());
     }
 }

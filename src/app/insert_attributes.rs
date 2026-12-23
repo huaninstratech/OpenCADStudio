@@ -6,6 +6,7 @@ use crate::ui::window::insert_attr_dialog::{
 };
 use document::entities::AttributeDefinition;
 use iced::Task;
+use crate::command::result::HostRequest;
 
 impl OpenCADStudio {
     /// Ask for every attribute the operator has to answer, prefilled with the
@@ -15,7 +16,7 @@ impl OpenCADStudio {
         block_name: &str,
         attdefs: &[AttributeDefinition],
     ) {
-        self.insert_attr_dialog = Some(InsertAttrState {
+        self.attribute_dialogs.insert_attr_dialog = Some(InsertAttrState {
             block_name: block_name.to_owned(),
             rows: attdefs
                 .iter()
@@ -39,7 +40,11 @@ impl OpenCADStudio {
     /// attribute but the constant ones, each under its prompt.
     pub(in crate::app) fn open_attribute_value_form(&mut self, handle: document::Handle) {
         let i = self.active_tab;
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
+        if let Some(document::EntityType::MultiLeader(ml)) = doc.get_entity(handle) {
+            self.open_leader_attribute_form(handle, &ml.clone());
+            return;
+        }
         let Some(document::EntityType::Insert(ins)) = doc.get_entity(handle) else {
             return;
         };
@@ -61,8 +66,60 @@ impl OpenCADStudio {
             indices.push(index);
             multiline.push(a.is_multiline || a.embedded_mtext.is_some());
         }
-        self.insert_attr_dialog = Some(InsertAttrState {
+        self.attribute_dialogs.insert_attr_dialog = Some(InsertAttrState {
             block_name: ins.block_name.clone(),
+            rows,
+            first: 0,
+            edit: Some(AttrFormEdit {
+                handle,
+                indices,
+                multiline,
+                editing: None,
+            }),
+        });
+        self.active_modal = Some(ModalKind::InsertAttributes);
+    }
+
+    /// The form on a block-content multileader's values: each of its
+    /// block's definitions but the constant ones (#4926). `indices` count the
+    /// block's definitions.
+    fn open_leader_attribute_form(
+        &mut self,
+        handle: document::Handle,
+        ml: &document::entities::MultiLeader,
+    ) {
+        let i = self.active_tab;
+        let doc = &self.tabs[i].scene.session.document;
+        let Some(block) = ml
+            .block_content_handle
+            .and_then(|h| doc.block_records.iter().find(|r| r.handle == h))
+            .map(|r| r.name.clone())
+        else {
+            return;
+        };
+        let mut rows = Vec::new();
+        let mut indices = Vec::new();
+        let mut multiline = Vec::new();
+        for (index, ad) in crate::entities::multileader::block_content_definitions(doc, ml)
+            .into_iter()
+            .enumerate()
+        {
+            if ad.flags.constant {
+                continue;
+            }
+            rows.push(InsertAttrRow {
+                tag: ad.tag.clone(),
+                label: if ad.prompt.is_empty() { ad.tag.clone() } else { ad.prompt.clone() },
+                value: crate::entities::multileader::block_attribute_value(ml, ad, index),
+            });
+            indices.push(index);
+            multiline.push(false);
+        }
+        if rows.is_empty() {
+            return;
+        }
+        self.attribute_dialogs.insert_attr_dialog = Some(InsertAttrState {
+            block_name: block,
             rows,
             first: 0,
             edit: Some(AttrFormEdit {
@@ -85,17 +142,37 @@ impl OpenCADStudio {
         let i = self.active_tab;
         self.push_undo_snapshot(i, "ATTEDIT");
         let mut changed = false;
-        if let Some(document::EntityType::Insert(ins)) =
-            self.tabs[i].scene.document.get_entity_mut(handle)
-        {
-            for (index, row) in indices.into_iter().zip(rows) {
-                if let Some(a) = ins.attributes.get_mut(index) {
-                    if a.get_value() != row.value {
-                        a.set_value(row.value);
-                        changed = true;
+        let doc = &mut self.tabs[i].scene.session.document;
+        let definitions: Vec<document::Handle> = match doc.get_entity(handle) {
+            Some(document::EntityType::MultiLeader(ml)) => {
+                crate::entities::multileader::block_content_definitions(doc, ml)
+                    .iter()
+                    .map(|d| d.common.handle)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        match doc.get_entity_mut(handle) {
+            Some(document::EntityType::Insert(ins)) => {
+                for (index, row) in indices.into_iter().zip(rows) {
+                    if let Some(a) = ins.attributes.get_mut(index) {
+                        if a.get_value() != row.value {
+                            a.set_value(row.value);
+                            changed = true;
+                        }
                     }
                 }
             }
+            Some(document::EntityType::MultiLeader(ml)) => {
+                for (index, row) in indices.into_iter().zip(rows) {
+                    if let Some(&definition) = definitions.get(index) {
+                        changed |= crate::entities::multileader::set_block_attribute_value(
+                            ml, definition, index, &row.value,
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
         if changed {
             self.tabs[i]
@@ -112,7 +189,7 @@ impl OpenCADStudio {
     /// Feed the answers back through the command that is still parked on the
     /// attribute step, so the attributes are built in exactly one place.
     pub(super) fn apply_insert_attr_dialog(&mut self) -> Task<Message> {
-        let Some(dialog) = self.insert_attr_dialog.take() else {
+        let Some(dialog) = self.attribute_dialogs.insert_attr_dialog.take() else {
             self.close_active_modal();
             return Task::none();
         };
@@ -126,7 +203,7 @@ impl OpenCADStudio {
         let mut last = None;
         if let Some(cmd) = self.tabs[i].active_cmd.as_mut() {
             // The form answered every attribute, verified ones included.
-            cmd.attreq_from_dialog();
+            if let Some(c) = cmd.attribute_request_mut() { c.attreq_from_dialog() }
         }
         for row in &dialog.rows {
             if let Some(result) = self.tabs[i]
@@ -147,7 +224,7 @@ impl OpenCADStudio {
     /// Cancel on a form that only declines the values: every attribute keeps
     /// its default and the command goes on.
     pub(super) fn keep_insert_attr_defaults(&mut self) -> Task<Message> {
-        if let Some(dialog) = self.insert_attr_dialog.as_mut() {
+        if let Some(dialog) = self.attribute_dialogs.insert_attr_dialog.as_mut() {
             for row in &mut dialog.rows {
                 row.value.clear();
             }
@@ -157,7 +234,7 @@ impl OpenCADStudio {
 
     /// Drop the parked insert without committing it.
     pub(super) fn cancel_insert_attr_dialog(&mut self) {
-        self.insert_attr_dialog = None;
+        self.attribute_dialogs.insert_attr_dialog = None;
         self.cancel_insert_attr_command();
     }
 
@@ -174,7 +251,7 @@ impl OpenCADStudio {
     pub(super) fn on_insert_attr_dialog(&mut self, message: InsertAttrMsg) -> Task<Message> {
         match message {
             InsertAttrMsg::Value(index, value) => {
-                if let Some(dialog) = self.insert_attr_dialog.as_mut() {
+                if let Some(dialog) = self.attribute_dialogs.insert_attr_dialog.as_mut() {
                     if let Some(row) = dialog.rows.get_mut(index) {
                         row.value = value;
                     }
@@ -183,7 +260,7 @@ impl OpenCADStudio {
             }
             InsertAttrMsg::EditValue(index) => {
                 // The form waits while the text editor types the value.
-                let Some(dialog) = self.insert_attr_dialog.as_mut() else {
+                let Some(dialog) = self.attribute_dialogs.insert_attr_dialog.as_mut() else {
                     return Task::none();
                 };
                 let Some(edit) = dialog.edit.as_mut() else {
@@ -196,19 +273,19 @@ impl OpenCADStudio {
                     .map(|r| r.value.clone())
                     .unwrap_or_default();
                 let i = self.active_tab;
-                let pos = self.tabs[i].scene.camera.borrow().target;
+                let pos = self.tabs[i].scene.view_state.camera.borrow().target;
                 self.active_modal = None;
                 self.tabs[i].active_cmd = Some(Box::new(
                     crate::app::attr_editor::AttrEditorValueCommand::new("_ATTEDIT_FORM_VALUE"),
                 ));
-                self.apply_cmd_result(crate::command::CmdResult::SuspendForMTextInput {
+                self.apply_cmd_result(crate::command::CmdResult::Request(HostRequest::SuspendForMTextInput {
                     pos,
                     initial,
                     height: 2.5,
-                })
+                }))
             }
             InsertAttrMsg::Previous | InsertAttrMsg::Next => {
-                if let Some(dialog) = self.insert_attr_dialog.as_mut() {
+                if let Some(dialog) = self.attribute_dialogs.insert_attr_dialog.as_mut() {
                     if matches!(message, InsertAttrMsg::Next) {
                         dialog.next_page();
                     } else {
@@ -231,7 +308,7 @@ impl OpenCADStudio {
     /// `_ATTEDIT_FORM_VALUE`: the text editor closed; the form comes back.
     pub(in crate::app) fn attribute_form_value_back(&mut self) {
         let value = crate::app::attr_editor::take_editor_text();
-        if let Some(dialog) = self.insert_attr_dialog.as_mut() {
+        if let Some(dialog) = self.attribute_dialogs.insert_attr_dialog.as_mut() {
             if let Some(index) = dialog.edit.as_mut().and_then(|e| e.editing.take()) {
                 if let (Some(value), Some(row)) = (value, dialog.rows.get_mut(index)) {
                     row.value = value;

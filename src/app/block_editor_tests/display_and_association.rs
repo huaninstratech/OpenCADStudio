@@ -1,4 +1,5 @@
 use super::*;
+use crate::command::result::DocumentEdit;
 
 #[test]
 fn block_editor_display_changes_keep_rotated_labels_and_large_grips_pickable() {
@@ -8,7 +9,7 @@ fn block_editor_display_changes_keep_rotated_labels_and_large_grips_pickable() {
     let i = app.active_tab;
     let _ = app.run_command_line("BPARAMETER LINEAR 0,0 6,6 1,4");
     let definition = app.tabs[i].active_block_edit_session().unwrap().br_handle;
-    let item = crate::scene::block_authoring::edit::items(&app.tabs[i].scene.document, definition)
+    let item = crate::scene::block_authoring::edit::items(&app.tabs[i].scene.session.document, definition)
         .into_iter()
         .find(|item| item.name.starts_with("Distance"))
         .unwrap();
@@ -19,14 +20,14 @@ fn block_editor_display_changes_keep_rotated_labels_and_large_grips_pickable() {
         height: 600.0,
     };
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
-    app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         glam::DVec3::new(-2.0, -2.0, 0.0),
         glam::DVec3::new(10.0, 10.0, 0.0),
         800.0 / 600.0,
     );
     let _ = app.dispatch_command("BPARAMETERSIZE 48");
     let _ = app.dispatch_command("BPTEXTHORIZONTAL 0");
-    let camera = app.tabs[i].scene.camera.borrow();
+    let camera = app.tabs[i].scene.view_state.camera.borrow();
     let project = |v: Vector3| {
         let p = camera
             .project(glam::DVec3::new(v.x, v.y, v.z), bounds)
@@ -62,7 +63,7 @@ fn block_editor_display_changes_keep_rotated_labels_and_large_grips_pickable() {
     let g = &app.tabs[i].selected_grips[0];
     let p = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(g.world, bounds)
         .unwrap();
@@ -84,9 +85,9 @@ fn block_action_association_repairs_multiple_orphans_with_local_undo_and_stale_g
     let _ = app.dispatch_command("BACTIONBARMODE 0");
     let _ = app.run_command_line("BPARAMETER LINEAR 0,0 10,0 5,2");
     let definition = app.tabs[i].active_block_edit_session().unwrap().br_handle;
-    let original = actions::all_parameters(&app.tabs[i].scene.document, definition)[0].clone();
+    let original = actions::all_parameters(&app.tabs[i].scene.session.document, definition)[0].clone();
     let _ = app.run_command_line("BPARAMETER XY 0,0 10,10 5,5");
-    let replacement = actions::all_parameters(&app.tabs[i].scene.document, definition)
+    let replacement = actions::all_parameters(&app.tabs[i].scene.session.document, definition)
         .into_iter()
         .find(|p| p.xy)
         .unwrap();
@@ -94,7 +95,7 @@ fn block_action_association_repairs_multiple_orphans_with_local_undo_and_stale_g
     let mut handles = vec![];
     for x in [3.0, 5.0] {
         let action = actions::create(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             definition,
             Kind::Move,
             original.handle,
@@ -103,7 +104,7 @@ fn block_action_association_repairs_multiple_orphans_with_local_undo_and_stale_g
         )
         .unwrap();
         let Some(document::objects::ObjectType::DynamicBlock(object)) =
-            app.tabs[i].scene.document.objects.get_mut(&action)
+            app.tabs[i].scene.session.document.objects.get_mut(&action)
         else {
             panic!()
         };
@@ -116,19 +117,19 @@ fn block_action_association_repairs_multiple_orphans_with_local_undo_and_stale_g
             .for_each(|connection| connection.code = -1);
         handles.push(action);
     }
-    let baseline = app.tabs[i].scene.document.clone();
+    let baseline = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     app.tabs[i].selected_authoring = Some(handles[0]);
     let _ = app.dispatch_command("BASSOCIATE");
     let _ = app.feed_command(crate::command::StepInput::Enter);
-    assert_eq!(app.tabs[i].scene.document, baseline);
+    assert_eq!(app.tabs[i].scene.session.document, baseline);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
     let _ = app.dispatch_command("BASSOCIATE");
     feed(&mut app, &replacement.name);
     feed(&mut app, "X");
     assert!(app.tabs[i].active_cmd.is_none());
     assert_eq!(
-        actions::association::orphaned(&app.tabs[i].scene.document, definition),
+        actions::association::orphaned(&app.tabs[i].scene.session.document, definition),
         vec![handles[1]]
     );
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
@@ -137,16 +138,16 @@ fn block_action_association_repairs_multiple_orphans_with_local_undo_and_stale_g
     feed(&mut app, &original.name);
     let _ = app.feed_command(crate::command::StepInput::Enter);
     assert!(app.tabs[i].active_cmd.is_none());
-    assert!(actions::association::orphaned(&app.tabs[i].scene.document, definition).is_empty());
+    assert!(actions::association::orphaned(&app.tabs[i].scene.session.document, definition).is_empty());
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
     app.undo_steps(1);
     assert_eq!(
-        actions::association::orphaned(&app.tabs[i].scene.document, definition),
+        actions::association::orphaned(&app.tabs[i].scene.session.document, definition),
         vec![handles[1]]
     );
-    let expected = app.tabs[i].scene.document.objects[&handles[1]].clone();
+    let expected = app.tabs[i].scene.session.document.objects[&handles[1]].clone();
     let Some(document::objects::ObjectType::DynamicBlock(object)) =
-        app.tabs[i].scene.document.objects.get_mut(&handles[1])
+        app.tabs[i].scene.session.document.objects.get_mut(&handles[1])
     else {
         panic!()
     };
@@ -154,17 +155,17 @@ fn block_action_association_repairs_multiple_orphans_with_local_undo_and_stale_g
         panic!()
     };
     native.action.display_location.x += 1.0;
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
-    let _ = app.handle_block_action_result(crate::command::CmdResult::AssociateBlockAction {
+    let _ = app.handle_block_action_result(crate::command::CmdResult::Edit(DocumentEdit::AssociateBlockAction {
         document: app.tabs[i].id,
         definition,
         action: handles[1],
         expected: Box::new(expected),
         parameter: original.handle,
         key_point: Some(actions::XyKeyPoint::End),
-    });
-    assert_eq!(app.tabs[i].scene.document, before);
+    }));
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
     assert!(app
         .command_line

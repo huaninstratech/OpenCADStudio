@@ -25,7 +25,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use OpenCADStudio::scene::model::wire_model::WireModel;
-use OpenCADStudio::scene::pick::interaction_index::{InteractionCandidates, WireSource};
+use OpenCADStudio::scene::pick::interaction_index::InteractionCandidates;
+use OpenCADStudio::snap::wire_source::WireSource;
 
 const CANDIDATE_WIRES: usize = 80;
 const REFERENCE_WIRES: usize = 10;
@@ -63,10 +64,11 @@ fn heap_bytes(wires: &[WireModel]) -> usize {
     wires
         .iter()
         .map(|w| {
-            w.points.capacity() * size_of::<[f32; 3]>()
+            // WirePoints has no public capacity; count resident slice length.
+            w.points.len() * size_of::<[f32; 3]>()
                 + w.points_low.allocated_bytes()
                 + w.key_vertices.capacity() * size_of::<[f64; 3]>()
-                + w.name.capacity()
+                + w.name.heap_bytes()
         })
         .sum()
 }

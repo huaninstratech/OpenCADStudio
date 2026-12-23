@@ -21,9 +21,12 @@ macro_rules! trs {
     };
 }
 
-pub(crate) use crate::scene::annotative::{
-    anno_monitor, selection_anno_display, set_anno_monitor, set_selection_anno_display,
-};
+use crate::ui::style::scale_manager::ScaleManagerMsg;
+use crate::ui::style::anno_object_scale::AnnoObjectMsg;
+
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["ANNOMONITOR", "CANNOSCALEVALUE", "SELECTIONANNODISPLAY"]));
 
 /// The integer variables of the panel and their ranges.
 const RANGED: &[(&str, i16, i16)] = &[
@@ -128,16 +131,6 @@ impl CadCommand for AnswerCommand {
         self.select_prompt.is_none()
     }
 
-    fn is_selection_gathering(&self) -> bool {
-        self.select_prompt.is_some()
-    }
-
-    fn on_selection_complete(&mut self, handles: Vec<Handle>) -> CmdResult {
-        // Keep gathering until Enter.
-        self.gathered = handles;
-        CmdResult::NeedPoint
-    }
-
     fn on_text_input(&mut self, text: &str) -> Option<CmdResult> {
         Some(CmdResult::Dispatch(format!(
             "_ANNOSCALEANS {}\t{}",
@@ -169,6 +162,25 @@ impl CadCommand for AnswerCommand {
     fn on_escape(&mut self) -> CmdResult {
         CmdResult::Cancel
     }
+
+    fn selection_gathering(&self) -> Option<&dyn crate::command::SelectionGathering> {
+        Some(self)
+    }
+
+    fn selection_gathering_mut(&mut self) -> Option<&mut dyn crate::command::SelectionGathering> {
+        Some(self)
+    }
+}
+
+impl crate::command::SelectionGathering for AnswerCommand {
+    fn is_selection_gathering(&self) -> bool {
+        self.select_prompt.is_some()
+    }
+    fn on_selection_complete(&mut self, handles: Vec<Handle>) -> CmdResult {
+        // Keep gathering until Enter.
+        self.gathered = handles;
+        CmdResult::NeedPoint
+    }
 }
 
 /// Selection front-end: gathers the objects, then hands them to `action`.
@@ -188,16 +200,6 @@ impl CadCommand for AnnoSelectCommand {
         self.prompt.clone()
     }
 
-    fn is_selection_gathering(&self) -> bool {
-        true
-    }
-
-    fn on_selection_complete(&mut self, handles: Vec<Handle>) -> CmdResult {
-        // Keep gathering until Enter.
-        self.gathered = handles;
-        CmdResult::NeedPoint
-    }
-
     fn on_point(&mut self, _point: glam::DVec3) -> CmdResult {
         CmdResult::NeedPoint
     }
@@ -208,6 +210,25 @@ impl CadCommand for AnnoSelectCommand {
         } else {
             CmdResult::Relaunch(self.action.to_string(), std::mem::take(&mut self.gathered))
         }
+    }
+
+    fn selection_gathering(&self) -> Option<&dyn crate::command::SelectionGathering> {
+        Some(self)
+    }
+
+    fn selection_gathering_mut(&mut self) -> Option<&mut dyn crate::command::SelectionGathering> {
+        Some(self)
+    }
+}
+
+impl crate::command::SelectionGathering for AnnoSelectCommand {
+    fn is_selection_gathering(&self) -> bool {
+        true
+    }
+    fn on_selection_complete(&mut self, handles: Vec<Handle>) -> CmdResult {
+        // Keep gathering until Enter.
+        self.gathered = handles;
+        CmdResult::NeedPoint
     }
 }
 
@@ -245,9 +266,169 @@ fn scale_table(rows: &[(String, f64, f64)]) -> Vec<String> {
     lines
 }
 
+inventory::submit!(super::AppTransparentFamily {
+    dispatch: |app, cmd, i| app.dispatch_anno_scaling(cmd, i),
+});
+
+// The panel's commands. Each ends a running command, as a command does;
+// only the variables and the prompt answers above answer inside one.
+inventory::submit!(super::AppCommandStart::new(
+    &["AIOBJECTSCALEADD"],
+    |app, _, i| { Some(app.anno_select(i, "AIOBJECTSCALEADD", "_ANNOSCALEADD_APPLY", true)) }
+));
+inventory::submit!(super::AppCommandStart::new(
+    &["AIOBJECTSCALEREMOVE"],
+    |app, _, i| { Some(app.anno_select(i, "AIOBJECTSCALEREMOVE", "_ANNOSCALEREMOVE_APPLY", true)) }
+));
+// The second word in any letter case: a script line keeps its case.
+inventory::submit!(super::AppCommandMatch {
+    matches: |cmd| cmd.eq_ignore_ascii_case("OBJECTSCALE ADD"),
+    start: |app, _, i| Some(app.anno_select(i, "AIOBJECTSCALEADD", "_ANNOSCALEADD_APPLY", true)),
+});
+inventory::submit!(super::AppCommandMatch {
+    matches: |cmd| cmd.eq_ignore_ascii_case("OBJECTSCALE DELETE"),
+    start: |app, _, i| {
+        Some(app.anno_select(i, "AIOBJECTSCALEREMOVE", "_ANNOSCALEREMOVE_APPLY", true))
+    },
+});
+inventory::submit!(super::AppCommandStart::new(
+    &["OBJECTSCALE"],
+    |app, _, i| { Some(app.anno_select(i, "OBJECTSCALE", "_ANNOSCALEDLG_APPLY", true)) }
+));
+inventory::submit!(super::AppCommandStart::new(
+    &["-OBJECTSCALE"],
+    |app, _, i| {
+        app.tabs[i].scene.session.deselect_all();
+        Some(app.anno_scale_prompt_with(
+            Session {
+                step: Step::ObjOption,
+                handles: Vec::new(),
+                snapped: false,
+            },
+            i,
+            Some(trs!("anno-scale-cmd", "select-annotative")),
+        ))
+    }
+));
+inventory::submit!(super::AppCommandStart::new(&["ANNORESET"], |app, _, i| {
+    app.command_line
+        .push_output(&trs!("anno-scale-cmd", "reset-intro"));
+    Some(app.anno_select(i, "ANNORESET", "_ANNORESET_APPLY", false))
+}));
+inventory::submit!(super::AppCommandStart::new(&["ANNOUPDATE"], |app, _, i| {
+    Some(app.anno_select(i, "ANNOUPDATE", "_ANNOUPDATE_APPLY", false))
+}));
+inventory::submit!(super::AppCommandStart::new(
+    &["SCALELISTEDIT"],
+    |_, _, _| { Some(Task::done(Message::ScaleManager(ScaleManagerMsg::Open))) }
+));
+inventory::submit!(super::AppCommandStart::new(
+    &["-SCALELISTEDIT"],
+    |app, _, i| {
+        Some(app.anno_scale_prompt(
+            Session {
+                step: Step::ListOption,
+                handles: Vec::new(),
+                snapped: false,
+            },
+            i,
+        ))
+    }
+));
+
+// The steps the commands send when their objects are chosen.
+inventory::submit!(super::AppCommandStart::internal(
+    &["_ANNOSCALEADD_APPLY"],
+    |app, _, i| {
+        let handles = app.anno_selected(i);
+        Some(app.anno_add(i, &handles))
+    }
+));
+inventory::submit!(super::AppCommandStart::internal(
+    &["_ANNOSCALEREMOVE_APPLY"],
+    |app, _, i| {
+        let handles = app.anno_selected(i);
+        Some(app.anno_remove(i, &handles))
+    }
+));
+inventory::submit!(super::AppCommandStart::internal(
+    &["_ANNOSCALEDLG_APPLY"],
+    |_, _, _| { Some(Task::done(Message::AnnoObject(AnnoObjectMsg::ScaleOpen))) }
+));
+inventory::submit!(super::AppCommandStart::internal(
+    &["_ANNORESET_APPLY"],
+    |app, _, i| {
+        let handles = app.anno_selected(i);
+        Some(app.anno_reset(i, &handles))
+    }
+));
+inventory::submit!(super::AppCommandStart::internal(
+    &["_ANNOUPDATE_APPLY"],
+    |app, _, i| {
+        let handles = app.anno_selected(i);
+        Some(app.anno_update(i, &handles))
+    }
+));
+
 impl OpenCADStudio {
-    /// Route the panel's commands and variables. Returns `None` for every
-    /// other command.
+    /// SELECTIONANNODISPLAY, a profile setting every drawing's scene follows.
+    pub(crate) fn set_selection_anno_display(&mut self, value: i16) {
+        self.prefs.selection_anno_display = value.clamp(0, 1);
+        for tab in &mut self.tabs {
+            tab.scene.display_settings.selection_anno_display = self.prefs.selection_anno_display;
+        }
+    }
+
+    /// PICKLOCKED, a profile setting every drawing's scene follows.
+    pub(crate) fn set_pick_locked(&mut self, on: bool) {
+        self.prefs.pick_locked = on;
+        for tab in &mut self.tabs {
+            tab.scene.display_settings.pick_locked = on;
+        }
+    }
+
+    /// LAYOUTCREATEVIEWPORT, a profile setting every drawing's scene follows.
+    pub(crate) fn set_layout_create_viewport(&mut self, on: bool) {
+        self.prefs.layout_create_viewport = on;
+        for tab in &mut self.tabs {
+            tab.scene.layout_setup.create_viewport = on;
+        }
+    }
+
+    /// Gives every drawing's scene the profile's fade ratios. The callers
+    /// redraw what the change affects.
+    pub(crate) fn sync_display_options(&mut self) {
+        // The profile's display settings, as the views take them.
+        self.display_options.field_display = self.prefs.field_display;
+        self.display_options.xref = self.prefs.xref_fade;
+        self.display_options.layer_lock = self.prefs.layer_lock_fade;
+        self.display_options.refedit = i32::from(self.prefs.xfadectl);
+        self.display_options.ole_hide = self.prefs.ole_hide;
+        self.display_options.image_frame = self.prefs.image_frame;
+        self.display_options.linetype_3d_pline = self.prefs.linetype_3d_pline;
+        crate::scene::cache::block_cache::set_profile_display_options(self.display_options);
+        for tab in &mut self.tabs {
+            tab.scene.display_settings.display_options = self.display_options;
+        }
+    }
+
+    /// SURFACEASSOCIATIVITY, a profile setting; the ribbon shows it.
+    pub(crate) fn set_surface_associativity(&mut self, on: bool) {
+        self.prefs.surface_associativity = on;
+        self.ribbon.surface_associativity = on;
+    }
+
+    /// ANNOMONITOR, a profile setting every drawing's scene follows.
+    pub(crate) fn set_anno_monitor(&mut self, value: i16) {
+        self.prefs.anno_monitor = value.clamp(-2, 2);
+        for tab in &mut self.tabs {
+            tab.scene.display_settings.anno_monitor = self.prefs.anno_monitor;
+        }
+    }
+
+    /// Answer the panel's variables (also as `SETVAR NAME`) and the answers
+    /// of its prompts, inside a running command. Returns `None` for every
+    /// other line; the panel's commands have start registrations below.
     pub(super) fn dispatch_anno_scaling(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
         let trimmed = cmd.trim().trim_start_matches(['_', '.']);
         if let Some(rest) = trimmed.strip_prefix("ANNOSCALEANS ") {
@@ -272,70 +453,7 @@ impl OpenCADStudio {
         if is_anno_variable(&verb) {
             return Some(self.anno_variable(i, &verb, arg));
         }
-        match verb.as_str() {
-            "AIOBJECTSCALEADD" => {
-                Some(self.anno_select(i, "AIOBJECTSCALEADD", "_ANNOSCALEADD_APPLY", true))
-            }
-            "AIOBJECTSCALEREMOVE" => {
-                Some(self.anno_select(i, "AIOBJECTSCALEREMOVE", "_ANNOSCALEREMOVE_APPLY", true))
-            }
-            "ANNOSCALEADD_APPLY" => {
-                let handles = self.anno_selected(i);
-                Some(self.anno_add(i, &handles))
-            }
-            "ANNOSCALEREMOVE_APPLY" => {
-                let handles = self.anno_selected(i);
-                Some(self.anno_remove(i, &handles))
-            }
-            "-OBJECTSCALE" => {
-                self.tabs[i].scene.deselect_all();
-                Some(self.anno_scale_prompt_with(
-                    Session {
-                        step: Step::ObjOption,
-                        handles: Vec::new(),
-                        snapped: false,
-                    },
-                    i,
-                    Some(trs!("anno-scale-cmd", "select-annotative")),
-                ))
-            }
-            "OBJECTSCALE" if arg.is_some_and(|arg| arg.eq_ignore_ascii_case("ADD")) => {
-                Some(self.anno_select(i, "AIOBJECTSCALEADD", "_ANNOSCALEADD_APPLY", true))
-            }
-            "OBJECTSCALE" if arg.is_some_and(|arg| arg.eq_ignore_ascii_case("DELETE")) => {
-                Some(self.anno_select(i, "AIOBJECTSCALEREMOVE", "_ANNOSCALEREMOVE_APPLY", true))
-            }
-            "OBJECTSCALE" if arg.is_none() => {
-                Some(self.anno_select(i, "OBJECTSCALE", "_ANNOSCALEDLG_APPLY", true))
-            }
-            "ANNOSCALEDLG_APPLY" => Some(Task::done(Message::AnnoObjectScaleOpen)),
-            "ANNORESET" => {
-                self.command_line
-                    .push_output(&trs!("anno-scale-cmd", "reset-intro"));
-                Some(self.anno_select(i, "ANNORESET", "_ANNORESET_APPLY", false))
-            }
-            "ANNORESET_APPLY" => {
-                let handles = self.anno_selected(i);
-                Some(self.anno_reset(i, &handles))
-            }
-            "ANNOUPDATE" if arg.is_none() => {
-                Some(self.anno_select(i, "ANNOUPDATE", "_ANNOUPDATE_APPLY", false))
-            }
-            "ANNOUPDATE_APPLY" => {
-                let handles = self.anno_selected(i);
-                Some(self.anno_update(i, &handles))
-            }
-            "-SCALELISTEDIT" => Some(self.anno_scale_prompt(
-                Session {
-                    step: Step::ListOption,
-                    handles: Vec::new(),
-                    snapped: false,
-                },
-                i,
-            )),
-            "SCALELISTEDIT" if arg.is_none() => Some(Task::done(Message::ScaleManagerOpen)),
-            _ => None,
-        }
+        None
     }
 
     fn anno_selected(&mut self, i: usize) -> Vec<Handle> {
@@ -346,7 +464,7 @@ impl OpenCADStudio {
             .map(|(handle, _)| *handle)
             .filter(|handle| !self.tabs[i].scene.is_layer_locked(*handle))
             .collect();
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         handles
     }
 
@@ -358,7 +476,7 @@ impl OpenCADStudio {
         action: &'static str,
         annotative_prompt: bool,
     ) -> Task<Message> {
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         let prompt = if annotative_prompt {
             trs!("anno-scale-cmd", "select-annotative")
         } else {
@@ -377,7 +495,7 @@ impl OpenCADStudio {
 
     fn anno_current_scale(&mut self, i: usize) -> Option<(String, Handle)> {
         let handle = self.tabs[i].scene.creation_annotation_scale_handle()?;
-        let name = match self.tabs[i].scene.document.objects.get(&handle) {
+        let name = match self.tabs[i].scene.session.document.objects.get(&handle) {
             Some(document::objects::ObjectType::Scale(scale)) => scale.name.clone(),
             _ => return None,
         };
@@ -396,7 +514,7 @@ impl OpenCADStudio {
     }
 
     fn anno_annotative(&self, i: usize, handles: &[Handle]) -> Vec<Handle> {
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         handles
             .iter()
             .copied()
@@ -426,7 +544,7 @@ impl OpenCADStudio {
             .copied()
             .filter(|handle| {
                 !crate::scene::annotative::object_scale_memberships(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     *handle,
                 )
                 .iter()
@@ -437,7 +555,7 @@ impl OpenCADStudio {
             self.anno_snapshot(i, label, session);
             for handle in &missing {
                 crate::scene::annotative::create_annotation_context(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     *handle,
                     scale,
                 );
@@ -478,7 +596,7 @@ impl OpenCADStudio {
         let mut cannot = 0usize;
         for handle in &targets {
             let memberships = crate::scene::annotative::object_scale_memberships(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 *handle,
             );
             let has = memberships.iter().any(|(_, member)| *member == scale);
@@ -504,7 +622,7 @@ impl OpenCADStudio {
             self.anno_snapshot(i, label, session);
             for (handle, scale) in &removals {
                 crate::scene::annotative::remove_annotation_context_for_scale(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     *handle,
                     *scale,
                 );
@@ -545,14 +663,14 @@ impl OpenCADStudio {
     /// scales staged for it and loses the ones taken off, as one undo step.
     pub(crate) fn apply_anno_object_scale(&mut self) {
         let i = self.active_tab;
-        let staged = std::mem::take(&mut self.anno_object_scale.staged);
+        let staged = std::mem::take(&mut self.anno_scale.anno_object_scale.staged);
         let mut edits: Vec<(Handle, Vec<String>, Vec<Handle>)> = Vec::new();
         for (handle, names) in staged {
             if self.tabs[i].scene.is_layer_locked(handle) {
                 continue;
             }
             let current = crate::scene::annotative::object_scale_memberships(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 handle,
             );
             let add: Vec<String> = names
@@ -581,7 +699,7 @@ impl OpenCADStudio {
             for name in add {
                 if let Some(scale) = self.tabs[i].scene.scale_handle_ensuring(name) {
                     crate::scene::annotative::create_annotation_context(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         *handle,
                         scale,
                     );
@@ -589,7 +707,7 @@ impl OpenCADStudio {
             }
             for scale in remove {
                 crate::scene::annotative::remove_annotation_context_for_scale(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     *handle,
                     *scale,
                 );
@@ -634,7 +752,7 @@ impl OpenCADStudio {
             .into_iter()
             .filter(|handle| {
                 crate::scene::annotative::object_scale_memberships(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     *handle,
                 )
                 .iter()
@@ -662,7 +780,7 @@ impl OpenCADStudio {
             .into_iter()
             .filter(|handle| {
                 crate::scene::annotative::object_scale_memberships(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     *handle,
                 )
                 .len()
@@ -674,7 +792,7 @@ impl OpenCADStudio {
             let mut changed = Vec::new();
             for handle in reset {
                 if crate::scene::annotative::reset_annotation_context_positions(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     handle,
                     scale,
                 ) {
@@ -700,15 +818,15 @@ impl OpenCADStudio {
                 doc.get_entity(*handle)
                     .is_some_and(|entity| crate::scene::annotative::is_annotative(doc, entity))
             };
-            let before = self.tabs[i].scene.document.get_entity(*handle).cloned();
-            let was_annotative = annotative(&self.tabs[i].scene.document);
+            let before = self.tabs[i].scene.session.document.get_entity(*handle).cloned();
+            let was_annotative = annotative(&self.tabs[i].scene.session.document);
             if crate::scene::annotative::update_entity_from_annotation_style(
-                &mut self.tabs[i].scene.document,
+                &mut self.tabs[i].scene.session.document,
                 *handle,
                 scale,
                 paper_to_model,
-            ) && (self.tabs[i].scene.document.get_entity(*handle) != before.as_ref()
-                || annotative(&self.tabs[i].scene.document) != was_annotative)
+            ) && (self.tabs[i].scene.session.document.get_entity(*handle) != before.as_ref()
+                || annotative(&self.tabs[i].scene.session.document) != was_annotative)
             {
                 changed.push(*handle);
             }
@@ -737,7 +855,7 @@ impl OpenCADStudio {
             .into_iter()
             .filter_map(|name| {
                 scene
-                    .scale_paper_drawing(&name)
+                    .session.scale_paper_drawing(&name)
                     .map(|(paper, drawing)| (name, paper, drawing))
             })
             .collect()
@@ -900,8 +1018,8 @@ impl OpenCADStudio {
                         self.anno_current_scale(i)
                     } else {
                         let scene = &mut self.tabs[i].scene;
-                        scene.scale_object_handle(text).and_then(|handle| {
-                            match scene.document.objects.get(&handle) {
+                        scene.session.scale_object_handle(text).and_then(|handle| {
+                            match scene.session.document.objects.get(&handle) {
                                 Some(document::objects::ObjectType::Scale(scale)) => {
                                     Some((scale.name.clone(), handle))
                                 }
@@ -954,7 +1072,7 @@ impl OpenCADStudio {
             Step::ListName => {
                 if text.is_empty() {
                     Some(Step::ListOption)
-                } else if self.tabs[i].scene.scale_object_handle(text).is_some() {
+                } else if self.tabs[i].scene.session.scale_object_handle(text).is_some() {
                     Some(Step::ListRedefine {
                         name: text.to_string(),
                     })
@@ -1006,9 +1124,9 @@ impl OpenCADStudio {
                 } else if !text.is_empty() {
                     let found = self.tabs[i]
                         .scene
-                        .scale_object_handle(text)
+                        .session.scale_object_handle(text)
                         .and_then(|handle| {
-                            match self.tabs[i].scene.document.objects.get(&handle) {
+                            match self.tabs[i].scene.session.document.objects.get(&handle) {
                                 Some(document::objects::ObjectType::Scale(scale)) => {
                                     Some(scale.name.clone())
                                 }
@@ -1082,7 +1200,7 @@ impl OpenCADStudio {
 
     /// The scales the objects carry, in the drawing's list order.
     fn anno_object_scale_rows(&self, i: usize, handles: &[Handle]) -> Vec<(String, f64, f64)> {
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let mut names: Vec<String> = Vec::new();
         for handle in handles {
             for (name, _) in crate::scene::annotative::object_scale_memberships(document, *handle) {
@@ -1097,15 +1215,18 @@ impl OpenCADStudio {
             .collect()
     }
 
-    /// The current scale and the scales objects use are referenced.
+    /// The current scale, the scales objects use and the scales viewports
+    /// keep (the sheet's own among them) are referenced.
     pub(crate) fn anno_scale_referenced(&self, i: usize, name: &str) -> bool {
         let scene = &self.tabs[i].scene;
         scene
-            .document
+            .session.document
             .header
             .current_annotation_scale
             .eq_ignore_ascii_case(name)
             || scene.scale_in_use_count(name) > 0
+            // Deleting it would change what those viewports show.
+            || scene.scale_viewport_count(name) > 0
     }
 
     /// CANNOSCALE, CANNOSCALEVALUE and the ranged variables.
@@ -1113,7 +1234,7 @@ impl OpenCADStudio {
         let value = value.map(str::trim).filter(|value| !value.is_empty());
         match name {
             "CANNOSCALEVALUE" => {
-                let current = self.tabs[i].scene.document.header.annotation_scale_value;
+                let current = self.tabs[i].scene.session.document.header.annotation_scale_value;
                 self.command_line
                     .push_output(&crate::tf!("CANNOSCALEVALUE = {current:.9} (read only)"));
             }
@@ -1121,7 +1242,7 @@ impl OpenCADStudio {
                 None => {
                     let current = self.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .header
                         .current_annotation_scale
                         .clone();
@@ -1130,17 +1251,17 @@ impl OpenCADStudio {
                             "CANNOSCALE",
                             &format!("\"{current}\""),
                         ));
-                    self.pending_setvar = Some("CANNOSCALE".into());
+                    self.pending.pending_setvar = Some("CANNOSCALE".into());
                 }
                 Some(value) => {
                     let previous = self.tabs[i].scene.displayed_annotation_scale_handle();
                     match self.tabs[i].scene.set_annotation_scale_named(value) {
                         Some(handle) => {
-                            if self.annotation_auto_scale > 0 {
+                            if self.anno_scale.annotation_auto_scale > 0 {
                                 self.tabs[i].scene.add_annotation_scale_to_objects(
                                     handle,
                                     previous,
-                                    self.annotation_auto_scale as u8,
+                                    self.anno_scale.annotation_auto_scale as u8,
                                 );
                             }
                             self.tabs[i].dirty = true;
@@ -1161,7 +1282,7 @@ impl OpenCADStudio {
                 let ask = |app: &mut Self| {
                     app.command_line
                         .push_output(&crate::ui::command_line::value_prompt(name, &current));
-                    app.pending_setvar = Some(name.to_string());
+                    app.pending.pending_setvar = Some(name.to_string());
                 };
                 let Some(value) = value else {
                     ask(self);
@@ -1188,11 +1309,11 @@ impl OpenCADStudio {
 
     fn anno_ranged_value(&self, i: usize, name: &str) -> i16 {
         match name {
-            "ANNOAUTOSCALE" => self.annotation_auto_scale as i16,
+            "ANNOAUTOSCALE" => self.anno_scale.annotation_auto_scale as i16,
             "ANNOALLVISIBLE" => i16::from(self.tabs[i].scene.annotation_all_visible()),
             "MSLTSCALE" => i16::from(self.tabs[i].scene.model_linetype_scaling()),
-            "SELECTIONANNODISPLAY" => selection_anno_display(),
-            "ANNOMONITOR" => anno_monitor(),
+            "SELECTIONANNODISPLAY" => self.prefs.selection_anno_display,
+            "ANNOMONITOR" => self.prefs.anno_monitor,
             _ => 0,
         }
     }
@@ -1200,7 +1321,7 @@ impl OpenCADStudio {
     fn anno_set_ranged(&mut self, i: usize, name: &str, value: i16) {
         match name {
             "ANNOAUTOSCALE" => {
-                self.annotation_auto_scale = value as i8;
+                self.anno_scale.annotation_auto_scale = value as i8;
                 self.save_config();
             }
             "ANNOALLVISIBLE" => {
@@ -1212,11 +1333,11 @@ impl OpenCADStudio {
                 self.tabs[i].dirty = true;
             }
             "SELECTIONANNODISPLAY" => {
-                set_selection_anno_display(value);
+                self.set_selection_anno_display(value);
                 self.save_config();
             }
             "ANNOMONITOR" => {
-                set_anno_monitor(value);
+                self.set_anno_monitor(value);
                 self.save_config();
             }
             _ => {}

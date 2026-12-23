@@ -7,13 +7,13 @@ impl OpenCADStudio {
     pub(super) fn set_current_layer_name(&mut self, tab: usize, layer: &str) -> Result<(), String> {
         let handle = self.tabs[tab]
             .scene
-            .document
+            .session.document
             .layers
             .get(layer)
             .map(|entry| entry.handle)
             .ok_or_else(|| format!("layer {layer:?} does not exist"))?;
-        self.tabs[tab].scene.document.header.current_layer_name = layer.to_owned();
-        self.tabs[tab].scene.document.header.current_layer_handle = handle;
+        self.tabs[tab].scene.session.document.header.current_layer_name = layer.to_owned();
+        self.tabs[tab].scene.session.document.header.current_layer_handle = handle;
         self.tabs[tab].active_layer = layer.to_owned();
         self.tabs[tab].layers.current_layer = layer.to_owned();
         self.tabs[tab].dirty = true;
@@ -26,18 +26,18 @@ impl OpenCADStudio {
     pub(super) fn load_layer_state_editor(&mut self, selected: Option<String>) {
         let i = self.active_tab;
         if let Some(name) = selected {
-            if let Some(state) = self.tabs[i].scene.document.layer_state(&name) {
-                self.layer_state_name_buf = state.name.clone();
-                self.layer_state_description_buf = state.description;
-                self.layer_state_selected = Some(state.name);
+            if let Some(state) = self.tabs[i].scene.session.document.layer_state(&name) {
+                self.layer_manager.layer_state.name_buf = state.name.clone();
+                self.layer_manager.layer_state.description_buf = state.description;
+                self.layer_manager.layer_state.selected = Some(state.name);
                 return;
             }
         }
-        self.layer_state_selected = None;
-        self.layer_state_description_buf.clear();
+        self.layer_manager.layer_state.selected = None;
+        self.layer_manager.layer_state.description_buf.clear();
         let names: Vec<String> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .layer_states()
             .into_iter()
             .map(|state| state.name)
@@ -50,7 +50,7 @@ impl OpenCADStudio {
                     .any(|name| name.eq_ignore_ascii_case(&candidate))
             })
             .unwrap_or(1);
-        self.layer_state_name_buf = format!("Layer State {n}");
+        self.layer_manager.layer_state.name_buf = format!("Layer State {n}");
     }
 
     /// Reload the `LayerPanel` cache from the document and push the
@@ -60,7 +60,7 @@ impl OpenCADStudio {
     /// the panel + dropdown reflect the change. See #39.
     pub(super) fn refresh_layer_panel(&mut self) {
         let i = self.active_tab;
-        let doc_layers = self.tabs[i].scene.document.layers.clone();
+        let doc_layers = self.tabs[i].scene.session.document.layers.clone();
         let vp_info = self.tabs[i].scene.viewport_list();
         let names_before: Vec<String> = self.tabs[i]
             .layers
@@ -93,9 +93,45 @@ impl OpenCADStudio {
         }
     }
 
+    /// Visibility and lock edits keep counts and viewport overrides intact.
+    /// Synchronize the flags in the UI mirrors without rebuilding their rows.
+    pub(super) fn refresh_layer_flags(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let i = self.active_tab;
+        if self.tabs[i].layer_walk.is_some()
+            || self.prefs.ribbon_layers_follow_filter
+            || matches!(
+                self.tabs[i].layers.sort_col,
+                Some(ui::window::layers::LayerSortCol::On
+                    | ui::window::layers::LayerSortCol::Freeze
+                    | ui::window::layers::LayerSortCol::Lock)
+            )
+        {
+            self.refresh_layer_panel();
+            return;
+        }
+        let tab = &mut self.tabs[i];
+        let flags: rustc_hash::FxHashMap<_, _> = names.iter()
+            .filter_map(|name| tab.scene.session.document.layers.get(name))
+            .map(|layer| (layer.name.as_str(), (!layer.flags.off, layer.flags.frozen, layer.flags.locked)))
+            .collect();
+        for row in &mut tab.layers.layers {
+            if let Some(&(visible, frozen, locked)) = flags.get(row.name.as_str()) {
+                (row.visible, row.frozen, row.locked) = (visible, frozen, locked);
+            }
+        }
+        for layer in &mut self.ribbon.layer_infos {
+            if let Some(&(visible, frozen, locked)) = flags.get(layer.name.as_str()) {
+                (layer.visible, layer.frozen, layer.locked) = (visible, frozen, locked);
+            }
+        }
+    }
+
     /// Pick up layers an entity edit registered on the fly (`ensure_layer`).
     pub(super) fn sync_registered_layers(&mut self, tab: usize) {
-        if !std::mem::take(&mut self.tabs[tab].scene.layer_table_dirty) {
+        if !std::mem::take(&mut self.tabs[tab].scene.session.layer_table_dirty) {
             return;
         }
         self.tabs[tab].dirty = true;
@@ -104,7 +140,7 @@ impl OpenCADStudio {
 
     pub(super) fn sync_ribbon_layers(&mut self) {
         let i = self.active_tab;
-        self.ribbon.group_selection = self.tabs[i].scene.document.header.pick_style & 1 != 0;
+        self.ribbon.group_selection = self.tabs[i].scene.session.document.header.pick_style & 1 != 0;
         // The Start (welcome) tab has no document — leave the layer and
         // linetype dropdowns empty instead of showing a placeholder "0".
         if self.tabs[i].is_start {
@@ -114,8 +150,8 @@ impl OpenCADStudio {
             return;
         }
         let active = self.tabs[i].active_layer.clone();
-        let vp_column = self.tabs[i].scene.active_viewport.and_then(|vp| {
-            (self.tabs[i].scene.current_layout != "Model")
+        let vp_column = self.tabs[i].scene.session.active_viewport.and_then(|vp| {
+            (self.tabs[i].scene.session.current_layout != "Model")
                 .then(|| {
                     self.tabs[i]
                         .layers
@@ -134,7 +170,7 @@ impl OpenCADStudio {
             // With the option on, only the Layer manager's chosen node's
             // layers, and always the current one (#2610 LM-25).
             .filter(|l| {
-                !self.ribbon_layers_follow_filter
+                !self.prefs.ribbon_layers_follow_filter
                     || l.name.eq_ignore_ascii_case(&active)
                     || self.tabs[i].layers.in_chosen_node(l)
             })
@@ -160,7 +196,7 @@ impl OpenCADStudio {
         self.ribbon.set_layers(infos, &active);
         let mut states: Vec<String> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .layer_states()
             .into_iter()
             .map(|state| state.name)
@@ -169,7 +205,7 @@ impl OpenCADStudio {
         self.ribbon.layer_states = states;
         let lt_items: Vec<ui::properties::LinetypeItem> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .line_types
             .iter()
             .map(|lt| {
@@ -181,7 +217,7 @@ impl OpenCADStudio {
                 let art = crate::io::linetypes::extract_pattern(&lt.description);
                 ui::properties::LinetypeItem { name, art }
             })
-            .chain(catalog_linetype_items(&self.tabs[i].scene.document))
+            .chain(catalog_linetype_items(&self.tabs[i].scene.session.document))
             .collect();
         self.tabs[i].layers.sync_linetypes(lt_items.clone());
         self.ribbon.set_available_linetypes(lt_items);
@@ -197,7 +233,7 @@ impl OpenCADStudio {
                 .set_styles(vec![], "", vec![], "", vec![], "", vec![], "");
             return;
         }
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
 
         let text_names: Vec<String> = doc
             .text_styles

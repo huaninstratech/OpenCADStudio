@@ -48,13 +48,22 @@ impl NurbsCurve {
             return None;
         }
         let expected = control_points.len() + degree + 1;
-        let knots = if knots.len() == expected {
+        let valid_knots = knots.len() == expected
+            && knots.iter().all(|k| k.is_finite())
+            && knots.windows(2).all(|w| w[0] <= w[1])
+            && knots[degree] < knots[control_points.len()];
+        let knots = if valid_knots {
             knots
         } else {
             clamped_uniform_knots(degree, control_points.len())
         };
         let weights = match weights {
-            Some(w) if w.len() == control_points.len() && w.iter().all(|v| *v > 0.0) => w,
+            Some(w)
+                if w.len() == control_points.len()
+                    && w.iter().all(|v| v.is_finite() && *v > 0.0) =>
+            {
+                w
+            }
             _ => vec![1.0; control_points.len()],
         };
         Some(Self {
@@ -261,7 +270,7 @@ impl NurbsCurve {
         let step = 1.0 / coarse as f64;
         let narrow = |mut low: f64, mut high: f64| {
             let mut best = (low + high) * 0.5;
-            for _ in 0..60 {
+            for _ in 0..80 {
                 if high - low < 1e-15 {
                     break;
                 }
@@ -356,11 +365,14 @@ impl NurbsCurve {
     /// without approximating it — see [`split_at`](Self::split_at).
     pub fn insert_knot(&mut self, u: f64) {
         let (start, end) = self.domain();
-        if u <= start || u >= end {
+        if !(u.is_finite() && start.is_finite() && end.is_finite() && u > start && u < end) {
             return;
         }
         let span = self.span_containing(u);
         let degree = self.degree;
+        if span < degree || span >= self.control_points.len() {
+            return;
+        }
 
         let homogeneous: Vec<[f64; 3]> = self
             .control_points
@@ -521,8 +533,11 @@ impl NurbsCurve {
     /// segment at a time.
     fn bezier_segments(&self) -> (Vec<Vec<[f64; 3]>>, Vec<f64>) {
         let (start, end) = self.domain();
+        if !(start.is_finite() && end.is_finite() && start < end) {
+            return (Vec::new(), Vec::new());
+        }
         let mut work = self.clone();
-        loop {
+        for _ in 0..=work.degree {
             let breaks: Vec<f64> = {
                 let mut seen: Vec<(f64, usize)> = Vec::new();
                 for knot in &work.knots {
@@ -542,8 +557,12 @@ impl NurbsCurve {
             if breaks.is_empty() {
                 break;
             }
+            let before_len = work.knots.len();
             for at in breaks {
                 work.insert_knot(at);
+            }
+            if work.knots.len() == before_len {
+                break;
             }
         }
         // Every interior knot now sits at full multiplicity, so the distinct
@@ -572,15 +591,29 @@ impl NurbsCurve {
 
     pub fn split_at(&self, t: f64) -> Option<(Self, Self)> {
         let (start, end) = self.domain();
+        if self.degree == 0
+            || !(t.is_finite() && start.is_finite() && end.is_finite() && start < end)
+        {
+            return None;
+        }
         let u = start + t.clamp(0.0, 1.0) * (end - start);
-        if u <= start + 1e-12 || u >= end - 1e-12 {
+        // Knots of a fitted curve run over its length in drawing units, so the
+        // rounding of `u` grows with the curve.
+        let slack = 1e-12 * start.abs().max(end.abs());
+        if !(u.is_finite() && u > start + slack && u < end - slack) {
             return None;
         }
 
         let mut work = self.clone();
-        let existing = work.knots.iter().filter(|k| (**k - u).abs() < 1e-12).count();
+        // A cut at an existing knot takes that knot's own value.
+        let u = work.knots.iter().copied().find(|k| (k - u).abs() <= slack).unwrap_or(u);
+        let existing = work.knots.iter().filter(|k| **k == u).count();
         for _ in existing..self.degree {
+            let before_len = work.knots.len();
             work.insert_knot(u);
+            if work.knots.len() == before_len {
+                return None;
+            }
         }
 
         // With the knot at full multiplicity the control points divide at the
@@ -588,8 +621,11 @@ impl NurbsCurve {
         let cut = work
             .knots
             .iter()
-            .rposition(|k| (*k - u).abs() < 1e-12)?;
+            .rposition(|k| *k == u)?;
         let degree = self.degree;
+        if cut < degree || cut - degree + 1 > work.control_points.len() {
+            return None;
+        }
         let left_count = cut - degree + 1;
 
         let left = Self {
@@ -1587,6 +1623,22 @@ mod tests {
     }
 
     #[test]
+    fn a_long_curve_is_cut_at_its_own_knots_without_doubled_points() {
+        for size in [1.0, 1.0e3, 1.0e6] {
+            let fit = [[0.0, 0.0], [10.0, 10.0], [20.0, 0.0], [30.0, 10.0]]
+                .map(|p| [p[0] * size, p[1] * size]);
+            let curve =
+                NurbsCurve::interpolate(&fit, None, None, Parameterization::Chord).unwrap();
+            let (from, to) = (curve.parameter_at(fit[1]), curve.parameter_at(fit[2]));
+            let middle = curve.trimmed(from, to).expect("the middle part");
+            let first = curve.trimmed(0.0, from).expect("the first part");
+            for part in [first, middle] {
+                assert_eq!(part.control_points().len(), 4, "size {size}");
+            }
+        }
+    }
+
+    #[test]
     fn fewer_than_two_fit_points_is_not_a_curve() {
         assert!(NurbsCurve::interpolate(&[], None, None, Parameterization::Chord).is_none());
         assert!(
@@ -1615,5 +1667,23 @@ mod tests {
             close(curve.point_at(1.0), [origin[0] + 5.0, origin[1]], 1e-6),
             "end drifted"
         );
+    }
+
+    #[test]
+    fn malformed_2d_knots_weights_and_nan_split_are_guarded() {
+        let pts = vec![[0.0, 0.0], [1.0, 2.0], [3.0, 1.0], [4.0, 0.0]];
+        let mut curve = NurbsCurve::new(
+            2,
+            pts,
+            vec![0.0, 0.0, 0.0, 1.0, 0.5, 2.0, 2.0],
+            Some(vec![1.0, f64::NAN, 1.0, 1.0]),
+        )
+        .unwrap();
+        assert!(curve.knots.windows(2).all(|w| w[0] <= w[1]));
+        assert!(curve.weights.iter().all(|w| w.is_finite() && *w > 0.0));
+        assert!(curve.split_at(f64::NAN).is_none());
+        let before = curve.knots.clone();
+        curve.insert_knot(f64::NAN);
+        assert_eq!(curve.knots, before);
     }
 }

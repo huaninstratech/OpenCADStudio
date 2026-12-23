@@ -3,7 +3,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
 
 #[allow(dead_code)]
 #[path = "src/manifest.rs"]
@@ -56,6 +55,7 @@ fn main() {
     println!("cargo:rerun-if-changed=entity_coverage_policy.json");
     println!("cargo:rerun-if-changed=src/entity_coverage_types.rs");
     println!("cargo:rerun-if-changed=src/manifest.rs");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1274,17 +1274,11 @@ fn generate_version_info(out_dir: &Path) {
     let lock_path = workspace_cargo_lock_path();
     let lockfile = Lockfile::load(&lock_path).expect("load Cargo.lock");
 
-    // Use Cargo.lock's mtime as the build timestamp so the embedded JSON stays
-    // stable across normal incremental builds and only changes when dependencies
-    // are updated. Stored as Unix seconds to avoid an extra date-formatting
-    // dependency in the build script.
-    let build_timestamp = fs::metadata(&lock_path)
-        .and_then(|m| m.modified())
-        .and_then(|t| {
-            t.duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .map_err(std::io::Error::other)
-        })
+    // Derive the embedded timestamp from SOURCE_DATE_EPOCH (0 when unset) so
+    // builds are reproducible across clean checkouts and incremental rebuilds.
+    let build_timestamp = env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0);
 
     let ocs = lockfile
@@ -1321,16 +1315,29 @@ fn generate_version_info(out_dir: &Path) {
         "rustc_version": rustc_version,
         "api_version_min_supported": manifest::API_VERSION_MIN_SUPPORTED,
         "build_timestamp": build_timestamp,
+        "wire_schema": wire_schema(out_dir),
     });
     fs::write(out_dir.join("version_info.json"), info.to_string()).unwrap();
 }
 
+/// `version_info::wire_schema` of the registry `generate_type_registry` wrote,
+/// so a binary's version record names the codec shapes it reads and writes and
+/// a host and a plugin build can be compared without running either.
+fn wire_schema(out_dir: &Path) -> String {
+    let registry = fs::read(out_dir.join("type_registry.json")).expect("type registry written");
+    let hash = registry
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    format!("{hash:016x}")
+}
+
 fn workspace_cargo_lock_path() -> PathBuf {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    // CARGO_MANIFEST_DIR is crates/ocs_plugin_api; walk up to the workspace root.
     manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join("Cargo.lock"))
-        .expect("Cargo.lock in workspace root")
+        .ancestors()
+        .map(|dir| dir.join("Cargo.lock"))
+        .find(|candidate| candidate.is_file())
+        .expect("Cargo.lock in workspace ancestors")
 }

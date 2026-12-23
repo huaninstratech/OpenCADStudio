@@ -35,6 +35,9 @@ pub(super) struct LayisoLayerSnapshot {
 pub(super) struct LayisoState {
     pub(super) mode: LayisoMode,
     pub(super) layers: Vec<LayisoLayerSnapshot>,
+    /// The current layer before LAYISO made an isolated layer current;
+    /// LAYUNISO makes it current again.
+    pub(super) previous_current: Option<String>,
 }
 
 // ── Dynamic input ──────────────────────────────────────────────────────────
@@ -68,6 +71,8 @@ pub(super) struct DynFieldEntry {
     /// Semantic role — drives the label and value scaling (e.g. diameter).
     /// Defaults to the role matching `component` on the legacy path.
     pub(super) role: crate::command::DynRole,
+    /// The segment it measures, of those that end at a hot grip.
+    pub(super) segment: usize,
     pub(super) buffer: Option<String>,
 }
 
@@ -76,6 +81,7 @@ impl DynFieldEntry {
         Self {
             component,
             role: default_role_for(component),
+            segment: 0,
             buffer: None,
         }
     }
@@ -85,6 +91,7 @@ impl DynFieldEntry {
         Self {
             component: component_for_role(role),
             role,
+            segment: 0,
             buffer: None,
         }
     }
@@ -101,8 +108,10 @@ pub(super) fn component_for_role(role: crate::command::DynRole) -> DynComponent 
         DynRole::X | DynRole::Width => DynComponent::X,
         DynRole::Y | DynRole::Height => DynComponent::Y,
         DynRole::Z => DynComponent::Z,
-        DynRole::Distance | DynRole::Radius | DynRole::Diameter => DynComponent::Distance,
-        DynRole::Angle => DynComponent::Angle,
+        DynRole::Distance | DynRole::LengthChange | DynRole::Radius | DynRole::Diameter => {
+            DynComponent::Distance
+        }
+        DynRole::Angle | DynRole::AngleChange => DynComponent::Angle,
         DynRole::Factor | DynRole::Count => DynComponent::Scalar,
     }
 }
@@ -146,8 +155,9 @@ pub(super) struct DocumentTab {
     /// Stable identity across tab insert/remove operations. Background work
     /// must never target a tab by its transient vector index.
     pub(super) id: u64,
-    pub(super) scene: Scene,
+    pub(super) scene: Box<Scene>,
     pub(super) table_grip: Option<super::visibility::TableGrip>,
+    pub(super) lookup_grip: Option<super::visibility::TableGrip>,
     pub(super) current_path: Option<PathBuf>,
     /// Persistent native edit lease for the drawing currently at
     /// `current_path`. The sidecar portion survives atomic file replacement.
@@ -164,6 +174,12 @@ pub(super) struct DocumentTab {
     /// USERS1..USERS5: the drawing's string registers. Like the reference
     /// application they live with the open drawing and are not saved.
     pub(super) user_strings: [String; 5],
+    /// Ribbon tool ids a plugin greyed out for this drawing
+    /// (`HostApi::set_ribbon_enabled`); the ribbon shows the active tab's.
+    pub(super) plugin_disabled_tools: std::collections::HashSet<String>,
+    /// Status bar text plugins show for this drawing, by slot
+    /// (`HostApi::set_status_text`).
+    pub(super) plugin_status: std::collections::BTreeMap<String, String>,
     /// Direct Save is redirected to Save As after open-time repairs so the
     /// source drawing cannot be overwritten accidentally.
     pub(super) recovery_save_as_required: bool,
@@ -178,6 +194,12 @@ pub(super) struct DocumentTab {
     /// thread) checks it before touching the drawing: the tab keeps its id,
     /// the document does not.
     pub(super) document_generation: u64,
+    /// The document generation, edit revision and geometry epoch at which the drawing
+    /// views were last compared with the model, so opening a layout repeats no work while
+    /// nothing in model space has changed.
+    pub(super) drawing_views_seen: Option<(u64, u64, u64)>,
+    /// The update of the drawing views that runs in the background since a layout opened.
+    pub(super) drawing_views_update: Option<super::drawing_views::AutoUpdate>,
     /// A whole document replaced this tab's content (file open, template new,
     /// system open) and native plugins have not been told yet: the
     /// message boundary (`OpenCADStudio::notify_plugins_document_opened`,
@@ -185,8 +207,8 @@ pub(super) struct DocumentTab {
     /// switching between tabs never announce the same load again.
     pub(super) document_opened_pending: bool,
     pub(super) tab_title: String,
-    pub(super) properties: PropertiesPanel,
-    pub(super) layers: LayerPanel,
+    pub(super) properties: Box<PropertiesPanel>,
+    pub(super) layers: Box<LayerPanel>,
     /// Which Parameters Manager cell the panel has open, what has been typed
     /// into it, and what the row list is filtered and searched to. It belongs to
     /// this tab's session, so another definition's rows are never what a typed
@@ -216,10 +238,13 @@ pub(super) struct DocumentTab {
     /// The definition as it stood when a box or pair Parameter Set began, plus
     /// the dirty flag it carried, so a cancelled set takes back the parameter
     /// it placed and leaves the drawing as unsaved as it found it.
-    pub(super) pending_set_snapshot: Option<(document::Document, bool)>,
+    pub(super) pending_set_snapshot: Option<Box<(document::Document, bool)>>,
     pub(super) measurement: super::measurement::MeasurementDisplay,
     /// Remaining command tokens queued behind a PAUSE (or `\`) awaiting user interaction.
     pub(super) pending_pause_tokens: Option<Vec<String>>,
+    /// The line a plugin routine resumes with once the pause it is waiting on
+    /// is answered, or the command ends (`_AFTERPAUSE`, #5218).
+    pub(super) after_pause: Option<String>,
     /// The last LAYISO state for this drawing. It is intentionally kept on the
     /// tab rather than globally, so LAYUNISO never crosses drawing tabs.
     pub(super) layiso_state: Option<LayisoState>,
@@ -261,6 +286,18 @@ pub(super) struct DocumentTab {
     /// identity keys + record linkages instead.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) plugin_classes: crate::plugin::plugin_classes::PluginClassStore,
+    /// The read grants the plugin operations hold (API v47, S03d): one
+    /// budget per authenticated calling plugin, keyed by its id. Lives on
+    /// the tab, so a reconnect keeps it and a replaced document (the tab's
+    /// `document_generation`) invalidates it. Never persisted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) read_grants: crate::plugin::grants::ReadGrants,
+    /// The staged provisional preview overlays (API v52, stage S09 part 3):
+    /// one set per authenticated plugin. Display-session state — never
+    /// persisted, never in undo; a set dies with its plugin, with the tab,
+    /// with the plugin's discard, or at the settle deadline.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) plugin_overlays: crate::plugin::staging::PluginOverlayStore,
     /// DIRTY REGION accumulation (API v13): the identity set of what plugin
     /// and built-in paths changed since the previous boundary notification —
     /// `DocumentChangedRegions` carries it so boundary work is O(changed),
@@ -324,7 +361,7 @@ pub(super) struct DocumentTab {
     pub(super) history: HistoryState,
     /// Drawing history is suspended while `history` belongs to BEDIT.
     pub(super) block_edit_history: Option<super::block_editor::BlockEditHistory>,
-    pub(super) block_test: Option<super::block_test::BlockTestSession>,
+    pub(super) block_test: Option<Box<super::block_test::BlockTestSession>>,
     pub(super) active_layer: String,
     /// Block references whose properties panel shows per-axis Scale X/Y/Z even
     /// though the three factors are currently equal — the user unchecked the
@@ -350,7 +387,7 @@ pub(super) struct DocumentTab {
     /// Custom paper-space background color.  `None` = default off-white grey.
     pub(super) paper_bg_color: Option<[f32; 4]>,
     /// Active REFEDIT session, if any.
-    pub(super) refedit_session: Option<RefEditSession>,
+    pub(super) refedit_session: Option<Box<RefEditSession>>,
     /// Sessions closed by REFCLOSE, reopened by undoing it.
     pub(super) refedit_closed: Vec<RefEditSession>,
     /// Sessions ended by undoing REFEDIT, reopened by redoing it.
@@ -366,6 +403,10 @@ pub(super) struct DocumentTab {
     pub(super) active_mleader_style: String,
     /// Last camera_generation value written back to the document.
     pub(super) last_synced_camera_gen: u64,
+    /// The camera_generation the docks left when they last kept the drawing
+    /// in place, if nobody had moved the view since it was written back:
+    /// writing this one back is not an edit.
+    pub(super) docked_camera_gen: Option<u64>,
     /// Session set of unloaded reference keys (Task 8b). Owns the set that
     /// `collect_entries` takes as `unloaded`, so CLI and palette agree.
     pub(super) xref_unloaded: crate::io::xref_model::UnloadSet,
@@ -375,6 +416,12 @@ pub(super) struct DocumentTab {
     /// Load-time mtimes per reference key (Task 8b). Written on every
     /// palette refresh; `Stale` is detectable from the second refresh on.
     pub(super) xref_stat_cache: crate::io::xref_model::RefStatCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) ifc_reload_cache: crate::io::xref::ifc_slice::continuity::reuse::ReloadCache,
+    /// References already reported as changed on disk (XREFNOTIFY), until
+    /// they are current again.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) xref_notified: rustc_hash::FxHashSet<u64>,
     /// NotFound count from the last file-open xref resolution (Task 8b).
     /// The palette renders a neutral "open EXTERNALREFERENCES" notice while non-zero;
     /// never auto-opens a modal. Cleared by a clean palette refresh.
@@ -393,7 +440,7 @@ pub(super) struct DocumentTab {
     /// this drawing was last on screen, and the window size then. A dock
     /// change pans the view by the difference so the drawing stays put,
     /// and either change sets the viewport's new size right away.
-    pub(super) dock_inset: Option<(f32, f32, (f32, f32))>,
+    pub(super) dock_inset: Option<(f32, f32, f32, (f32, f32))>,
     /// Interactive PAN mode (the PAN command / tool). While active, a left-
     /// button drag pans the view instead of selecting — the only pan path on a
     /// device with no middle mouse button (a trackpad / web client). Exited
@@ -402,6 +449,11 @@ pub(super) struct DocumentTab {
     /// Interactive 3-D orbit mode. While active, a left-button drag follows
     /// the same camera-orbit path as Shift + middle-button drag.
     pub(super) orbit_mode: bool,
+    /// Servers that this drawing has already asked about: see
+    /// `server_prompt.rs`.
+    pub(super) servers_asked: rustc_hash::FxHashSet<String>,
+    /// The 2D lock (PLANLOCK) of this document's view: see `plan_lock.rs`.
+    pub(super) plan_lock: super::plan_lock::TabPlanLock,
     /// Interactive ZOOM Dynamic mode. A left drag pans horizontally and zooms
     /// vertically until Escape or another command ends the mode.
     pub(super) zoom_dynamic_mode: bool,
@@ -421,9 +473,24 @@ pub(super) struct DocumentTab {
     pub(super) last_crossing_window: Option<([f64; 2], [f64; 2])>,
     /// Colours picked in this drawing this session, newest first. Not saved.
     pub(super) recent_colors: Vec<document::types::Color>,
+    /// The viewport VPMAX maximized in this drawing; `None` while none is.
+    pub(super) vpmax_state: Option<super::VpMaxState>,
 }
 
 impl DocumentTab {
+    /// Remember `cmd` as the command Enter repeats. The commands a plugin
+    /// sends on its own behalf (LISP's `LSPFLUSH` and `LSPRESUME`, Python's `PY_RESUME`) are
+    /// not the user's, so the command that sent them stays the one (#4320).
+    pub(super) fn remember_command(&mut self, cmd: &str) {
+        let verb = cmd.split_whitespace().next().unwrap_or(cmd);
+        if !verb.eq_ignore_ascii_case("LSPFLUSH")
+            && !verb.eq_ignore_ascii_case("LSPRESUME")
+            && !verb.eq_ignore_ascii_case("PY_RESUME")
+        {
+            self.last_cmd = Some(cmd.to_string());
+        }
+    }
+
     pub(super) fn rename_layer(&mut self, old_name: &str, new_name: &str) -> bool {
         let active = normalize_name(&self.active_layer) == normalize_name(old_name);
         if !self.scene.rename_layer(old_name, new_name) {
@@ -459,6 +526,19 @@ impl DocumentTab {
             }
             None => crate::scene::parametric_constraints::ParametricScope::ModelSpace,
         }
+    }
+
+    /// The block whose objects a pick can reach: the block being edited, the
+    /// sheet of the current layout, or model space (also through a viewport).
+    pub(super) fn edited_space(&self) -> document::Handle {
+        let session = &self.scene.session;
+        if self.active_block_edit_session().is_none()
+            && session.active_viewport.is_none()
+            && session.current_layout != "Model"
+        {
+            return self.scene.current_layout_block_handle();
+        }
+        self.current_parametric_scope().owner_handle(&session.document)
     }
 
     /// Record one entity a plugin write touched (API v13 dirty regions).
@@ -508,7 +588,7 @@ impl DocumentTab {
         let entities = std::mem::take(&mut self.plugin_dirty_entities);
         let records = std::mem::take(&mut self.plugin_dirty_records);
         let degraded = std::mem::replace(&mut self.plugin_dirty_overflow, false);
-        self.plugin_dirty_epoch = self.scene.geometry_epoch;
+        self.plugin_dirty_epoch = self.scene.epochs.geometry_epoch;
         if degraded {
             (Vec::new(), Vec::new())
         } else {
@@ -615,20 +695,20 @@ impl DocumentTab {
 
     /// True when the active pane has a drawing coordinate plane.
     pub(super) fn editing_model_space(&self) -> bool {
-        self.scene.current_layout == "Model"
-            || self.scene.active_viewport.is_some()
+        self.scene.session.current_layout == "Model"
+            || self.scene.session.active_viewport.is_some()
             || self.active_ucs.is_some()
     }
 
     /// The document's saved model-space UCS (header), as a `Ucs`. `None` when it
     /// is identity (plain WCS).
     pub(super) fn model_ucs_from_header(&self) -> Option<Ucs> {
-        let h = &self.scene.document.header;
+        let h = &self.scene.session.document.header;
         let mut u = if h.model_space_ucs_name.is_empty() {
             Ucs::new("*ACTIVE*")
         } else {
             self.scene
-                .document
+                .session.document
                 .ucss
                 .get(&h.model_space_ucs_name)
                 .cloned()
@@ -648,7 +728,7 @@ impl DocumentTab {
     /// A floating viewport's own per-viewport UCS, if it has one set. `None`
     /// when the viewport uses world coordinates or the handle is not a viewport.
     pub(super) fn ucs_from_viewport(&self, h: Handle) -> Option<Ucs> {
-        let vp = match self.scene.document.get_entity(h) {
+        let vp = match self.scene.session.document.get_entity(h) {
             Some(document::EntityType::Viewport(vp)) => vp,
             _ => return None,
         };
@@ -659,7 +739,7 @@ impl DocumentTab {
             Ucs::new("*VPUCS*")
         } else {
             self.scene
-                .document
+                .session.document
                 .ucss
                 .iter()
                 .find(|ucs| ucs.handle == vp.ucs_handle)
@@ -677,15 +757,15 @@ impl DocumentTab {
     }
 
     pub(super) fn ucs_from_layout(&self) -> Option<Ucs> {
-        let layout = self.scene.document.objects.values().find_map(|object| {
+        let layout = self.scene.session.document.objects.values().find_map(|object| {
             let document::objects::ObjectType::Layout(layout) = object else {
                 return None;
             };
-            (layout.name == self.scene.current_layout).then_some(layout)
+            (layout.name == self.scene.session.current_layout).then_some(layout)
         })?;
         let mut ucs = self
             .scene
-            .document
+            .session.document
             .ucss
             .iter()
             .find(|ucs| ucs.handle == layout.named_ucs)
@@ -726,16 +806,16 @@ impl DocumentTab {
     pub(super) fn refresh_active_ucs(&mut self) {
         self.active_ucs = if let Some(session) = self.active_block_edit_session() {
             session.editor_ucs.clone()
-        } else if let Some(h) = self.scene.active_viewport {
+        } else if let Some(h) = self.scene.session.active_viewport {
             self.ucs_from_viewport(h)
-        } else if self.scene.current_layout == "Model" {
+        } else if self.scene.session.current_layout == "Model" {
             self.model_ucs_from_header()
         } else {
             self.ucs_from_layout()
         };
         if self.active_block_edit.is_none()
-            && self.scene.active_viewport.is_none()
-            && self.scene.current_layout != "Model"
+            && self.scene.session.active_viewport.is_none()
+            && self.scene.session.current_layout != "Model"
         {
             self.sync_paper_ucs_header();
         }
@@ -744,7 +824,7 @@ impl DocumentTab {
 
     fn sync_paper_ucs_header(&mut self) {
         use document::types::Vector3;
-        let header = &mut self.scene.document.header;
+        let header = &mut self.scene.session.document.header;
         match &self.active_ucs {
             Some(ucs) => {
                 header.paper_space_ucs_origin = ucs.origin;
@@ -784,7 +864,7 @@ impl DocumentTab {
             if let Some(session) = self.block_edits.get_mut(index) {
                 session.editor_ucs = active_ucs;
             }
-        } else if let Some(h) = self.scene.active_viewport {
+        } else if let Some(h) = self.scene.session.active_viewport {
             let (o, x, y, handle, per) = match &self.active_ucs {
                 Some(u) => (u.origin, u.x_axis, u.y_axis, u.handle, true),
                 None => (
@@ -795,7 +875,7 @@ impl DocumentTab {
                     false,
                 ),
             };
-            if let Some(document::EntityType::Viewport(vp)) = self.scene.document.get_entity_mut(h)
+            if let Some(document::EntityType::Viewport(vp)) = self.scene.session.document.get_entity_mut(h)
             {
                 vp.ucs_origin = o;
                 vp.ucs_x_axis = x;
@@ -803,8 +883,8 @@ impl DocumentTab {
                 vp.ucs_handle = handle;
                 vp.ucs_per_viewport = per;
             }
-        } else if self.scene.current_layout == "Model" {
-            let h = &mut self.scene.document.header;
+        } else if self.scene.session.current_layout == "Model" {
+            let h = &mut self.scene.session.document.header;
             match &self.active_ucs {
                 Some(u) => {
                     h.model_space_ucs_origin = u.origin;
@@ -819,6 +899,8 @@ impl DocumentTab {
                     h.model_space_ucs_name.clear();
                 }
             }
+            let ucs = self.active_ucs.clone();
+            self.scene.session.set_active_vport_ucs(ucs.as_ref());
         } else {
             let (origin, x_axis, y_axis, elevation, ortho, named, base) = match &self.active_ucs {
                 Some(ucs) => (
@@ -844,11 +926,11 @@ impl DocumentTab {
                     Handle::NULL,
                 ),
             };
-            for object in self.scene.document.objects.values_mut() {
+            for object in self.scene.session.document.objects.values_mut() {
                 let document::objects::ObjectType::Layout(layout) = object else {
                     continue;
                 };
-                if layout.name == self.scene.current_layout {
+                if layout.name == self.scene.session.current_layout {
                     layout.ucs_origin = (origin.x, origin.y, origin.z);
                     layout.ucs_x_axis = (x_axis.x, x_axis.y, x_axis.z);
                     layout.ucs_y_axis = (y_axis.x, y_axis.y, y_axis.z);
@@ -870,10 +952,51 @@ impl DocumentTab {
         self.refresh_active_ucs();
     }
 
+    /// [`Self::adopt_active_ucs_from_header`] for a drawing just read from a file:
+    /// first settle which UCS is the Model tab's own. Saved in a paper layout,
+    /// the header holds the UCS of the viewport worked in last; the Model tab
+    /// keeps its own in the `*Active` VPORT when that record says so (UCSVP), and
+    /// that is the one the Model tab shows on its first visit. Taken into the
+    /// header's model-space UCS, which the Model tab reads and saves.
+    pub(super) fn adopt_saved_ucs_on_open(&mut self) {
+        self.adopt_model_ucs_from_active_vport();
+        self.refresh_active_ucs();
+    }
+
+    fn adopt_model_ucs_from_active_vport(&mut self) {
+        let doc = &mut self.scene.session.document;
+        if doc.header.show_model_space {
+            return;
+        }
+        let Some(vport) = doc
+            .vports
+            .iter()
+            .find(|v| v.name.trim_start_matches('*').eq_ignore_ascii_case("active"))
+        else {
+            return;
+        };
+        if !vport.ucs_per_viewport {
+            return;
+        }
+        let (origin, x_axis, y_axis, named) =
+            (vport.ucs_origin, vport.ucs_x_axis, vport.ucs_y_axis, vport.named_ucs_handle);
+        let name = doc
+            .ucss
+            .iter()
+            .find(|ucs| !named.is_null() && ucs.handle == named)
+            .map(|ucs| ucs.name.clone())
+            .unwrap_or_default();
+        let header = &mut doc.header;
+        header.model_space_ucs_origin = origin;
+        header.model_space_ucs_x_axis = x_axis;
+        header.model_space_ucs_y_axis = y_axis;
+        header.model_space_ucs_name = name;
+    }
+
     /// Push the active UCS rotation into the scene so the ViewCube composes with
     /// it. Call after any change to `active_ucs`.
     pub(super) fn sync_ucs_to_scene(&mut self) {
-        self.scene.viewcube_ucs = self.ucs_xform().rotation_mat();
+        self.scene.view_state.viewcube_ucs = self.ucs_xform().rotation_mat();
     }
 
     /// Grid origin (render/wire space) and UCS→world rotation for grid snap and
@@ -890,13 +1013,13 @@ impl DocumentTab {
 
     /// The document as a save writes it, with this session's xref load state.
     pub(super) fn document_for_save(&self) -> document::Document {
-        let mut document = self.scene.document_for_save();
+        let mut document = self.scene.document_for_save_with(crate::io::xref::strip_resolved_xref_content);
         self.xref_unloaded.write_flags(&mut document);
         document
     }
 
     pub(super) fn new_drawing(n: usize) -> Self {
-        let mut scene = Scene::new();
+        let mut scene = Box::new(Scene::new());
         scene.populate_new_drawing_defaults();
         Self {
             id: NEXT_DOCUMENT_TAB_ID.fetch_add(1, Ordering::Relaxed),
@@ -910,16 +1033,20 @@ impl DocumentTab {
             disk_fingerprint: None,
             dirty: false,
             user_strings: Default::default(),
+            plugin_disabled_tools: Default::default(),
+            plugin_status: Default::default(),
             recovery_save_as_required: false,
             ifccad_alpha_acknowledged: false,
             ifccad_session: None,
             edit_revision: 0,
             document_generation: 0,
+            drawing_views_seen: None,
+            drawing_views_update: None,
             document_opened_pending: true,
             prev_selection: Vec::new(),
             tab_title: format!("Drawing{}", n),
-            properties: PropertiesPanel::empty(),
-            layers: LayerPanel::default(),
+            properties: Box::new(PropertiesPanel::empty()),
+            layers: Box::new(LayerPanel::default()),
             parameters_panel: Default::default(),
             active_cmd: None,
             last_matchprop_src: document::Handle::NULL,
@@ -929,6 +1056,7 @@ impl DocumentTab {
             pending_set_snapshot: None,
             measurement: super::measurement::MeasurementDisplay::default(),
             pending_pause_tokens: None,
+            after_pause: None,
             layiso_state: None,
             layiso_mode: LayisoMode::Off,
             last_cmd: None,
@@ -945,6 +1073,10 @@ impl DocumentTab {
             plugin_grips: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             plugin_classes: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            read_grants: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_overlays: Default::default(),
             plugin_dirty_entities: Default::default(),
             plugin_dirty_records: Default::default(),
             plugin_dirty_overflow: false,
@@ -959,6 +1091,7 @@ impl DocumentTab {
             action_bars: Default::default(),
             visibility_grip: None,
             table_grip: None,
+            lookup_grip: None,
             wireframe: false,
             render_mode: document::entities::ViewportRenderMode::Wireframe2D,
             visual_style: "Wireframe 2D".into(),
@@ -992,15 +1125,21 @@ impl DocumentTab {
             active_block_edit: None,
             active_mleader_style: "Standard".to_string(),
             last_synced_camera_gen: 0,
+            docked_camera_gen: None,
             xref_unloaded: crate::io::xref_model::UnloadSet::default(),
             xref_relative_on_save: rustc_hash::FxHashSet::default(),
             xref_stat_cache: crate::io::xref_model::RefStatCache::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ifc_reload_cache: Default::default(),
+            xref_notified: rustc_hash::FxHashSet::default(),
             xref_missing: 0,
             xref_report: Vec::new(),
             is_start: false,
             dock_inset: None,
             pan_mode: false,
             orbit_mode: false,
+            plan_lock: Default::default(),
+            servers_asked: Default::default(),
             zoom_dynamic_mode: false,
             plugin_state: HashMap::new(),
             suspended_cmd: None,
@@ -1008,6 +1147,7 @@ impl DocumentTab {
             transparent_resume: false,
             last_crossing_window: None,
             recent_colors: Vec::new(),
+            vpmax_state: None,
             layer_walk: None,
             layer_walk_rows: Vec::new(),
             layer_walk_picking: false,
@@ -1035,15 +1175,40 @@ impl DocumentTab {
         // gone, and its coordinates are not the new document's.
         crate::modules::draw::draw::attdef::session().forget_place_of(self.id);
         crate::modules::annotate::text::forget_place_of(self.id);
+        // So is the viewport VPMAX maximized in it.
+        self.vpmax_state = None;
+        // The 2D locks and the plan views they remember belonged to it too.
+        self.plan_lock = Default::default();
+        for tile in self.scene.view_state.model_tiles.borrow_mut().iter_mut() {
+            tile.plan_lock = Default::default();
+        }
+        self.servers_asked.clear();
         self.document_generation = self.document_generation.wrapping_add(1);
         self.ifccad_session = ifccad_session;
         self.document_opened_pending = true;
+    }
+
+    /// Automation replaces the document in place without installing the GUI
+    /// open worker's caches. A handle can recur in an unrelated drawing.
+    pub(super) fn reset_automated_drawing_references(&mut self) {
+        self.xref_unloaded =
+            crate::io::xref_model::UnloadSet::from_document(&self.scene.session.document);
+        self.xref_relative_on_save.clear();
+        self.xref_stat_cache = Default::default();
+        self.xref_notified.clear();
+        self.xref_missing = 0;
+        self.xref_report.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ifc_reload_cache = Default::default();
+        }
     }
 
     /// A fresh drawing replaced this tab's content in place, without a file
     /// load to announce (CLEAR and its ribbon tool): work started against the
     /// cleared drawing sees the new generation and drops its result.
     pub(super) fn note_drawing_cleared(&mut self) {
+        self.vpmax_state = None;
         self.document_generation = self.document_generation.wrapping_add(1);
     }
 
@@ -1213,7 +1378,7 @@ impl HistorySnapshot {
                     before.len().saturating_add(after.len())
                 }))
                 .saturating_add(
-                    d.parametric_constraints
+                    d.session.parametric_constraints
                         .iter()
                         .map(|entry| {
                             entry
@@ -1225,10 +1390,10 @@ impl HistorySnapshot {
                         .sum::<usize>()
                         .saturating_mul(96),
                 )
-                .saturating_add(d.named_parameters.as_ref().map_or(0, |(before, after)| {
+                .saturating_add(d.session.named_parameters.as_ref().map_or(0, |(before, after)| {
                     before.len().saturating_add(after.len()).saturating_mul(128)
                 }))
-                .saturating_add(d.visibility_states.as_ref().map_or(0, |(before, after)| {
+                .saturating_add(d.session.visibility.visibility_states.as_ref().map_or(0, |(before, after)| {
                     (before.len() + after.len()).saturating_mul(32)
                 }))
                 .saturating_add(d.reference_designations.len().saturating_mul(16))
@@ -1514,6 +1679,17 @@ pub(super) struct HistoryState {
     pub(super) redo_stack: super::history::memory::HistoryStack,
     pub(super) budget: Option<super::history::memory::HistoryBudget>,
     pub(super) pending: Option<PendingHistorySnapshot>,
+    /// The command run that the entries pushed now belong to: a typed or
+    /// picked command opens one, and it closes once no command runs.
+    pub(super) command_run: Option<u64>,
+    /// The number of command runs opened on this tab; the next run's id.
+    pub(super) runs_started: u64,
+    /// The command that the open run belongs to, from the first entry made
+    /// in the run.
+    pub(super) command_run_name: Option<&'static str>,
+    /// The run of the group that UNDO Begin opened: until UNDO End, every
+    /// entry belongs to it, whatever command makes it.
+    pub(super) undo_group: Option<u64>,
 }
 
 pub(super) struct PendingHistorySnapshot {
@@ -1551,6 +1727,10 @@ pub(super) struct PendingHistorySnapshot {
     pub(super) held: bool,
     /// The node graph when a graph evaluation opened this step.
     pub(super) graph_before: Option<crate::ui::node_graph::GraphUndo>,
+    /// Entities that came in with a document put in place inside this step
+    /// (see `note_entities_added`): the recorder sees only edits made
+    /// through the document, so the step records these as added.
+    pub(super) added_by_replacement: Vec<Handle>,
 }
 
 #[cfg(test)]

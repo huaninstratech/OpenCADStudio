@@ -18,7 +18,7 @@ fn dvec(v: document::types::Vector3) -> DVec3 {
 impl OpenCADStudio {
     /// The points each point cloud shows (the renderer's placed set).
     fn extraction_clouds(&self, i: usize) -> Clouds {
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let mut clouds = Vec::new();
         for entity in document.entities() {
             let document::EntityType::Extended(extended) = entity else {
@@ -45,6 +45,7 @@ impl OpenCADStudio {
                 color,
                 None,
                 &crate::scene::model::point_cloud::hidden(data),
+                None,
             ) {
                 clouds.push((common.handle, placed));
             }
@@ -55,7 +56,7 @@ impl OpenCADStudio {
     fn extraction_sections(&self, i: usize) -> Vec<Section> {
         self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| {
                 let document::EntityType::Extended(extended) = entity else {
@@ -115,7 +116,7 @@ impl OpenCADStudio {
         let mut layers = vec![current.clone()];
         let mut names: Vec<String> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .iter()
             .map(|l| l.name.clone())
@@ -126,7 +127,7 @@ impl OpenCADStudio {
             let t = format!("{v:.4}");
             t.trim_end_matches('0').trim_end_matches('.').to_string()
         };
-        self.pc_section = Some(PcSectionState {
+        self.dialogs.pc_section = Some(PcSectionState {
             perimeter: s.perimeter,
             max_points: s.max_points.to_string(),
             layers,
@@ -148,7 +149,7 @@ impl OpenCADStudio {
             set_settings, settings, SectionCommand, SectionDistanceCommand,
         };
         let i = self.active_tab;
-        let Some(state) = self.pc_section.as_mut() else {
+        let Some(state) = self.dialogs.pc_section.as_mut() else {
             return Task::none();
         };
         match message {
@@ -164,14 +165,15 @@ impl OpenCADStudio {
             PdfDialogMsg::SecPreview(on) => state.preview = on,
             // Measure on screen, then back to the dialog (the extraction waits).
             PdfDialogMsg::SecPick(connect) => {
-                self.pc_section = None;
+                self.dialogs.pc_section = None;
                 self.active_modal = None;
                 let command = SectionDistanceCommand::new(connect);
                 self.command_line.push_info(&command.prompt());
                 self.tabs[i].active_cmd = Some(Box::new(command));
             }
             PdfDialogMsg::SecCreate => {
-                let number = |t: &str| crate::entities::common::parse_f64(t.trim());
+                // Lengths, in the drawing's unit.
+                let number = |t: &str| crate::entities::common::parse_typed_length(t);
                 let (min_length, connect, width) = (
                     number(&state.min_length),
                     number(&state.connect),
@@ -185,13 +187,13 @@ impl OpenCADStudio {
                         .push_rejection(crate::t!("Requires a positive number.").as_ref());
                     return Task::none();
                 };
-                let Some(angle) = state
-                    .angle
-                    .trim()
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|v| (0..=10).contains(v))
-                else {
+                let Some(angle) = crate::entities::entry::parse_entry(
+                    &state.angle,
+                    crate::entities::entry::EntryKind::Count,
+                )
+                .ok()
+                .map(|v| v as i64)
+                .filter(|v| (0..=10).contains(v)) else {
                     self.command_line
                         .push_error("Colinear angle tolerance only accepts integer from 0 to 10.");
                     return Task::none();
@@ -220,7 +222,7 @@ impl OpenCADStudio {
                 s.angle = angle as f64;
                 s.preview = state.preview;
                 set_settings(s);
-                self.pc_section = None;
+                self.dialogs.pc_section = None;
                 self.active_modal = None;
                 let Some(mut command) = SectionCommand::resume() else {
                     return Task::none();
@@ -235,3 +237,8 @@ impl OpenCADStudio {
         Task::none()
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 240,
+    dispatch: |app, cmd, i| app.dispatch_pc_extract(cmd, i),
+});

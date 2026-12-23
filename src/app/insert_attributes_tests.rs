@@ -8,6 +8,8 @@ use crate::ui::window::insert_attr_dialog::InsertAttrMsg;
 use document::entities::AttributeDefinition;
 use document::types::Vector3;
 use document::EntityType;
+use crate::ui::messages::TabMsg;
+use crate::command::result::HostRequest;
 
 pub(super) fn askable(tag: &str, prompt: &str, default: &str) -> AttributeDefinition {
     AttributeDefinition::new(tag.to_string(), prompt.to_string(), default.to_string())
@@ -48,13 +50,13 @@ pub(super) fn park_insert(app: &mut OpenCADStudio, tab: usize, block: &str) {
     let _ = cmd.on_text_input("2");
     let _ = cmd.on_text_input("2");
     assert!(
-        matches!(cmd.on_text_input("0"), Some(CmdResult::AttreqNeeded { .. })),
+        matches!(cmd.on_text_input("0"), Some(CmdResult::Request(HostRequest::AttreqNeeded { .. }))),
         "the attributes are the last thing a placement asks for"
     );
     app.tabs[tab].active_cmd = Some(Box::new(cmd));
-    let _ = app.apply_cmd_result(CmdResult::AttreqNeeded {
+    let _ = app.apply_cmd_result(CmdResult::Request(HostRequest::AttreqNeeded {
         block_name: block.to_string(),
-    });
+    }));
 }
 
 pub(super) fn placed_attributes(
@@ -64,7 +66,7 @@ pub(super) fn placed_attributes(
 ) -> Vec<(String, String)> {
     app.tabs[tab]
         .scene
-        .document
+        .session.document
         .entities()
         .find_map(|entity| match entity {
             EntityType::Insert(ins) if ins.block_name == block => Some(
@@ -100,7 +102,7 @@ fn the_form_asks_every_attribute_at_once_and_the_answers_place_the_block() {
         "the insertion form opens instead of the prompt chain"
     );
     let rows = app
-        .insert_attr_dialog
+        .attribute_dialogs.insert_attr_dialog
         .clone()
         .expect("the form holds the attributes it is asking for")
         .rows;
@@ -154,7 +156,7 @@ fn cancelling_the_form_drops_the_placement() {
 
     assert_eq!(app.active_modal, None, "the form is gone");
     assert!(
-        app.insert_attr_dialog.is_none(),
+        app.attribute_dialogs.insert_attr_dialog.is_none(),
         "the answers are taken with the form"
     );
     assert!(
@@ -183,7 +185,7 @@ fn a_constant_attribute_keeps_its_place_outside_the_form() {
 
     park_insert(&mut app, i, "ATTDIA_MIXED");
     let rows = app
-        .insert_attr_dialog
+        .attribute_dialogs.insert_attr_dialog
         .clone()
         .expect("the mixed definition still asks for its one answerable attribute")
         .rows;
@@ -214,7 +216,7 @@ fn with_the_form_off_the_placement_prompts_on_the_command_line() {
     let mut app = OpenCADStudio::new_for_test();
     let _ = app.automation_op(r#"{"op":"new"}"#);
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.attribute_dialog = false;
+    app.tabs[i].scene.session.document.header.attribute_dialog = false;
     define(
         &mut app,
         i,
@@ -228,7 +230,7 @@ fn with_the_form_off_the_placement_prompts_on_the_command_line() {
         "the form is only in front of the chain when the switch is on"
     );
     assert!(
-        app.insert_attr_dialog.is_none(),
+        app.attribute_dialogs.insert_attr_dialog.is_none(),
         "no form is prepared for the placement"
     );
     let result = app.tabs[i]
@@ -290,7 +292,7 @@ fn with_nothing_asked_the_placement_takes_its_defaults_and_no_form_appears() {
     let mut app = OpenCADStudio::new_for_test();
     let _ = app.automation_op(r#"{"op":"new"}"#);
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.attribute_request = false;
+    app.tabs[i].scene.session.document.header.attribute_request = false;
     define(
         &mut app,
         i,
@@ -328,7 +330,7 @@ fn an_attribute_without_a_prompt_is_asked_for_by_its_tag() {
 
     park_insert(&mut app, i, "ATTDIA_NOTAG");
     let rows = app
-        .insert_attr_dialog
+        .attribute_dialogs.insert_attr_dialog
         .clone()
         .expect("the attribute is still asked for")
         .rows;
@@ -355,7 +357,7 @@ fn closing_the_tab_behind_the_form_leaves_no_form_behind() {
 
     let id = app.tabs[i].id;
     app.tabs[i].dirty = false;
-    let _ = app.update(Message::TabClose(id));
+    let _ = app.update(Message::Tab(TabMsg::Close(id)));
     assert_ne!(
         app.active_modal,
         Some(ModalKind::InsertAttributes),
@@ -368,7 +370,7 @@ fn a_verifiable_attribute_is_asked_again_on_the_command_line() {
     let mut app = OpenCADStudio::new_for_test();
     let _ = app.automation_op(r#"{"op":"new"}"#);
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.attribute_dialog = false;
+    app.tabs[i].scene.session.document.header.attribute_dialog = false;
     let mut verified = askable("TAG1", "Tag one", "100");
     verified.flags.verify = true;
     define(&mut app, i, "VERIFY_LINE", vec![verified]);
@@ -427,4 +429,33 @@ fn the_attribute_form_settles_a_verifiable_attribute_in_one_pass() {
             .any(|entry| entry.text.contains("Verify attribute values")),
         "the form does not ask again"
     );
+}
+
+#[test]
+fn a_whole_insert_line_answers_the_attributes_and_leaves_no_form() {
+    for (line, expected) in [
+        ("-INSERT TAGGED 10,10 1 1 0 48 9", ["48", "9"]),
+        ("-INSERT TAGGED 10,10 1 1 0 48", ["48", "20"]),
+        ("-INSERT TAGGED 10,10 1 1 0", ["100", "20"]),
+    ] {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        app.tabs[i].scene.session.document.header.attribute_dialog = true;
+        define(
+            &mut app,
+            i,
+            "TAGGED",
+            vec![askable("WIDTH", "Width", "100"), askable("HEIGHT", "", "20")],
+        );
+        let _ = app.run_command_line(line);
+        let values: Vec<String> = placed_attributes(&app, i, "TAGGED")
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(values, expected, "{line}");
+        assert!(app.tabs[i].active_cmd.is_none(), "{line}: the insert is done");
+        assert_eq!(app.active_modal, None, "{line}: and no form is left over it");
+        assert!(app.attribute_dialogs.insert_attr_dialog.is_none(), "{line}");
+    }
 }

@@ -72,13 +72,13 @@ impl OpenCADStudio {
                     let found = preselected.len();
                     self.command_line.push_output(&crate::tf!("{found} found"));
                     let handles: Vec<String> = preselected.iter().map(|h| hex(*h)).collect();
-                    self.tabs[i].scene.deselect_all();
+                    self.tabs[i].scene.session.deselect_all();
                     return Some(
                         self.dispatch_command(&format!("_COUNTRUN C T {}", handles.join(","))),
                     );
                 }
                 // Plain COUNT asks for its targets itself.
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 let command = if current {
                     CountCommand::with_area("C")
                 } else {
@@ -92,7 +92,7 @@ impl OpenCADStudio {
                 Some(Task::none())
             }
             "COUNTLIST" => {
-                self.pallet_as_window(crate::ui::dock::PanelId::Count);
+                self.float_on_first_open(crate::ui::dock::PanelId::Count);
                 self.set_count_palette(true);
                 Some(Task::none())
             }
@@ -101,7 +101,7 @@ impl OpenCADStudio {
                 Some(Task::none())
             }
             "_COUNTLISTTOGGLE" => {
-                let open = !self.count_palette.show;
+                let open = !self.palettes.count_palette.show;
                 self.set_count_palette(open);
                 Some(Task::none())
             }
@@ -116,7 +116,7 @@ impl OpenCADStudio {
                 Some(Task::none())
             }
             "COUNTTABLE" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let mut blocks = Vec::new();
                 let mut others = [0usize; 3];
                 for br in doc.block_records.iter() {
@@ -147,7 +147,7 @@ impl OpenCADStudio {
             }
             "_UPDATEFIELDRUN" => {
                 let handles: Vec<Handle> = rest.split(',').filter_map(parse_handle).collect();
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 self.update_fields(i, &handles);
                 Some(Task::none())
             }
@@ -212,10 +212,10 @@ impl OpenCADStudio {
                     .count
                     .as_ref()
                     .filter(|m| m.target.is_some())
-                    .map(|m| m.count(&self.tabs[i].scene.document))
+                    .map(|m| m.count(&self.tabs[i].scene.session.document))
                     .unwrap_or(0),
             ),
-            "COUNTPALETTESTATE" => Some(self.count_palette.show as usize),
+            "COUNTPALETTESTATE" => Some(self.palettes.count_palette.show as usize),
             _ => None,
         };
         if let Some(v) = read_only {
@@ -224,14 +224,14 @@ impl OpenCADStudio {
             return;
         }
         let (current, min, max) = match name {
-            "COUNTSERVICE" => (self.count_palette.service as i32, 0, 1),
-            "COUNTCOLOR" => (self.count_palette.color as i32, 1, 255),
-            _ => (self.count_palette.error_color as i32, 1, 255),
+            "COUNTSERVICE" => (self.palettes.count_palette.service as i32, 0, 1),
+            "COUNTCOLOR" => (self.palettes.count_palette.color as i32, 1, 255),
+            _ => (self.palettes.count_palette.error_color as i32, 1, 255),
         };
         let ask = |app: &mut Self| {
             app.command_line
                 .push_output(&crate::tf!("Enter new value for {name} <{current}>:"));
-            app.pending_setvar = Some(name.to_string());
+            app.pending.pending_setvar = Some(name.to_string());
         };
         let Some(value) = value else {
             ask(self);
@@ -240,9 +240,9 @@ impl OpenCADStudio {
         match value.parse::<i32>() {
             Ok(n) if (min..=max).contains(&n) => {
                 match name {
-                    "COUNTSERVICE" => self.count_palette.service = n == 1,
-                    "COUNTCOLOR" => self.count_palette.color = n as i16,
-                    _ => self.count_palette.error_color = n as i16,
+                    "COUNTSERVICE" => self.palettes.count_palette.service = n == 1,
+                    "COUNTCOLOR" => self.palettes.count_palette.color = n as i16,
+                    _ => self.palettes.count_palette.error_color = n as i16,
                 }
                 self.persist_settings_if_changed();
                 self.apply_count_display(i);
@@ -261,7 +261,7 @@ impl OpenCADStudio {
     /// Open or close the Count palette (docked on the right, expanded).
     pub(in crate::app) fn set_count_palette(&mut self, open: bool) {
         let id = crate::ui::dock::PanelId::Count;
-        self.count_palette.show = open;
+        self.palettes.count_palette.show = open;
         self.ribbon.set_count_palette(open);
         if open {
             self.dock_open_at_default(id);
@@ -276,7 +276,7 @@ impl OpenCADStudio {
         let computed = self.tabs[i]
             .count
             .as_ref()
-            .map(|m| m.compute(&self.tabs[i].scene.document));
+            .map(|m| m.compute(&self.tabs[i].scene.session.document));
         if let (Some(mode), Some(c)) = (self.tabs[i].count.as_mut(), computed) {
             mode.cache = Some(c);
         }
@@ -285,16 +285,16 @@ impl OpenCADStudio {
             .as_ref()
             .filter(|m| m.target.is_some())
             .map(|m| {
-                let r = m.result(&self.tabs[i].scene.document);
+                let r = m.result(&self.tabs[i].scene.session.document);
                 crate::scene::CountDisplay {
                     counted: r.counted.iter().copied().collect(),
                     errors: r.errors.iter().chain(&r.overlapped).copied().collect(),
-                    color: aci_rgba(self.count_palette.color),
-                    error_color: aci_rgba(self.count_palette.error_color),
+                    color: aci_rgba(self.palettes.count_palette.color),
+                    error_color: aci_rgba(self.palettes.count_palette.error_color),
                 }
             });
         self.tabs[i].scene.set_count_display(display);
-        let epoch = self.tabs[i].scene.geometry_epoch;
+        let epoch = self.tabs[i].scene.epochs.geometry_epoch;
         if let Some(mode) = self.tabs[i].count.as_mut() {
             mode.epoch = epoch;
         }
@@ -306,23 +306,23 @@ impl OpenCADStudio {
         let Some(mode) = self.tabs[i]
             .count
             .as_ref()
-            .filter(|m| m.epoch != self.tabs[i].scene.geometry_epoch)
+            .filter(|m| m.epoch != self.tabs[i].scene.epochs.geometry_epoch)
         else {
             return;
         };
         if let Some((h, _)) = mode.boundary {
-            match self.tabs[i].scene.document.get_entity(h) {
+            match self.tabs[i].scene.session.document.get_entity(h) {
                 // The boundary is gone (erased, undone): ask, or do what was
                 // chosen for good.
                 None => {
                     if self.dialog_open(crate::app::ModalKind::CountInvalidArea) {
                         return;
                     }
-                    match self.count_palette.invalid_choice {
+                    match self.palettes.count_palette.invalid_choice {
                         1 => self.count_invalid_undo(i),
                         2 => self.count_invalid_continue(i),
                         _ => {
-                            self.count_palette.invalid_always = false;
+                            self.palettes.count_palette.invalid_always = false;
                             self.active_modal = Some(crate::app::ModalKind::CountInvalidArea);
                         }
                     }
@@ -364,7 +364,7 @@ impl OpenCADStudio {
             } else {
                 self.undo_active_tab();
             }
-            if self.tabs[i].scene.document.get_entity(boundary).is_some() {
+            if self.tabs[i].scene.session.document.get_entity(boundary).is_some() {
                 self.apply_count_display(i);
                 return;
             }
@@ -390,8 +390,8 @@ impl OpenCADStudio {
         if self.focus_dialog(crate::app::ModalKind::CountInvalidArea) {
             self.close_active_modal();
         }
-        if self.count_palette.invalid_always {
-            self.count_palette.invalid_choice = choice;
+        if self.palettes.count_palette.invalid_always {
+            self.palettes.count_palette.invalid_choice = choice;
             self.persist_settings_if_changed();
         }
     }
@@ -407,7 +407,7 @@ impl OpenCADStudio {
 
     fn drop_count_boundary(&mut self, i: usize, boundary: Option<(Handle, bool)>) {
         if let Some((h, true)) = boundary {
-            let doc = &self.tabs[i].scene.document;
+            let doc = &self.tabs[i].scene.session.document;
             if doc.get_entity(h).is_some() && !boundary_in_use(doc, h) {
                 // Count mode removes its own polyline (the area layer is
                 // locked) outside the history: an open step must not take the
@@ -461,7 +461,7 @@ impl OpenCADStudio {
             }
             "O" => {
                 let h = parse_handle(tokens.get(1)?)?;
-                let ring = document::count::boundary_polygon(&self.tabs[i].scene.document, h)?;
+                let ring = document::count::boundary_polygon(&self.tabs[i].scene.session.document, h)?;
                 Some((Some(ring), Some((h, false))))
             }
             _ => None,
@@ -472,7 +472,7 @@ impl OpenCADStudio {
     /// Continuous), whatever the current layer.
     fn draw_count_area(&mut self, i: usize, ring: &[[f64; 2]]) -> Option<Handle> {
         self.push_undo_snapshot(i, "COUNT");
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         if !doc.layers.contains(AREA_LAYER) {
             let mut layer = document::tables::Layer::new(AREA_LAYER);
             layer.handle = doc.allocate_handle();
@@ -507,7 +507,7 @@ impl OpenCADStudio {
             ["T", handles, ..] => handles
                 .split(',')
                 .filter_map(parse_handle)
-                .filter(|h| self.tabs[i].scene.document.get_entity(*h).is_some())
+                .filter(|h| self.tabs[i].scene.session.document.get_entity(*h).is_some())
                 .collect(),
             _ => Vec::new(),
         };
@@ -521,7 +521,7 @@ impl OpenCADStudio {
         let Some((area, boundary)) = self.resolve_count_area(i, area_tokens) else {
             return;
         };
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let blocks: Vec<&str> = targets
             .iter()
             .filter_map(|h| match doc.get_entity(*h) {
@@ -550,7 +550,7 @@ impl OpenCADStudio {
             _ => Some(CountTarget::Group(targets.clone())),
         };
         // The picked targets do not stay selected.
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         self.refresh_properties();
         if let Some(old) = self.tabs[i].count.take().filter(|o| o.boundary != boundary) {
             self.drop_count_boundary(i, old.boundary);
@@ -562,7 +562,7 @@ impl OpenCADStudio {
             ..CountMode::default()
         };
         if let Some(name) = mode.target_name() {
-            let n = mode.count(&self.tabs[i].scene.document);
+            let n = mode.count(&self.tabs[i].scene.session.document);
             self.command_line
                 .push_output(&crate::tf!("{name} ...... {n}"));
         }
@@ -584,7 +584,7 @@ impl OpenCADStudio {
                 ..
             } if mode.boundary.is_none() => Some(format!("\\AcCount {}", single_json(&[*r]))),
             CountTarget::Block { name, .. } => {
-                let instances = mode.instances(&self.tabs[i].scene.document);
+                let instances = mode.instances(&self.tabs[i].scene.session.document);
                 Some(self.block_field_code(i, name, &mode.key(&instances)))
             }
         }
@@ -600,14 +600,14 @@ impl OpenCADStudio {
 
     /// Place a count field as multi-line text (`Specify start point or [Height/Justify]:`).
     pub(in crate::app) fn start_count_field(&mut self, i: usize, code: String) -> Task<Message> {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let value = crate::entities::field::evaluate(doc, &code, &[], None)
             .unwrap_or_else(|| "####".into());
         let defaults = crate::scene::creation_style::current_text_defaults(doc);
         self.command_line.push_output(&crate::tf!(
-            "MTEXT Current text style:  \"{}\"  Text height:  {:.4}",
+            "MTEXT Current text style:  \"{}\"  Text height:  {}",
             defaults.style_name,
-            defaults.height
+            crate::entities::prompt_values::length(defaults.height)
         ));
         let command = FieldPlaceCommand::new(
             value,
@@ -630,7 +630,7 @@ impl OpenCADStudio {
         if handles.is_empty() {
             return;
         }
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let mut hosts = handles.to_vec();
         for h in handles {
             let record = match doc.get_entity(*h) {
@@ -691,7 +691,7 @@ impl OpenCADStudio {
     /// counted blocks when `names` is empty), sorted by name; the counts are
     /// fields.
     fn place_count_table(&mut self, i: usize, point: [f64; 3], names: Vec<String>) {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let area = self.tabs[i].count.as_ref().and_then(|m| m.area.clone());
         let instances = document::count::block_instances(doc, area.as_deref());
         let mut names: Vec<String> = if names.is_empty() {
@@ -714,36 +714,8 @@ impl OpenCADStudio {
         names.dedup_by_key(|n| n.to_ascii_uppercase());
         // The grid follows the current table style's text: rows as the
         // TABLE command sizes them, columns scaled from the 0.18 default.
-        let style = crate::app::annotation_data::current_table_style(doc);
-        let heights = crate::modules::annotate::table_cmd::row_heights_for(
-            style.as_ref().map(|c| &c.style),
-            ["Header", "Data", "Data"],
-            false,
-            true,
-            names.len(),
-            1,
-        );
-        let data_height = heights.last().copied().unwrap_or(0.36);
-        let k = (data_height / 0.36).max(1e-6);
-        let mut table = document::entities::TableBuilder::new(names.len() + 1, 2)
-            .at(document::types::Vector3::new(point[0], point[1], point[2]))
-            .row_height(data_height)
-            .column_width(3.6 * k)
-            .build();
-        table.set_column_width(1, 1.08 * k);
-        for (row, h) in table.rows.iter_mut().zip(&heights) {
-            row.height = *h;
-        }
-        table.table_style_handle = style.map(|c| c.handle);
-        // As the reference writes it: no title row, data rows centred
-        // (table and cell overrides), header cells without overrides.
-        table.value_flags = 22;
-        table.legacy_style_override = Some(document::entities::table::LegacyTableStyleOverride {
-            flags: 0x10001,
-            title_suppressed: Some(true),
-            row_alignments: vec![5],
-            ..Default::default()
-        });
+        let mut table =
+            crate::app::annotation_data::styled_grid_table(doc, point, names.len(), &[3.6, 1.08]);
         table.set_cell_text(0, 0, "Item");
         table.set_cell_text(0, 1, "Count");
         for (r, name) in names.iter().enumerate() {
@@ -756,22 +728,7 @@ impl OpenCADStudio {
                 cell.cell_type = document::entities::table::CellType::Text;
             }
         }
-        for (r, row) in table.rows.iter_mut().enumerate() {
-            for cell in &mut row.cells {
-                if let Some(content) = cell.contents.first_mut().filter(|c| c.value.flags != 1) {
-                    content.value.flags = 6;
-                }
-                if r == 0 {
-                    cell.flag = 0x40000;
-                } else {
-                    cell.flag = 0x40001;
-                    let mut style = document::entities::CellStyle::new();
-                    style.override_flags = 0x01;
-                    style.alignment = 5;
-                    cell.style = Some(style);
-                }
-            }
-        }
+        crate::app::annotation_data::finish_grid_cells(&mut table);
         let codes: Vec<String> = names
             .iter()
             .map(|n| self.block_field_code(i, n, &CountKey::default()))
@@ -782,7 +739,7 @@ impl OpenCADStudio {
         };
         // The table's graphics block holds one MTEXT per cell; each count
         // cell's MTEXT owns its field, which the cell refers to.
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         let fields = codes
             .iter()
             .enumerate()
@@ -806,7 +763,7 @@ impl OpenCADStudio {
 
     /// Zoom to a counted object (← / →, an error of the report).
     fn zoom_to_insert(&mut self, i: usize, h: Handle) {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let Some(entity) = doc.get_entity(h) else {
             return;
         };
@@ -826,7 +783,7 @@ impl OpenCADStudio {
 
     fn open_count_target(&mut self, i: usize, name: String, key: CountKey) {
         let mut mode = self.tabs[i].count.take().unwrap_or_default();
-        let instances = mode.instances(&self.tabs[i].scene.document);
+        let instances = mode.instances(&self.tabs[i].scene.session.document);
         let reference = instances
             .iter()
             .find(|inst| {
@@ -861,7 +818,7 @@ impl OpenCADStudio {
             }) => {
                 if let Some(b) = boundary {
                     if let Some(ring) =
-                        document::count::boundary_polygon(&self.tabs[i].scene.document, b)
+                        document::count::boundary_polygon(&self.tabs[i].scene.session.document, b)
                     {
                         let mut mode = self.tabs[i].count.take().unwrap_or_default();
                         if mode.boundary.map(|(h, _)| h) != Some(b) {
@@ -893,17 +850,17 @@ impl OpenCADStudio {
             return Task::none();
         }
         match m {
-            CountMsg::Search(s) => self.count_palette.search = s,
+            CountMsg::Search(s) => self.palettes.count_palette.search = s,
             CountMsg::Sort(by_count) => {
-                if self.count_palette.by_count == by_count {
-                    self.count_palette.descending = !self.count_palette.descending;
+                if self.palettes.count_palette.by_count == by_count {
+                    self.palettes.count_palette.descending = !self.palettes.count_palette.descending;
                 } else {
-                    self.count_palette.by_count = by_count;
-                    self.count_palette.descending = false;
+                    self.palettes.count_palette.by_count = by_count;
+                    self.palettes.count_palette.descending = false;
                 }
             }
             CountMsg::Open(name, key) | CountMsg::Menu(name, key, RowAction::Review) => {
-                if self.count_palette.table.is_none() {
+                if self.palettes.count_palette.table.is_none() {
                     self.open_count_target(i, name, key);
                 }
             }
@@ -913,7 +870,7 @@ impl OpenCADStudio {
             }
             CountMsg::Menu(name, _, RowAction::Expand(k)) => {
                 let upper = name.to_ascii_uppercase();
-                let list = &mut self.count_palette.expanded;
+                let list = &mut self.palettes.count_palette.expanded;
                 match list.iter_mut().find(|(n, _)| *n == upper) {
                     Some((_, e)) => e[k] = !e[k],
                     None => {
@@ -923,9 +880,9 @@ impl OpenCADStudio {
                     }
                 }
             }
-            CountMsg::CreateTable => self.count_palette.table = Some(Vec::new()),
+            CountMsg::CreateTable => self.palettes.count_palette.table = Some(Vec::new()),
             CountMsg::TableCheck(name, on) => {
-                if let Some(checked) = self.count_palette.table.as_mut() {
+                if let Some(checked) = self.palettes.count_palette.table.as_mut() {
                     let upper = name.to_ascii_uppercase();
                     checked.retain(|n| *n != upper);
                     if on {
@@ -937,21 +894,21 @@ impl OpenCADStudio {
                 let names: Vec<String> = if on {
                     let area = self.tabs[i].count.as_ref().and_then(|m| m.area.clone());
                     let instances = document::count::block_instances(
-                        &self.tabs[i].scene.document,
+                        &self.tabs[i].scene.session.document,
                         area.as_deref(),
                     );
-                    crate::ui::window::count_palette::rows(&instances, &self.count_palette)
+                    crate::ui::window::count_palette::rows(&instances, &self.palettes.count_palette)
                         .into_iter()
                         .map(|r| r.name.to_ascii_uppercase())
                         .collect()
                 } else {
                     Vec::new()
                 };
-                self.count_palette.table = Some(names);
+                self.palettes.count_palette.table = Some(names);
             }
-            CountMsg::TableCancel => self.count_palette.table = None,
+            CountMsg::TableCancel => self.palettes.count_palette.table = None,
             CountMsg::TableInsert => {
-                let names = self.count_palette.table.take().unwrap_or_default();
+                let names = self.palettes.count_palette.table.take().unwrap_or_default();
                 if names.is_empty() {
                     return Task::none();
                 }
@@ -969,17 +926,17 @@ impl OpenCADStudio {
                 self.apply_count_display(i);
             }
             CountMsg::ToggleDetails => {
-                self.count_palette.details_closed = !self.count_palette.details_closed
+                self.palettes.count_palette.details_closed = !self.palettes.count_palette.details_closed
             }
             CountMsg::ToggleErrors => {
-                self.count_palette.errors_closed = !self.count_palette.errors_closed
+                self.palettes.count_palette.errors_closed = !self.palettes.count_palette.errors_closed
             }
             CountMsg::ShowError(h) => self.zoom_to_insert(i, h),
             CountMsg::Prev | CountMsg::Next => {
                 let Some(mode) = self.tabs[i].count.as_ref() else {
                     return Task::none();
                 };
-                let result = mode.result(&self.tabs[i].scene.document);
+                let result = mode.result(&self.tabs[i].scene.session.document);
                 let n = result.counted.len();
                 if n == 0 {
                     return Task::none();
@@ -998,7 +955,7 @@ impl OpenCADStudio {
             }
             CountMsg::Area => return self.dispatch_command("COUNTAREA"),
             CountMsg::Select => {
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 let command = CountCommand::with_area(if self.tabs[i].count.is_some() {
                     "K"
                 } else {
@@ -1007,7 +964,7 @@ impl OpenCADStudio {
                 return self.start_count_command(i, Box::new(command));
             }
             CountMsg::Field => return self.dispatch_command("COUNTFIELD"),
-            CountMsg::InvalidAlways(v) => self.count_palette.invalid_always = v,
+            CountMsg::InvalidAlways(v) => self.palettes.count_palette.invalid_always = v,
             CountMsg::InvalidUndo => {
                 self.close_invalid_area(1);
                 self.count_invalid_undo(i);
@@ -1053,7 +1010,7 @@ mod count_table_tests {
     fn count_table(app: &OpenCADStudio, i: usize) -> document::entities::Table {
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|e| match e {
                 EntityType::Table(t) => Some((**t).clone()),
@@ -1074,10 +1031,10 @@ mod count_table_tests {
         app.snapper.snap_enabled = false;
         app.snapper.grid_snap_on = false;
         app.snapper.otrack_enabled = false;
-        app.ortho_mode = false;
-        app.polar_mode = false;
+        app.drafting_settings.ortho_mode = false;
+        app.prefs.polar = false;
         app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
-        let doc = &mut app.tabs[i].scene.document;
+        let doc = &mut app.tabs[i].scene.session.document;
         let style_handle = doc.allocate_handle();
         doc.header.current_table_style_name = "Standard".into();
         let mut style = TableStyle::standard();
@@ -1087,7 +1044,7 @@ mod count_table_tests {
         style.data_row_style.text_height = 2.5;
         style.vertical_margin = 1.0;
         doc.objects
-            .insert(style_handle, ObjectType::TableStyle(style));
+            .insert(style_handle, ObjectType::TableStyle(Box::new(style)));
         app.place_count_table(i, [100.0, 0.0, 0.0], Vec::new());
         let table = count_table(&app, i);
         let handle = table.common.handle;
@@ -1099,7 +1056,7 @@ mod count_table_tests {
             .world;
         let cursor = app.tabs[i]
             .scene
-            .camera
+            .view_state.camera
             .borrow()
             .project(
                 origin + glam::DVec3::new(10.0, 0.0, 0.0),
@@ -1113,7 +1070,7 @@ mod count_table_tests {
         // The faded drag-start picture: one box per cell text.
         let boxes: Vec<[f32; 4]> = app.tabs[i]
             .scene
-            .preview_wires
+            .previews.preview_wires
             .iter()
             .filter(|w| w.color[3] < 1.0 && !w.text_verts.is_empty())
             .map(|w| {
@@ -1147,7 +1104,7 @@ mod count_table_tests {
     fn count_table_grid_fits_the_current_table_style_text() {
         use document::objects::{ObjectType, TableStyle};
         let (mut app, i) = app();
-        let doc = &mut app.tabs[i].scene.document;
+        let doc = &mut app.tabs[i].scene.session.document;
         let handle = doc.allocate_handle();
         doc.header.current_table_style_name = "Metric".into();
         let mut style = TableStyle::standard();
@@ -1157,11 +1114,11 @@ mod count_table_tests {
         style.header_row_style.text_height = 2.5;
         style.data_row_style.text_height = 2.5;
         style.vertical_margin = 1.0;
-        doc.objects.insert(handle, ObjectType::TableStyle(style));
+        doc.objects.insert(handle, ObjectType::TableStyle(Box::new(style)));
         app.place_count_table(i, [100.0, 0.0, 0.0], Vec::new());
         let table = count_table(&app, i);
         assert_eq!(table.table_style_handle, Some(handle), "current table style");
-        let text = crate::entities::table::data_text_height(&table, &app.tabs[i].scene.document);
+        let text = crate::entities::table::data_text_height(&table, &app.tabs[i].scene.session.document);
         assert!((text - 2.5).abs() < 1e-9, "drawn with the style's text: {text}");
         for row in &table.rows {
             assert!(row.height >= 2.5 * 4.0 / 3.0 + 2.0, "row {} too low", row.height);
@@ -1170,4 +1127,41 @@ mod count_table_tests {
         assert!(table.columns[0].width >= 20.0 * 2.5 - 1e-9, "{}", table.columns[0].width);
         assert!(table.columns[1].width >= 6.0 * 2.5 - 1e-9, "{}", table.columns[1].width);
     }
+
+    /// The count field's settings line gives the text height in LUNITS.
+    #[test]
+    fn count_field_text_height_follows_lunits() {
+        use crate::entities::common::{set_unit_context, unit_context, UnitContext};
+        let (mut app, i) = app();
+        let saved = unit_context();
+        set_unit_context(UnitContext {
+            lunits: 4,
+            luprec: 2,
+            ..saved
+        });
+        let height = crate::entities::prompt_values::length(
+            crate::scene::creation_style::current_text_defaults(
+                &app.tabs[i].scene.session.document,
+            )
+            .height,
+        );
+        let before = app.command_line.history.len();
+        let _ = app.start_count_field(i, "\\AcCount {}".into());
+        set_unit_context(saved);
+        assert!(height.ends_with('"'), "{height}");
+        let shown: Vec<_> = app.command_line.history[before..]
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        let expected = format!("Text height:  {height}");
+        assert!(
+            shown.iter().any(|text| text.ends_with(&expected)),
+            "{shown:?}"
+        );
+    }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 350,
+    dispatch: |app, cmd, i| app.dispatch_count(cmd, i),
+});

@@ -1,4 +1,22 @@
+#[cfg(test)]
+use crate::command::SelectionGathering;
 use super::*;
+use crate::ui::window::alias_editor::AliasMsg;
+use crate::ui::window::options::OptionsMsg;
+use crate::ui::ribbon::RibbonMsg;
+use crate::ui::window::layout_manager::LayoutManagerMsg;
+use crate::ui::window::named_parameters::NamedParametersMsg;
+use crate::ui::messages::PluginMsg;
+use crate::ui::messages::UpdateMsg;
+use crate::ui::window::about::AboutMsg;
+use crate::ui::messages::ShortcutsPanelMsg;
+use crate::ui::messages::SpaceMsg;
+use crate::ui::messages::RenderMenuMsg;
+use crate::ui::messages::ModalKind;
+
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["USERI", "USERR"]));
 
 const WIKI_URL: &str = "https://github.com/HakanSeven12/OpenCADStudio/wiki";
 
@@ -14,7 +32,7 @@ fn help_url(topic: Option<&str>) -> String {
     if crate::modules::registry::is_system_variable(topic) {
         return format!("{WIKI_URL}/{}-System-Variable", topic.to_ascii_uppercase());
     }
-    let names = crate::command::all_registered_command_names();
+    let names = crate::app::commands::command_names();
     let registered = |name: &str| names.iter().any(|known| known.eq_ignore_ascii_case(name));
     let bare = topic.trim_start_matches(['-', '\'', '_']);
     let base = [bare.split('_').next().unwrap_or(bare), bare]
@@ -55,7 +73,7 @@ impl OpenCADStudio {
         crate::app::update::background_task(
             "CUIIMPORT",
             move || reader(&worker_path),
-            move |rows| Message::ShortcutsFileRead(path, rows),
+            move |rows| Message::ShortcutsPanel(ShortcutsPanelMsg::ShortcutsFileRead(path, rows)),
         )
     }
 
@@ -69,8 +87,8 @@ impl OpenCADStudio {
         match rows {
             Ok(rows) => {
                 let n = rows.len();
-                self.shortcut_bindings.extend(rows);
-                crate::app::shortcuts::sync_space_dispatch_flag(&self.shortcut_bindings);
+                self.shortcut_editor.shortcut_bindings.extend(rows);
+                crate::app::shortcuts::sync_space_dispatch_flag(&self.shortcut_editor.shortcut_bindings);
                 self.persist_settings_if_changed();
                 self.command_line.push_output(
                     crate::tf!("CUIIMPORT: loaded {n} shortcut(s) from \"{path}\".").as_ref(),
@@ -110,15 +128,15 @@ mod cuiimport_read_tests {
         let path = std::env::temp_dir().join(format!("ocs-cuiimport-{}.txt", std::process::id()));
         std::fs::write(&path, "# shortcuts\nCTRL+ALT+K LINE\n").expect("write the shortcuts");
         let shown = path.display().to_string();
-        let before = app.shortcut_bindings.len();
+        let before = app.shortcut_editor.shortcut_bindings.len();
         let task = app.dispatch_command(&format!("CUIIMPORT {shown}"));
         assert_eq!(
-            app.shortcut_bindings.len(),
+            app.shortcut_editor.shortcut_bindings.len(),
             before,
             "nothing during the read"
         );
         app.drive_headless_task(task).expect("the read task");
-        assert_eq!(app.shortcut_bindings.len(), before + 1);
+        assert_eq!(app.shortcut_editor.shortcut_bindings.len(), before + 1);
         assert!(app.command_line.history_plain_text().contains(&format!(
             "CUIIMPORT: loaded 1 shortcut(s) from \"{shown}\"."
         )));
@@ -142,14 +160,14 @@ mod cuiimport_read_tests {
     #[test]
     fn a_reader_panic_is_an_error() {
         let mut app = new_app();
-        let before = app.shortcut_bindings.clone();
+        let before = app.shortcut_editor.shortcut_bindings.clone();
         let task = app.import_shortcuts_file_with("panics.txt", |_| panic!("a reader bug"));
         app.drive_headless_task(task).expect("the read task");
         assert_eq!(
             app.command_line.last_error.as_deref(),
             Some("CUIIMPORT failed: a reader bug")
         );
-        assert_eq!(app.shortcut_bindings, before);
+        assert_eq!(app.shortcut_editor.shortcut_bindings, before);
     }
 }
 
@@ -239,1692 +257,6 @@ fn ensure_draw_order_table(
 }
 
 impl OpenCADStudio {
-    pub(crate) fn dispatch_view(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
-        match cmd {
-            "WEBVERSION" => {
-                self.command_line
-                    .push_info(crate::t!("Opening OCS Web...").as_ref());
-                return Some(crate::sys::open_url(
-                    crate::io::update_check::WEB_PAGE,
-                    self.main_window,
-                ));
-            }
-
-            // HELP opens the wiki; inside a command ('HELP or F1, which run
-            // transparently) it opens that command's page, and `HELP <name>`
-            // opens the page of a command or alias, or searches the wiki.
-            cmd if cmd == "HELP" || cmd.starts_with("HELP ") => {
-                let topic = match cmd.strip_prefix("HELP").map(str::trim) {
-                    Some(name) if !name.is_empty() => {
-                        let name = name.to_ascii_uppercase();
-                        Some(self.resolve_alias(&name).unwrap_or(name))
-                    }
-                    _ => self.tabs[i]
-                        .active_cmd
-                        .as_ref()
-                        .map(|command| command.name().to_string()),
-                };
-                let url = help_url(topic.as_deref());
-                self.command_line
-                    .push_info(crate::tf!("Opening help: {}", url).as_ref());
-                return Some(crate::sys::open_url(&url, self.main_window));
-            }
-
-            // ── DWGPROPS — Drawing Properties dialog ─────────────────────
-            "DWGPROPS" | "DWGPROP" => {
-                self.open_drawing_properties();
-            }
-            "GEOGRAPHICLOCATION" => {
-                self.open_geographic_location();
-            }
-
-            // Edit a USERI1..USERI5 / USERR1..USERR5 slot. Lets the user
-            // store drawing-scoped scalars (and save them through round-trip)
-            // even though we don't have a LISP / DIESEL runtime yet.
-            //   USERI 1 42        → header.user_int1 = 42
-            //   USERR 3 1.5e-3    → header.user_real3 = 0.0015
-            "USERI" | "USERR" => {
-                use crate::command::UserRegCommand;
-                let name = if cmd == "USERR" { "USERR" } else { "USERI" };
-                let c = UserRegCommand::new(name);
-                self.command_line.push_info(&c.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(c));
-            }
-            cmd if cmd.starts_with("USERI ") || cmd.starts_with("USERR ") => {
-                let is_real = cmd.starts_with("USERR");
-                let rest = if is_real {
-                    cmd.trim_start_matches("USERR").trim()
-                } else {
-                    cmd.trim_start_matches("USERI").trim()
-                };
-                let parts: Vec<&str> = rest.splitn(2, ' ').collect();
-                let slot: Option<usize> = parts.first().and_then(|s| s.parse().ok());
-                let value = parts.get(1).copied().unwrap_or("").trim();
-                let i = self.active_tab;
-                let h = &mut self.tabs[i].scene.document.header;
-                match (slot, value, is_real) {
-                    (Some(n @ 1..=5), v, true) => {
-                        if let Ok(val) = v.parse::<f64>() {
-                            match n {
-                                1 => h.user_real1 = val,
-                                2 => h.user_real2 = val,
-                                3 => h.user_real3 = val,
-                                4 => h.user_real4 = val,
-                                _ => h.user_real5 = val,
-                            }
-                            self.tabs[i].dirty = true;
-                            self.command_line
-                                .push_output(crate::tf!("USERR{n} = {val}").as_ref());
-                        } else {
-                            self.command_line
-                                .push_info(crate::t!("Usage: USERR <1-5> <real>").as_ref());
-                        }
-                    }
-                    (Some(n @ 1..=5), v, false) => {
-                        if let Ok(val) = v.parse::<i16>() {
-                            match n {
-                                1 => h.user_int1 = val,
-                                2 => h.user_int2 = val,
-                                3 => h.user_int3 = val,
-                                4 => h.user_int4 = val,
-                                _ => h.user_int5 = val,
-                            }
-                            self.tabs[i].dirty = true;
-                            self.command_line
-                                .push_output(crate::tf!("USERI{n} = {val}").as_ref());
-                        } else {
-                            self.command_line
-                                .push_info(crate::t!("Usage: USERI <1-5> <integer>").as_ref());
-                        }
-                    }
-                    _ => self.command_line.push_info(
-                        crate::t!("Usage: USERI <1-5> <int> | USERR <1-5> <real>").as_ref(),
-                    ),
-                }
-            }
-
-            "REPORT" => {
-                // Pre-fill the GitHub issue body with version + platform so
-                // reports arrive with the basics already filled in. The rule
-                // is `***`: text typed right above a `---` line turns into a
-                // Markdown heading.
-                let body = format!(
-                    "<!-- Describe the issue and the steps to reproduce it. -->\n\n\n\
-                     ***\n- Open CAD Studio: v{}\n- Revision: {} ({}, {})\n- Platform: {}\n",
-                    env!("OCS_FULL_VERSION"),
-                    env!("OCS_GIT_REV"),
-                    env!("OCS_COMMIT_DATE"),
-                    env!("OCS_BUILD_PROFILE"),
-                    crate::sys::platform_info(),
-                );
-                let url = format!(
-                    "https://github.com/HakanSeven12/OpenCADStudio/issues/new?body={}",
-                    crate::sys::percent_encode(&body)
-                );
-                self.command_line
-                    .push_info(crate::t!("Opening feedback page...").as_ref());
-                return Some(crate::sys::open_url(&url, self.main_window));
-            }
-
-            "ABOUT" => {
-                return Some(Task::done(Message::AboutOpen));
-            }
-
-            // The user's own commands from the right-click menu, at the
-            // cursor: bound to a key, a menu without leaving the drawing.
-            "POPMENU" => {
-                let i = self.active_tab;
-                let at = self.tabs[i].scene.selection.borrow().input.last_move_pos;
-                let Some(at) = at.filter(|_| !self.context_menu_custom.custom.is_empty()) else {
-                    self.command_line.push_info(
-                        crate::t!("POPMENU  Add commands to the right-click menu with its Customize row first.")
-                            .as_ref(),
-                    );
-                    return Some(Task::none());
-                };
-                {
-                    let mut sel = self.tabs[i].scene.selection.borrow_mut();
-                    sel.menu.open(at);
-                    sel.menu.user = true;
-                }
-                self.menu_bar_popup = None;
-                self.context_menu_editing = None;
-                return Some(self.unfocus_widgets());
-            }
-
-            // The check the program makes at start, on request: the notice
-            // when a newer release is out, a line saying so when not.
-            "CHECKFORUPDATES" => {
-                if cfg!(target_arch = "wasm32") {
-                    self.command_line
-                        .push_output(&crate::tr!("view", "web-always-latest"));
-                    return Some(Task::none());
-                }
-                self.command_line
-                    .push_info(&crate::tr!("view", "checking-for-updates"));
-                return Some(Task::perform(
-                    crate::io::update_check::check_for_update(),
-                    Message::UpdateCheckManual,
-                ));
-            }
-
-            "PLUGINS" | "PLUGINMANAGER" | "APPLOAD" => {
-                return Some(Task::done(Message::PluginManagerOpen));
-            }
-
-            "CHANGELOG" => {
-                self.command_line
-                    .push_info(crate::t!("Opening release notes...").as_ref());
-                return Some(crate::sys::open_url(
-                    crate::io::update_check::RELEASES_PAGE,
-                    self.main_window,
-                ));
-            }
-
-            // ── ALIASEDIT — command-alias editor ───────────────────────────
-            // Opens the command-alias table editor (ocad.pgp). Keyboard
-            // key-bindings are edited separately via CUI (below).
-            "ALIASEDIT" => {
-                return Some(Task::done(Message::AliasEditorOpen));
-            }
-
-            // ── CUI — keyboard shortcut / key-binding editor ───────────────
-            "CUI" => {
-                return Some(Task::done(Message::RibbonCustomizeOpen));
-            }
-
-            // ── OPTIONS / OP — the preferences dialog ──────────────────────
-            // Both names were registered for autocomplete but never dispatched,
-            // so typing either one answered "Unknown command" and the dialog
-            // could only be reached from the button on the start page.
-            "OPTIONS" | "OP" => {
-                return Some(Task::done(Message::OptionsOpen));
-            }
-
-            "PARAMETERS" => {
-                // Inside a block edit session the command names the definition's
-                // parameters, which the docked manager lists and edits; the global
-                // formula modal is what is left when no definition is open.
-                if self.tabs[self.active_tab]
-                    .active_block_edit_session()
-                    .is_some()
-                {
-                    let id = crate::ui::dock::PanelId::ParametersManager;
-                    let open = !self.dock_panel_visible(id);
-                    return Some(self.dock_set_open(id, open));
-                }
-                return Some(Task::done(Message::NamedParametersOpen));
-            }
-            "PARAMETERSCLOSE" => {
-                if self.tabs[self.active_tab]
-                    .active_block_edit_session()
-                    .is_some()
-                    && self.show_parameters_manager
-                {
-                    return Some(
-                        self.dock_set_open(crate::ui::dock::PanelId::ParametersManager, false),
-                    );
-                }
-                if self.focus_dialog(crate::app::ModalKind::NamedParameters) {
-                    self.active_modal = None;
-                    self.named_parameter_editor_rows.clear();
-                    self.reset_modal_geometry();
-                }
-                return Some(Task::none());
-            }
-
-            // CUIEXPORT <path> — write the keyboard-shortcut customizations
-            // (the drawing-independent CUI data) to a plain "KEY COMMAND" file.
-            "CUIEXPORT" => {
-                use crate::command::ValuePromptCommand;
-                let c =
-                    ValuePromptCommand::new("CUIEXPORT", "CUIEXPORT  file to save shortcuts to:");
-                self.command_line.push_info(&c.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(c));
-            }
-            cmd if cmd.starts_with("CUIEXPORT ") => {
-                let path = cmd.trim_start_matches("CUIEXPORT").trim();
-                if path.is_empty() {
-                    self.command_line.push_info(
-                        crate::t!(
-                            "Usage: CUIEXPORT <path> — save the keyboard shortcuts to a file."
-                        )
-                        .as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-                let mut keys: Vec<(&String, &String)> = self.shortcut_bindings.iter().collect();
-                keys.sort_by(|a, b| a.0.cmp(b.0));
-                let text: String = keys.iter().map(|(k, v)| format!("{k} {v}\n")).collect();
-                let count = self.shortcut_bindings.len();
-                match std::fs::write(path, text) {
-                    Ok(()) => self.command_line.push_output(
-                        crate::tf!("CUIEXPORT: wrote {count} shortcut(s) to \"{path}\".").as_ref(),
-                    ),
-                    Err(e) => self
-                        .command_line
-                        .push_error(crate::tf!("CUIEXPORT: cannot write \"{path}\": {e}").as_ref()),
-                }
-            }
-
-            // CUIIMPORT / CUILOAD <path> — load shortcut customizations from a
-            // "KEY COMMAND" file (lines starting with # are ignored).
-            "CUIIMPORT" | "CUILOAD" => {
-                use crate::command::ValuePromptCommand;
-                let c = ValuePromptCommand::new("CUIIMPORT", "CUIIMPORT  shortcuts file to load:");
-                self.command_line.push_info(&c.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(c));
-            }
-            cmd if cmd.starts_with("CUIIMPORT ") || cmd.starts_with("CUILOAD ") => {
-                let path = cmd
-                    .trim_start_matches("CUIIMPORT")
-                    .trim_start_matches("CUILOAD")
-                    .trim();
-                if path.is_empty() {
-                    self.command_line.push_info(
-                        crate::t!("Usage: CUIIMPORT <path> — load keyboard shortcuts from a file.")
-                            .as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-                return Some(self.import_shortcuts_file(path));
-            }
-
-            // ── Keyboard Shortcuts panel ──────────────────────────────────
-            cmd if cmd == "SHORTCUTS" || cmd.starts_with("SHORTCUTS ") => {
-                let raw_rest = cmd.trim_start_matches("SHORTCUTS").trim();
-                let parts: Vec<&str> = raw_rest.splitn(3, ' ').collect();
-                let sub = parts.first().map(|s| s.to_uppercase()).unwrap_or_default();
-                match sub.as_str() {
-                    "" | "LIST" | "?" => {
-                        return Some(Task::done(Message::ShortcutsPanelOpen));
-                    }
-                    "SET" | "S" => {
-                        // SHORTCUTS SET <key> <command>
-                        // e.g. SHORTCUTS SET CTRL+D DIST
-                        let key = parts.get(1).map(|s| s.to_uppercase()).unwrap_or_default();
-                        let cmd_str = parts.get(2).map(|s| s.to_uppercase()).unwrap_or_default();
-                        if key.is_empty() || cmd_str.is_empty() {
-                            self.command_line.push_error(crate::t!("Usage: SHORTCUTS SET <key> <command>  e.g. SHORTCUTS SET CTRL+D DIST").as_ref());
-                        } else {
-                            let key = crate::app::shortcuts::normalize_key(&key);
-                            if key.is_empty() {
-                                self.command_line.push_error(crate::t!("Usage: SHORTCUTS SET <key> <command>  e.g. SHORTCUTS SET CTRL+D DIST").as_ref());
-                            } else {
-                                self.shortcut_bindings.insert(key.clone(), cmd_str.clone());
-                                crate::app::shortcuts::sync_space_dispatch_flag(
-                                    &self.shortcut_bindings,
-                                );
-                                self.persist_settings_if_changed();
-                                self.command_line.push_output(
-                                    crate::tf!("Shortcut set: {key} → {cmd_str}").as_ref(),
-                                );
-                            }
-                        }
-                    }
-                    "CLEAR" | "DELETE" | "REMOVE" => {
-                        let key = parts.get(1).map(|s| s.to_uppercase()).unwrap_or_default();
-                        if key.is_empty() {
-                            self.command_line
-                                .push_error(crate::t!("Usage: SHORTCUTS CLEAR <key>").as_ref());
-                        } else if self
-                            .shortcut_bindings
-                            .remove(&crate::app::shortcuts::normalize_key(&key))
-                            .is_some()
-                        {
-                            crate::app::shortcuts::sync_space_dispatch_flag(
-                                &self.shortcut_bindings,
-                            );
-                            self.persist_settings_if_changed();
-                            self.command_line
-                                .push_output(crate::tf!("Shortcut '{key}' removed.").as_ref());
-                        } else {
-                            self.command_line
-                                .push_error(crate::tf!("Shortcut '{key}' not found.").as_ref());
-                        }
-                    }
-                    _ => {
-                        self.command_line.push_info(
-                            crate::t!("Usage: SHORTCUTS LIST | SET <key> <cmd> | CLEAR <key>")
-                                .as_ref(),
-                        );
-                    }
-                }
-            }
-
-            // ── Color Scheme / Theme selector ─────────────────────────────
-            cmd if cmd.eq_ignore_ascii_case("COLORSCHEME") => {
-                use crate::command::ValuePromptCommand;
-                let c = ValuePromptCommand::new(
-                    "COLORSCHEME",
-                    "COLORSCHEME  Enter theme name (or ? to list):",
-                );
-                self.command_line.push_output(&crate::tf!(
-                    "Available themes: {}",
-                    "DARK LIGHT DRACULA NORD SOLARIZED_LIGHT SOLARIZED_DARK \
-                     GRUVBOX_LIGHT GRUVBOX_DARK TOKYONIGHT TOKYONIGHTSTORM TOKYONIGHTLIGHT \
-                     KANAGAWAWAVE KANAGAWADRAGON KANAGAWALOTUS MOONFLY NIGHTFLY OXOCARBON FERRA \
-                     SYSTEM (follows the OS or browser color scheme)",
-                ));
-                self.command_line.push_info(&crate::tf!(
-                    "Current color scheme: <{}>",
-                    self.ui_theme.name
-                ));
-                self.command_line.push_info(&c.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(c));
-                return Some(Task::none());
-            }
-            cmd if cmd.to_ascii_uppercase().starts_with("COLORSCHEME ") => {
-                let sub = cmd.split_once(' ').map(|(_, r)| r.trim()).unwrap_or("");
-                let upper_sub = sub.to_ascii_uppercase();
-                if upper_sub.is_empty() {
-                    self.command_line.push_output(&crate::tf!(
-                        "Current color scheme: <{}>",
-                        self.ui_theme.name
-                    ));
-                    return Some(Task::none());
-                }
-                if upper_sub == "LIST" || upper_sub == "?" {
-                    self.command_line.push_output(&crate::tf!("Available themes: {}",
-                        "DARK LIGHT DRACULA NORD SOLARIZED_LIGHT SOLARIZED_DARK \
-                         GRUVBOX_LIGHT GRUVBOX_DARK TOKYONIGHT TOKYONIGHTSTORM TOKYONIGHTLIGHT \
-                         KANAGAWAWAVE KANAGAWADRAGON KANAGAWALOTUS MOONFLY NIGHTFLY OXOCARBON FERRA \
-                         FUSION_BLACK FUSION_WHITE STUDIO_DARK \
-                         SYSTEM (follows the OS or browser color scheme)",
-                    ));
-                    return Some(Task::none());
-                }
-                if sub == "0" || sub == "1" {
-                    self.command_line.push_error(
-                        crate::t!("COLORSCHEME: 0 and 1 are COLORTHEME options. Enter a theme name (e.g. DARK, LIGHT, DRACULA) or use COLORTHEME.").as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-                // SYSTEM keeps its own name in the saved config and resolves
-                // to a concrete Light/Dark theme at run time — the browser's
-                // prefers-color-scheme on the web, the Windows personalization
-                // setting natively. Re-running the command re-resolves; there
-                // is no live preference listener.
-                if upper_sub == "SYSTEM" {
-                    if self.ui_theme.name == "Custom" {
-                        self.saved_custom_palette = Some(self.ui_theme.palette);
-                    }
-                    let resolved = crate::app::config::resolve_system_theme();
-                    let name = resolved.to_string();
-                    self.ui_theme.name = "System".to_string();
-                    self.ui_theme.palette =
-                        crate::app::config::UiThemePalette::from_iced(resolved.seed());
-                    self.theme_color_inputs = self.ui_theme.palette.hex_values();
-                    self.active_theme = resolved;
-                    self.sync_model_space_theme(true);
-                    self.persist_settings_if_changed();
-                    self.command_line.push_output(
-                        crate::tf!("Color scheme set to 'System' (currently {name}).").as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-                let theme = crate::app::config::parse_theme_name(sub);
-                if let Some(t) = theme {
-                    if self.ui_theme.name == "Custom" {
-                        self.saved_custom_palette = Some(self.ui_theme.palette);
-                    }
-                    let name = t.to_string();
-                    self.ui_theme.name = t.to_string();
-                    self.ui_theme.palette = crate::app::config::UiThemePalette::from_iced(t.seed());
-                    self.theme_color_inputs = self.ui_theme.palette.hex_values();
-                    self.active_theme = t.clone();
-                    self.sync_model_space_theme(true);
-                    self.persist_settings_if_changed();
-                    self.command_line
-                        .push_output(crate::tf!("Color scheme set to '{name}'.").as_ref());
-                    return Some(Task::none());
-                } else {
-                    self.command_line.push_error(
-                        crate::tf!(
-                            "COLORSCHEME: unknown theme '{}'. Type COLORSCHEME LIST for options.",
-                            sub
-                        )
-                        .as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-            }
-
-            // ── Layout Manager GUI ─────────────────────────────────────────
-            "LAYOUTMANAGER" | "LAYOUTPANEL" => {
-                return Some(Task::done(Message::LayoutManagerOpen));
-            }
-
-            // ── Layout / viewport ──────────────────────────────────────────
-            "MVIEW" => {
-                if self.tabs[i].scene.current_layout == "Model" {
-                    self.command_line.push_error(
-                        crate::t!("MVIEW: switch to a paper space layout first.").as_ref(),
-                    );
-                } else {
-                    use crate::modules::layout::mview::MviewCommand;
-                    let scene = &self.tabs[i].scene;
-                    let layout = scene.current_layout.clone();
-                    let paper_bounds = scene
-                        .printable_area_limits()
-                        .or_else(|| scene.paper_limits())
-                        .unwrap_or(((0.0, 0.0), (297.0, 210.0)));
-                    let views = scene.document.views.iter().cloned().collect();
-                    let new_cmd = MviewCommand::new(layout, paper_bounds, views);
-                    self.command_line.push_info(&new_cmd.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
-                }
-            }
-
-            // ── VPSCALE / VPLOCK — per-viewport plot scale and lock ──────
-            // A layout viewport is the only place a repeatable plot scale can
-            // live, so both commands refuse to run in model space.
-            "VPSCALE" | "-VPSCALE" => {
-                if self.tabs[i].scene.current_layout == "Model" {
-                    self.command_line
-                        .push_error(crate::t!("VPSCALE: switch to a paper layout first.").as_ref());
-                } else {
-                    use crate::command::ValuePromptCommand;
-                    let c = ValuePromptCommand::new(
-                        "VPSCALE",
-                        "VPSCALE  Enter scale (1:50, 0.02 or ? to list) <current>:",
-                    );
-                    self.command_line.push_info(&c.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(c));
-                }
-            }
-            cmd if cmd.starts_with("VPSCALE ") => {
-                let value = cmd
-                    .strip_prefix("VPSCALE")
-                    .map(|rest| rest.trim().to_string())
-                    .unwrap_or_default();
-                let scene = &self.tabs[i].scene;
-                if scene.current_layout == "Model" {
-                    self.command_line
-                        .push_error(crate::t!("VPSCALE: switch to a paper layout first.").as_ref());
-                } else {
-                    let target = scene
-                        .selected
-                        .iter()
-                        .copied()
-                        .find(|handle| {
-                            matches!(
-                                scene.document.get_entity(*handle),
-                                Some(document::EntityType::Viewport(vp)) if vp.id > 1
-                            )
-                        })
-                        .or_else(|| scene.layout_viewport_handles().into_iter().next());
-                    let Some(target) = target else {
-                        self.command_line.push_error(
-                            crate::t!("VPSCALE: no layout viewport to scale.").as_ref(),
-                        );
-                        return Some(Task::none());
-                    };
-                    if value.is_empty() || value == "?" {
-                        let report = describe_viewport_scale(&self.tabs[i].scene, target);
-                        self.command_line.push_output(&report);
-                        return Some(Task::none());
-                    }
-                    // A named scale in the drawing's own list wins; otherwise
-                    // accept a ratio (1:40), a sheet scale like the standard
-                    // ones, or a bare paper/model factor. Either goes through
-                    // the same path ZOOM nXP uses.
-                    // The picker exposes effective viewport factors, whereas
-                    // scale_ratio intentionally exposes the drawing's raw
-                    // paper/drawing units for page setups.
-                    let factor = scene
-                        .scale_list()
-                        .into_iter()
-                        .find(|(name, _, _)| name.eq_ignore_ascii_case(&value))
-                        .map(|(_, _, factor)| factor)
-                        .or_else(|| {
-                            parse_viewport_scale(&value, scene.default_scale_unit_factor())
-                        });
-                    let applied = factor
-                        .map(|factor| {
-                            self.tabs[i]
-                                .scene
-                                .set_viewport_scale_factor_for(target, factor)
-                        })
-                        .unwrap_or(false);
-                    if applied {
-                        self.push_undo_snapshot(i, "VPSCALE");
-                        self.tabs[i].dirty = true;
-                        let report = describe_viewport_scale(&self.tabs[i].scene, target);
-                        self.command_line.push_output(&report);
-                    } else {
-                        self.command_line.push_error(
-                            crate::tf!("VPSCALE: cannot apply '{value}' (locked viewport or unknown scale).")
-                                .as_ref(),
-                        );
-                    }
-                }
-            }
-
-            "VPLOCK" | "-VPLOCK" => {
-                if self.tabs[i].scene.current_layout == "Model" {
-                    self.command_line
-                        .push_error(crate::t!("VPLOCK: switch to a paper layout first.").as_ref());
-                } else {
-                    use crate::command::ValuePromptCommand;
-                    let c =
-                        ValuePromptCommand::new("VPLOCK", "VPLOCK  Enter ON/OFF/TOGGLE <toggle>:");
-                    self.command_line.push_info(&c.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(c));
-                }
-            }
-            cmd if cmd.starts_with("VPLOCK ") => {
-                let value = cmd
-                    .strip_prefix("VPLOCK")
-                    .map(|rest| rest.trim().to_ascii_uppercase())
-                    .unwrap_or_default();
-                let scene = &self.tabs[i].scene;
-                if scene.current_layout == "Model" {
-                    self.command_line
-                        .push_error(crate::t!("VPLOCK: switch to a paper layout first.").as_ref());
-                } else {
-                    let target = scene
-                        .selected
-                        .iter()
-                        .copied()
-                        .find(|handle| {
-                            matches!(
-                                scene.document.get_entity(*handle),
-                                Some(document::EntityType::Viewport(vp)) if vp.id > 1
-                            )
-                        })
-                        .or_else(|| scene.layout_viewport_handles().into_iter().next());
-                    let Some(target) = target else {
-                        self.command_line
-                            .push_error(crate::t!("VPLOCK: no layout viewport to lock.").as_ref());
-                        return Some(Task::none());
-                    };
-                    let current = matches!(
-                        scene.document.get_entity(target),
-                        Some(document::EntityType::Viewport(vp)) if vp.status.locked
-                    );
-                    let next = match value.as_str() {
-                        "" | "TOGGLE" => Some(!current),
-                        "ON" | "YES" | "1" => Some(true),
-                        "OFF" | "NO" | "0" => Some(false),
-                        "?" => None,
-                        _ => {
-                            self.command_line.push_error(
-                                crate::t!("VPLOCK: expected ON, OFF or TOGGLE.").as_ref(),
-                            );
-                            return Some(Task::none());
-                        }
-                    };
-                    if let Some(next) = next {
-                        self.push_undo_snapshot(i, "VPLOCK");
-                        if let Some(document::EntityType::Viewport(vp)) =
-                            self.tabs[i].scene.document.get_entity_mut(target)
-                        {
-                            vp.status.locked = next;
-                        }
-                        self.tabs[i].dirty = true;
-                        self.command_line.push_output(&crate::tf!(
-                            "VPLOCK: viewport display {}.",
-                            if next { "locked" } else { "unlocked" }
-                        ));
-                    } else {
-                        self.command_line.push_output(&crate::tf!(
-                            "VPLOCK: viewport is {}.",
-                            if current { "locked" } else { "unlocked" }
-                        ));
-                    }
-                }
-            }
-
-            // MVSETUP — sheet border in model space, viewports on a layout.
-            "MVSETUP" => {
-                let scene = &mut self.tabs[i].scene;
-                let target = (scene.current_layout == "Model").then(|| {
-                    scene
-                        .layout_names()
-                        .into_iter()
-                        .find(|name| name != "Model")
-                        .unwrap_or_else(|| "Layout1".to_string())
-                });
-                // The sheet MVSETUP lays viewports out on: the layout it
-                // switches to from model space, or the current one.
-                let current = target
-                    .clone()
-                    .map(|name| std::mem::replace(&mut scene.current_layout, name));
-                let paper_bounds = scene
-                    .printable_area_limits()
-                    .or_else(|| scene.paper_limits())
-                    .unwrap_or(((0.0, 0.0), (297.0, 210.0)));
-                if let Some(current) = current {
-                    scene.current_layout = current;
-                }
-                use crate::modules::layout::mvsetup::MvsetupCommand;
-                let command = MvsetupCommand::new(target, paper_bounds);
-                self.command_line.push_info(&command.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(command));
-            }
-
-            // ── ALIGNSPACE — line a viewport's view up with the sheet: model
-            //    points picked inside the viewport land on paper points
-            //    picked on the sheet (#3132).
-            "ALIGNSPACE" => {
-                let scene = &self.tabs[i].scene;
-                if scene.current_layout == "Model" {
-                    self.command_line.push_error(
-                        crate::t!("ALIGNSPACE: switch to a paper layout first.").as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-                let viewport = scene
-                    .active_viewport
-                    .or_else(|| {
-                        scene.selected.iter().copied().find(|handle| {
-                            matches!(
-                                scene.document.get_entity(*handle),
-                                Some(document::EntityType::Viewport(vp)) if vp.id > 1
-                            )
-                        })
-                    })
-                    .or_else(|| scene.first_user_viewport());
-                let Some(viewport) = viewport.filter(|&vp| {
-                    scene.viewport_frame(vp).is_some_and(|frame| !frame.locked)
-                }) else {
-                    self.command_line.push_error(
-                        crate::t!("ALIGNSPACE: no unlocked plan-view viewport to align.")
-                            .as_ref(),
-                    );
-                    return Some(Task::none());
-                };
-                use crate::modules::layout::alignspace::AlignSpacePointsCommand;
-                let command = AlignSpacePointsCommand::model();
-                self.command_line.push_info(&command.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(command));
-                self.alignspace_pending = Some((viewport, Vec::new()));
-                if self.tabs[i].scene.active_viewport != Some(viewport) {
-                    self.viewport_switch_keeps_command = true;
-                    return Some(Task::done(Message::EnterViewport(viewport)));
-                }
-            }
-            cmd if cmd.starts_with("ALIGNSPACE_MODEL ") || cmd.starts_with("ALIGNSPACE_PAPER ") => {
-                let points: Vec<glam::DVec2> = cmd["ALIGNSPACE_MODEL ".len()..]
-                    .split_whitespace()
-                    .filter_map(|v| v.parse::<f64>().ok())
-                    .collect::<Vec<_>>()
-                    .chunks_exact(3)
-                    .map(|p| glam::DVec2::new(p[0], p[1]))
-                    .collect();
-                let Some((viewport, model)) = self.alignspace_pending.take() else {
-                    return Some(Task::none());
-                };
-                if cmd.starts_with("ALIGNSPACE_MODEL ") {
-                    use crate::modules::layout::alignspace::AlignSpacePointsCommand;
-                    let command = AlignSpacePointsCommand::paper(points.len());
-                    self.command_line.push_info(&command.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(command));
-                    self.alignspace_pending = Some((viewport, points));
-                    self.viewport_switch_keeps_command = true;
-                    return Some(Task::done(Message::ExitViewport));
-                }
-                if self.tabs[i]
-                    .scene
-                    .align_viewport_view(viewport, &model, &points)
-                {
-                    self.push_undo_snapshot(i, "ALIGNSPACE");
-                    self.tabs[i].dirty = true;
-                    let report = describe_viewport_scale(&self.tabs[i].scene, viewport);
-                    self.command_line.push_output(&report);
-                } else {
-                    self.command_line.push_error(
-                        crate::t!("ALIGNSPACE: the points must not coincide.").as_ref(),
-                    );
-                }
-            }
-
-            // ── MSPACE / PSPACE ───────────────────────────────────────────
-            "MSPACE" => {
-                return Some(Task::done(Message::MspaceCommand));
-            }
-            "PSPACE" => {
-                return Some(Task::done(Message::PspaceCommand));
-            }
-
-            // ── CHSPACE — move objects between model and paper space through
-            //    a viewport, keeping their apparent size and place (#1428).
-            //    Inside a viewport the selection goes to the sheet; on the
-            //    sheet it goes into the model through the viewport under it.
-            "CHSPACE" => {
-                let handles: Vec<document::Handle> = self.tabs[i]
-                    .scene
-                    .selected_entities()
-                    .into_iter()
-                    .map(|(h, _)| h)
-                    .collect();
-                if self.tabs[i].scene.current_layout == "Model" {
-                    self.command_line.push_error(
-                        crate::t!("CHSPACE: Command not allowed in the Model tab.").as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-                if handles.is_empty() {
-                    use crate::modules::draw::select::SelectObjectsCommand;
-                    let cmd = SelectObjectsCommand::new("CHSPACE");
-                    self.command_line.push_info(&cmd.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(cmd));
-                    return Some(Task::none());
-                }
-                // From the sheet with several viewports, ask which one the
-                // objects go into; Ctrl+R or a double-click makes it current.
-                if self.tabs[i].scene.active_viewport.is_none()
-                    && self.tabs[i].scene.viewport_list().len() > 1
-                {
-                    use crate::command::ValuePromptCommand;
-                    self.chspace_pending = Some(handles);
-                    let c = ValuePromptCommand::new(
-                        "CHSPACE_TARGET",
-                        "CHSPACE  Set the TARGET viewport active and press ENTER to continue:",
-                    );
-                    self.command_line.push_info(&c.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(c));
-                    return Some(Task::none());
-                }
-                let scene = &self.tabs[i].scene;
-                let to_paper = scene.active_viewport.is_some();
-                let frame = match scene.active_viewport {
-                    Some(vp) => scene.viewport_frame(vp),
-                    None => {
-                        // The viewport under the middle of the selection.
-                        let (mut lo, mut hi) = (glam::DVec2::MAX, glam::DVec2::MIN);
-                        for wire in scene.wire_models_for(&handles) {
-                            let [x0, y0, x1, y1] = wire.aabb.map(f64::from);
-                            if [x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
-                                lo = lo.min(glam::DVec2::new(x0, y0));
-                                hi = hi.max(glam::DVec2::new(x1, y1));
-                            }
-                        }
-                        let mid = (lo + hi) * 0.5;
-                        mid.is_finite()
-                            .then(|| scene.viewport_frames_at_paper_point(mid.extend(0.0)))
-                            .and_then(|frames| frames.into_iter().next())
-                    }
-                };
-                let Some(frame) = frame else {
-                    self.command_line.push_error(
-                        crate::t!("CHSPACE: No plan-view viewport to change space through.")
-                            .as_ref(),
-                    );
-                    return Some(Task::none());
-                };
-                self.chspace_through(i, handles, to_paper, frame);
-            }
-
-            cmd if cmd == "CHSPACE_TARGET" || cmd.starts_with("CHSPACE_TARGET ") => {
-                let Some(handles) = self.chspace_pending.take() else {
-                    return Some(Task::none());
-                };
-                let scene = &self.tabs[i].scene;
-                let Some(frame) = scene
-                    .active_viewport
-                    .and_then(|vp| scene.viewport_frame(vp))
-                else {
-                    self.command_line.push_error(
-                        crate::t!("CHSPACE: No plan-view viewport to change space through.")
-                            .as_ref(),
-                    );
-                    return Some(Task::none());
-                };
-                self.chspace_through(i, handles, false, frame);
-            }
-
-            // ── Viewport arrangement shortcuts ────────────────────────────
-            // Tile the model viewports into preset splits. Each delegates to the
-            // matching VPORTS configuration so the Model/paper handling stays in
-            // one place.
-            "HORIZONTAL" => return self.dispatch_view("VPORTS 2H", i),
-            "VERTICAL" => return self.dispatch_view("VPORTS 2V", i),
-            "VPJOIN" => return self.dispatch_view("VPORTS SINGLE", i),
-            "CASCADE" => return self.dispatch_view("VPORTS 4", i),
-
-            // ── VPMAX / VPMIN — enlarge the active viewport and put it back ──
-            // The viewport grows to the printable area at its current scale;
-            // VPMIN restores the saved rectangle, view height and active
-            // viewport, so scale, lock state and model centre are unchanged.
-            "VPMAX" | "-VPMAX" => {
-                let scene = &self.tabs[i].scene;
-                if scene.current_layout == "Model" {
-                    self.command_line
-                        .push_error(crate::t!("VPMAX: switch to a paper layout first.").as_ref());
-                    return Some(Task::none());
-                }
-                if self.vpmax_state.is_some() {
-                    self.command_line
-                        .push_error(crate::t!("VPMAX: a viewport is already maximized.").as_ref());
-                    return Some(Task::none());
-                }
-                let Some(handle) = scene
-                    .active_viewport
-                    .or_else(|| scene.first_user_viewport())
-                else {
-                    self.command_line.push_error(
-                        crate::t!("VPMAX: this layout has no viewport to maximize.").as_ref(),
-                    );
-                    return Some(Task::none());
-                };
-                let Some(document::EntityType::Viewport(vp)) = scene.document.get_entity(handle)
-                else {
-                    self.command_line
-                        .push_error(crate::t!("VPMAX: the active viewport is gone.").as_ref());
-                    return Some(Task::none());
-                };
-                let scale =
-                    crate::scene::vp_effective_scale(vp.custom_scale, vp.view_height, vp.height);
-                let saved = crate::app::VpMaxState {
-                    layout: scene.current_layout.clone(),
-                    handle,
-                    center: vp.center,
-                    width: vp.width,
-                    height: vp.height,
-                    view_height: vp.view_height,
-                    scale,
-                    active_viewport: scene.active_viewport,
-                };
-                let ((x0, y0), (x1, y1)) = scene
-                    .printable_area_limits()
-                    .unwrap_or(((0.0, 0.0), (297.0, 210.0)));
-                let (uw, uh) = ((x1 - x0).max(1.0), (y1 - y0).max(1.0));
-                let (cx, cz) = (x0 + uw / 2.0, y0 + uh / 2.0);
-                if let Some(document::EntityType::Viewport(vp)) =
-                    self.tabs[i].scene.document.get_entity_mut(handle)
-                {
-                    vp.center = document::types::Vector3::new(cx, 0.0, cz);
-                    vp.width = uw;
-                    vp.height = uh;
-                    // Keep the paper-per-model scale: height / view_height.
-                    if vp.view_height.abs() > 1e-9 && scale.abs() > 1e-12 {
-                        vp.view_height = uh / scale;
-                    }
-                }
-                self.tabs[i].scene.active_viewport = Some(handle);
-                self.tabs[i].scene.camera_generation += 1;
-                self.vpmax_state = Some(saved);
-                self.command_line.push_output(
-                    crate::tf!(
-                        "VPMAX: viewport maximized to {uw:.1}×{uh:.1} at scale {}.",
-                        viewport_scale_text(scale)
-                    )
-                    .as_ref(),
-                );
-                return Some(Task::none());
-            }
-            "VPMIN" | "-VPMIN" => {
-                let Some(saved) = self.vpmax_state.clone() else {
-                    self.command_line
-                        .push_error(crate::t!("VPMIN: no viewport is maximized.").as_ref());
-                    return Some(Task::none());
-                };
-                if self.tabs[i].scene.current_layout != saved.layout {
-                    self.command_line.push_error(
-                        crate::tf!(
-                            "VPMIN: return to layout '{}' before restoring the viewport.",
-                            saved.layout
-                        )
-                        .as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-                let Some(document::EntityType::Viewport(vp)) =
-                    self.tabs[i].scene.document.get_entity_mut(saved.handle)
-                else {
-                    self.vpmax_state = None;
-                    self.command_line
-                        .push_error(crate::t!("VPMIN: the maximized viewport is gone.").as_ref());
-                    return Some(Task::none());
-                };
-                vp.center = saved.center;
-                vp.width = saved.width;
-                vp.height = saved.height;
-                vp.view_height = saved.view_height;
-                self.tabs[i].scene.active_viewport = saved.active_viewport;
-                self.tabs[i].scene.camera_generation += 1;
-                self.vpmax_state = None;
-                self.tabs[i].dirty = true;
-                self.command_line.push_output(
-                    crate::tf!(
-                        "VPMIN: viewport restored to {:.1}×{:.1} at scale {}.",
-                        saved.width,
-                        saved.height,
-                        viewport_scale_text(saved.scale)
-                    )
-                    .as_ref(),
-                );
-                return Some(Task::none());
-            }
-
-            // ── VPORTS — list or create preset viewport configurations ────
-            //   VPORTS                    list the viewports in this layout
-            //   VPORTS 2H|2V|4|SINGLE     apply a preset arrangement
-            //   VPORTS SAVE <name>        save the current rectangles
-            //   VPORTS RESTORE <name>     re-create them
-            //   VPORTS LIST / DELETE <n>  manage the saved configurations
-            // -VPORTS is the scriptable alias.
-            cmd if cmd == "VPORTS"
-                || cmd.starts_with("VPORTS ")
-                || cmd == "-VPORTS"
-                || cmd.starts_with("-VPORTS ") =>
-            {
-                let line = cmd.trim_start_matches('-');
-                let mut words = line.split_whitespace();
-                words.next(); // VPORTS
-                let sub = words.next().unwrap_or("").to_uppercase();
-                let tail: Vec<&str> = words.collect();
-                let scene = &self.tabs[i].scene;
-                match sub.as_str() {
-                    "SAVE" => {
-                        let Some(name) = tail.first() else {
-                            self.command_line.push_error(
-                                crate::t!("VPORTS SAVE: name the configuration.").as_ref(),
-                            );
-                            return Some(Task::none());
-                        };
-                        if scene.current_layout == "Model" {
-                            self.command_line.push_error(
-                                crate::t!("VPORTS SAVE: switch to a paper layout first.").as_ref(),
-                            );
-                            return Some(Task::none());
-                        }
-                        let layout_block = scene.current_layout_block_handle_pub();
-                        let rects: Vec<(f64, f64, f64, f64)> = scene
-                            .document
-                            .entities()
-                            .filter_map(|e| match e {
-                                document::EntityType::Viewport(vp)
-                                    if vp.id > 1 && vp.common.owner_handle == layout_block =>
-                                {
-                                    Some((vp.center.x, vp.center.y, vp.width, vp.height))
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        if rects.is_empty() {
-                            self.command_line.push_error(
-                                crate::t!("VPORTS SAVE: this layout has no viewports.").as_ref(),
-                            );
-                            return Some(Task::none());
-                        }
-                        let value = rects
-                            .iter()
-                            .map(|(x, y, w, h)| format!("{x:.9},{y:.9},{w:.9},{h:.9}"))
-                            .collect::<Vec<_>>()
-                            .join(";");
-                        let key = vports_config_key(name);
-                        crate::io::set_drawing_variable(
-                            &mut self.tabs[i].scene.document,
-                            &key,
-                            &value,
-                        );
-                        vports_config_remember(&mut self.tabs[i].scene.document, name);
-                        self.tabs[i].dirty = true;
-                        self.command_line.push_output(
-                            crate::tf!(
-                                "VPORTS: saved configuration '{}' with {} viewport(s).",
-                                name,
-                                rects.len()
-                            )
-                            .as_ref(),
-                        );
-                        return Some(Task::none());
-                    }
-                    "RESTORE" => {
-                        let Some(name) = tail.first() else {
-                            self.command_line.push_error(
-                                crate::t!("VPORTS RESTORE: name the configuration.").as_ref(),
-                            );
-                            return Some(Task::none());
-                        };
-                        if scene.current_layout == "Model" {
-                            self.command_line.push_error(
-                                crate::t!("VPORTS RESTORE: switch to a paper layout first.")
-                                    .as_ref(),
-                            );
-                            return Some(Task::none());
-                        }
-                        let key = vports_config_key(name);
-                        let Some(value) = crate::io::drawing_variable(&scene.document, &key)
-                            .filter(|value| !value.trim().is_empty())
-                        else {
-                            self.command_line.push_error(
-                                crate::tf!("VPORTS: no saved configuration named '{name}'.")
-                                    .as_ref(),
-                            );
-                            return Some(Task::none());
-                        };
-                        let rects = parse_vport_rects(&value);
-                        if rects.is_empty() {
-                            self.command_line.push_error(
-                                crate::tf!("VPORTS: configuration '{name}' holds no rectangles.")
-                                    .as_ref(),
-                            );
-                            return Some(Task::none());
-                        }
-                        let n = self.apply_viewport_rects(i, &rects, "RESTORE");
-                        self.command_line.push_output(
-                            crate::tf!("VPORTS: restored '{name}' with {n} viewport(s).").as_ref(),
-                        );
-                        return Some(Task::none());
-                    }
-                    "LIST" => {
-                        let names = vports_config_names(&scene.document);
-                        if names.is_empty() {
-                            self.command_line
-                                .push_info(crate::t!("No saved viewport configurations.").as_ref());
-                        } else {
-                            self.command_line
-                                .push_output(crate::t!("Saved viewport configurations:").as_ref());
-                            for name in names {
-                                let rects = crate::io::drawing_variable(
-                                    &scene.document,
-                                    &vports_config_key(&name),
-                                )
-                                .map(|value| parse_vport_rects(&value).len())
-                                .unwrap_or(0);
-                                self.command_line.push_output(
-                                    crate::tf!("  {name}  ({rects} viewport(s))").as_ref(),
-                                );
-                            }
-                        }
-                        return Some(Task::none());
-                    }
-                    "DELETE" | "DEL" => {
-                        let Some(name) = tail.first() else {
-                            self.command_line.push_error(
-                                crate::t!("VPORTS DELETE: name the configuration.").as_ref(),
-                            );
-                            return Some(Task::none());
-                        };
-                        let key = vports_config_key(name);
-                        if crate::io::drawing_variable(&scene.document, &key)
-                            .filter(|value| !value.trim().is_empty())
-                            .is_none()
-                        {
-                            self.command_line.push_error(
-                                crate::tf!("VPORTS: no saved configuration named '{name}'.")
-                                    .as_ref(),
-                            );
-                            return Some(Task::none());
-                        }
-                        self.push_undo_snapshot(i, "VPORTS DELETE");
-                        crate::io::set_drawing_variable(&mut self.tabs[i].scene.document, &key, "");
-                        vports_config_forget(&mut self.tabs[i].scene.document, name);
-                        self.tabs[i].dirty = true;
-                        self.command_line
-                            .push_output(crate::tf!("VPORTS: deleted '{name}'.").as_ref());
-                        return Some(Task::none());
-                    }
-                    _ => {}
-                }
-                if scene.current_layout == "Model" {
-                    // Bare VPORTS → ask for the configuration interactively;
-                    // the next command-line entry supplies it.
-                    if sub.is_empty() {
-                        self.awaiting_vports = true;
-                        self.command_line.push_info(
-                            crate::t!("VPORTS  Configuration [SIngle/2H/2V/4]:").as_ref(),
-                        );
-                        return Some(self.focus_cmd_input());
-                    }
-                    // Model space: split the tiled viewport layout via pane_grid.
-                    use iced::widget::pane_grid::{Axis, Configuration as C};
-                    let split_at = |axis, ratio, a, b| C::Split {
-                        axis,
-                        ratio,
-                        a: Box::new(a),
-                        b: Box::new(b),
-                    };
-                    let split = |axis, a, b| split_at(axis, 0.5, a, b);
-                    // Three equal bands: a third, then half of the rest.
-                    let thirds = |axis| {
-                        split_at(
-                            axis,
-                            1.0 / 3.0,
-                            C::Pane(0),
-                            split(axis, C::Pane(1), C::Pane(2)),
-                        )
-                    };
-                    let config: Option<(C<usize>, usize)> = match sub.as_str() {
-                        "SINGLE" | "SI" | "1" => Some((C::Pane(0), 1)),
-                        "2H" | "2" => Some((split(Axis::Horizontal, C::Pane(0), C::Pane(1)), 2)),
-                        "2V" => Some((split(Axis::Vertical, C::Pane(0), C::Pane(1)), 2)),
-                        // Three: the big one on the named side.
-                        "3R" | "3" => Some((
-                            split(
-                                Axis::Vertical,
-                                split(Axis::Horizontal, C::Pane(0), C::Pane(1)),
-                                C::Pane(2),
-                            ),
-                            3,
-                        )),
-                        "3L" => Some((
-                            split(
-                                Axis::Vertical,
-                                C::Pane(0),
-                                split(Axis::Horizontal, C::Pane(1), C::Pane(2)),
-                            ),
-                            3,
-                        )),
-                        "3A" => Some((
-                            split(
-                                Axis::Horizontal,
-                                C::Pane(0),
-                                split(Axis::Vertical, C::Pane(1), C::Pane(2)),
-                            ),
-                            3,
-                        )),
-                        "3B" => Some((
-                            split(
-                                Axis::Horizontal,
-                                split(Axis::Vertical, C::Pane(0), C::Pane(1)),
-                                C::Pane(2),
-                            ),
-                            3,
-                        )),
-                        "3V" => Some((thirds(Axis::Vertical), 3)),
-                        "3H" => Some((thirds(Axis::Horizontal), 3)),
-                        "4" => Some((
-                            split(
-                                Axis::Vertical,
-                                split(Axis::Horizontal, C::Pane(0), C::Pane(2)),
-                                split(Axis::Horizontal, C::Pane(1), C::Pane(3)),
-                            ),
-                            4,
-                        )),
-                        _ => None,
-                    };
-                    match config {
-                        Some((config, n)) => {
-                            self.tabs[i].scene.set_model_panes(config);
-                            self.tabs[i].scene.camera_generation += 1;
-                            self.command_line
-                                .push_output(crate::tf!("VPORTS: {n} viewport(s).").as_ref());
-                        }
-                        None => {
-                            self.command_line.push_error(
-                                crate::t!("VPORTS: use SINGLE | 2H | 2V | 4.").as_ref(),
-                            );
-                        }
-                    }
-                } else if sub.is_empty() {
-                    // ── List existing viewports ──────────────────────────
-                    let layout_block = scene.current_layout_block_handle_pub();
-                    let viewports: Vec<_> = scene
-                        .document
-                        .entities()
-                        .filter_map(|e| {
-                            if let document::EntityType::Viewport(vp) = e {
-                                if vp.id > 1 && vp.common.owner_handle == layout_block {
-                                    Some((
-                                        vp.id,
-                                        vp.center,
-                                        vp.width,
-                                        vp.height,
-                                        crate::scene::vp_effective_scale(
-                                            vp.custom_scale,
-                                            vp.view_height,
-                                            vp.height,
-                                        ),
-                                        vp.is_on(),
-                                        vp.status.locked,
-                                    ))
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    if viewports.is_empty() {
-                        self.command_line.push_info(crate::t!("No viewports. Use MVIEW to create one, or VPORTS 2H / 2V / 4 / SINGLE.").as_ref());
-                    } else {
-                        self.command_line.push_output(
-                            crate::tf!(
-                                "{} viewport(s) in layout \"{}\":",
-                                viewports.len(),
-                                scene.current_layout
-                            )
-                            .as_ref(),
-                        );
-                        for (id, center, w, h, scale, is_on, locked) in &viewports {
-                            let state = match (is_on, locked) {
-                                (true, true) => "On, Locked",
-                                (true, false) => "On",
-                                (false, _) => "Off",
-                            };
-                            self.command_line.push_output(crate::tf!(
-                                "  VP #{id}: {w:.1}×{h:.1} @ ({:.1},{:.1})  scale={scale:.4}  [{state}]",
-                                center.x, center.y
-                            ).as_ref());
-                        }
-                    }
-                } else {
-                    // ── Preset arrangement: new viewports in an area ─────
-                    // Asks for the area (Fit = the printable area) and adds
-                    // the viewports there; existing ones stay.
-                    use crate::modules::layout::mview::MviewCommand;
-                    let layout = scene.current_layout.clone();
-                    let paper_bounds = scene
-                        .printable_area_limits()
-                        .or_else(|| scene.paper_limits())
-                        .unwrap_or(((0.0, 0.0), (297.0, 210.0)));
-                    match MviewCommand::with_tiles(layout, paper_bounds, &sub) {
-                        Some(new_cmd) => {
-                            self.command_line.push_info(&new_cmd.prompt());
-                            self.tabs[i].active_cmd = Some(Box::new(new_cmd));
-                        }
-                        None => self.command_line.push_error(
-                            crate::t!("VPORTS: unknown option. Use VPORTS 2H | 2V | 4 | SINGLE")
-                                .as_ref(),
-                        ),
-                    }
-                }
-            }
-
-            // ── VPLAYER — per-viewport layer freeze/thaw ──────────────────
-            "VPLAYER" => {
-                let scene = &self.tabs[i].scene;
-                if scene.current_layout == "Model" {
-                    self.command_line.push_error(
-                        crate::t!("VPLAYER: switch to a paper space layout first.").as_ref(),
-                    );
-                } else if scene.active_viewport.is_none() {
-                    self.command_line.push_error(
-                        crate::t!("VPLAYER: enter a viewport first (double-click or MS).").as_ref(),
-                    );
-                } else {
-                    use crate::modules::layout::vplayer::VplayerCommand;
-                    let vp_handle = scene.active_viewport.unwrap();
-                    // Collect current frozen layer names for display.
-                    let frozen_names: Vec<String> = {
-                        if let Some(document::EntityType::Viewport(vp)) =
-                            scene.document.get_entity(vp_handle)
-                        {
-                            vp.frozen_layers
-                                .iter()
-                                .filter_map(|h| {
-                                    scene
-                                        .document
-                                        .layers
-                                        .iter()
-                                        .find(|l| l.handle == *h)
-                                        .map(|l| l.name.clone())
-                                })
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    };
-                    if frozen_names.is_empty() {
-                        self.command_line.push_info(
-                            crate::t!("VPLAYER: no frozen layers in active viewport.").as_ref(),
-                        );
-                    } else {
-                        self.command_line.push_info(
-                            crate::tf!("VPLAYER: frozen layers: {}", frozen_names.join(", "))
-                                .as_ref(),
-                        );
-                    }
-                    let new_cmd = VplayerCommand::new(vp_handle);
-                    self.command_line.push_info(&new_cmd.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(new_cmd));
-                }
-            }
-
-            // ── Draw Order ────────────────────────────────────────────────
-            // TEXTTOFRONT / TEXTTOBACK — move every text and dimension object to
-            // the front (or back) of the draw order via the DRAWORDER machinery.
-            "TEXTTOFRONT" | "TEXTTOBACK" => {
-                let to_front = cmd.ends_with("FRONT");
-                let block_handle = self.tabs[i].scene.interaction_block_handle();
-                let handles: rustc_hash::FxHashSet<document::Handle> = self.tabs[i]
-                    .scene
-                    .document
-                    .entities()
-                    .filter(|e| {
-                        let c = e.common();
-                        (c.owner_handle == block_handle || c.owner_handle.is_null())
-                            && matches!(
-                                e,
-                                document::EntityType::Text(_)
-                                    | document::EntityType::MText(_)
-                                    | document::EntityType::Dimension(_)
-                            )
-                    })
-                    .map(|e| e.common().handle)
-                    .collect();
-                if handles.is_empty() {
-                    self.command_line
-                        .push_info(crate::tf!("{cmd}: no text or dimension objects.").as_ref());
-                    return Some(Task::none());
-                }
-                self.tabs[i].scene.replace_selection(handles);
-                return self.dispatch_view(
-                    if to_front {
-                        "DRAWORDER FRONT"
-                    } else {
-                        "DRAWORDER BACK"
-                    },
-                    i,
-                );
-            }
-
-            // HATCHTOBACK ÔÇö move every hatch object in the active space to the back of the draw order.
-            "HATCHTOBACK" => {
-                use document::objects::ObjectType;
-                let block_handle = self.tabs[i].scene.interaction_block_handle();
-                let doc_ref = &self.tabs[i].scene.document;
-
-                // 1. Read existing SortEntitiesTable overrides.
-                let mut overrides: Option<rustc_hash::FxHashMap<u64, u64>> = None;
-                for obj in doc_ref.objects.values() {
-                    if let ObjectType::SortEntitiesTable(t) = obj {
-                        if t.block_owner_handle == block_handle {
-                            if !t.is_empty() {
-                                overrides = Some(
-                                    t.entries()
-                                        .map(|e| (e.entity_handle.value(), e.sort_handle.value()))
-                                        .collect(),
-                                );
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                // 2. Pre-filter locked layers with zero string allocation.
-                let locked_layers: rustc_hash::FxHashSet<&str> = doc_ref
-                    .layers
-                    .iter()
-                    .filter(|l| l.is_locked())
-                    .map(|l| l.name.as_str())
-                    .collect();
-                let has_locked_layers = !locked_layers.is_empty();
-
-                // 3. Single pass over entities in the active space.
-                let mut hatches_to_move: Vec<document::Handle> = Vec::new();
-                let mut min_eff = u64::MAX;
-
-                for e in doc_ref.entities() {
-                    let c = e.common();
-                    if c.owner_handle != block_handle && !c.owner_handle.is_null() {
-                        continue;
-                    }
-                    let hv = c.handle.value();
-                    if matches!(e, document::EntityType::Hatch(_)) {
-                        if !has_locked_layers || !locked_layers.contains(c.layer.as_str()) {
-                            hatches_to_move.push(c.handle);
-                        }
-                    } else {
-                        let eff = match &overrides {
-                            Some(map) => map.get(&hv).copied().unwrap_or(hv),
-                            None => hv,
-                        };
-                        min_eff = min_eff.min(eff);
-                    }
-                }
-
-                if hatches_to_move.is_empty() {
-                    self.command_line
-                        .push_info(crate::tf!("{cmd}: no hatch objects.").as_ref());
-                    return Some(Task::none());
-                }
-
-                if min_eff == u64::MAX {
-                    min_eff = 1;
-                }
-
-                // Compute all sort-key assignments before any mutable step:
-                // the exhausted-floor path needs one more read-only pass over
-                // entities to find colliding siblings to lift.
-                let assigns = assign_back_group_keys(
-                    doc_ref,
-                    block_handle,
-                    &hatches_to_move,
-                    min_eff,
-                    overrides.as_ref(),
-                    &locked_layers,
-                );
-
-                // Dictionary ownership and handle allocation are part of this undo step.
-                let pending_delta = self.begin_undo(i, "DRAWORDER", hatches_to_move.len(), false);
-                let th = ensure_draw_order_table(&mut self.tabs[i].scene.document, block_handle);
-
-                if let Some(ObjectType::SortEntitiesTable(table)) =
-                    self.tabs[i].scene.document.objects.get_mut(&th)
-                {
-                    for (h, sort) in &assigns {
-                        table.add_entry(*h, document::Handle::new(*sort));
-                    }
-                }
-
-                if let Some(pending) = pending_delta {
-                    self.commit_undo_delta(i, pending);
-                }
-
-                // 6. Invalidate ONLY draw-depth cache without dropping whole-drawing tessellations or spatial indexes.
-                let changes: Vec<(document::Handle, crate::scene::ChangeKind)> = hatches_to_move
-                    .iter()
-                    .map(|h| (*h, crate::scene::ChangeKind::Modified))
-                    .collect();
-                self.tabs[i].scene.bump_entities(&changes);
-                self.tabs[i].scene.invalidate_draw_depth();
-
-                self.tabs[i].dirty = true;
-                self.command_line.push_info(
-                    crate::tf!(
-                        "DRAWORDER: moved {} entities to back.",
-                        hatches_to_move.len()
-                    )
-                    .as_ref(),
-                );
-
-                return Some(Task::none());
-            }
-
-            "DRAWORDER_FRONT" | "DRAWORDER_BACK" | "DRAWORDER_ABOVE" | "DRAWORDER_UNDER" => {
-                let selected: Vec<document::Handle> = self.tabs[i]
-                    .scene
-                    .selected_entities()
-                    .iter()
-                    .map(|(h, _)| *h)
-                    .collect();
-                if selected.is_empty() {
-                    use crate::modules::draw::select::SelectObjectsCommand;
-                    let selection = SelectObjectsCommand::plain("DRAWORDER", cmd);
-                    self.command_line.push_info(&selection.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(selection));
-                } else if matches!(cmd, "DRAWORDER_ABOVE" | "DRAWORDER_UNDER") {
-                    let command =
-                        DrawOrderCommand::for_reference_pick(selected, cmd == "DRAWORDER_ABOVE");
-                    self.command_line.push_info(&command.prompt());
-                    self.tabs[i].active_cmd = Some(Box::new(command));
-                } else {
-                    let primitive = if cmd == "DRAWORDER_FRONT" {
-                        "DRAWORDER FRONT"
-                    } else {
-                        "DRAWORDER BACK"
-                    };
-                    return Some(self.apply_cmd_result(crate::command::CmdResult::Relaunch(
-                        primitive.to_string(),
-                        selected,
-                    )));
-                }
-            }
-            "DRAWORDER" => {
-                let selected: Vec<document::Handle> = self.tabs[i]
-                    .scene
-                    .selected_entities()
-                    .iter()
-                    .map(|(h, _)| *h)
-                    .collect();
-                let c = DrawOrderCommand::new(selected);
-                self.command_line.push_info(&c.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(c));
-            }
-            cmd if cmd.starts_with("DRAWORDER ") => {
-                let parts: Vec<&str> = cmd.split_whitespace().collect();
-                let option = parts.get(1).unwrap_or(&"").to_uppercase();
-                let i = self.active_tab;
-                let selected: Vec<document::Handle> = self.tabs[i]
-                    .scene
-                    .selected_entities()
-                    .iter()
-                    .map(|(h, _)| *h)
-                    .filter(|handle| !self.tabs[i].scene.is_layer_locked(*handle))
-                    .collect();
-                if selected.is_empty() {
-                    self.command_line
-                        .push_error(crate::t!("DRAWORDER: select entities first.").as_ref());
-                } else {
-                    let relative_above = match option.as_str() {
-                        "A" | "ABOVE" => Some(true),
-                        "U" | "UNDER" | "BELOW" => Some(false),
-                        _ => None,
-                    };
-                    let references: Vec<_> = parts
-                        .iter()
-                        .skip(2)
-                        .filter_map(|text| {
-                            u64::from_str_radix(
-                                text.trim_start_matches("0x").trim_start_matches("0X"),
-                                16,
-                            )
-                            .ok()
-                            .map(document::Handle::new)
-                        })
-                        .filter(|handle| !selected.contains(handle))
-                        .collect();
-                    let to_front_opt = match option.as_str() {
-                        "F" | "FRONT" => Some(true),
-                        "B" | "BACK" => Some(false),
-                        _ => None,
-                    };
-
-                    let relative = relative_above.map(|above| (above, references.as_slice()));
-                    let applicable = to_front_opt.is_some()
-                        || relative.is_some_and(|(above, references)| {
-                            assign_relative_group_keys(
-                                &self.tabs[i].scene.document,
-                                self.tabs[i].scene.interaction_block_handle(),
-                                &selected,
-                                references,
-                                above,
-                            )
-                            .is_some()
-                        });
-                    if applicable {
-                        self.push_undo_snapshot(i, "DRAWORDER");
-                        match self.apply_draw_order(i, &selected, to_front_opt, relative) {
-                            Some(None) => self.command_line.push_info(
-                                crate::t!(
-                                    "DRAWORDER: selection reordered relative to reference objects."
-                                )
-                                .as_ref(),
-                            ),
-                            Some(Some(to_front)) => {
-                                let dir = if to_front { "front" } else { "back" };
-                                self.command_line.push_info(
-                                    crate::tf!(
-                                        "DRAWORDER: moved {} entities to {}.",
-                                        selected.len(),
-                                        dir
-                                    )
-                                    .as_ref(),
-                                );
-                            }
-                            None => {}
-                        }
-                    } else {
-                        self.command_line.push_info(
-                            crate::t!("Usage: DRAWORDER F|FRONT | B|BACK | A|ABOVE <handle> | U|UNDER <handle>").as_ref()
-                        );
-                    }
-                }
-            }
-
-            // SYNCPVIEWPORTS — copy the first selected viewport's display settings
-            // (view direction/target, scale, snap/grid, frozen layers) to the rest.
-            "SYNCPVIEWPORTS" | "VPSYNC" => {
-                let vps: Vec<document::Handle> = self.tabs[i]
-                    .scene
-                    .selected_entities()
-                    .iter()
-                    .filter(|(_, e)| matches!(e, document::EntityType::Viewport(_)))
-                    .map(|(h, _)| *h)
-                    .filter(|handle| !self.tabs[i].scene.is_layer_locked(*handle))
-                    .collect();
-                if vps.len() < 2 {
-                    self.command_line.push_error(
-                        crate::t!("SYNCPVIEWPORTS: select two or more viewports (the first is the master).").as_ref(),
-                    );
-                    return Some(Task::none());
-                }
-                let src = match self.tabs[i].scene.document.get_entity(vps[0]) {
-                    Some(document::EntityType::Viewport(vp)) => vp.clone(),
-                    _ => {
-                        self.command_line.push_error(
-                            crate::t!("SYNCPVIEWPORTS: master is not a viewport.").as_ref(),
-                        );
-                        return Some(Task::none());
-                    }
-                };
-                self.push_undo_snapshot(i, "SYNCPVIEWPORTS");
-                let mut n = 0usize;
-                for h in &vps[1..] {
-                    if let Some(document::EntityType::Viewport(vp)) =
-                        self.tabs[i].scene.document.get_entity_mut(*h)
-                    {
-                        vp.view_direction = src.view_direction;
-                        vp.view_target = src.view_target;
-                        vp.view_height = src.view_height;
-                        vp.snap_base = src.snap_base;
-                        vp.snap_spacing = src.snap_spacing;
-                        vp.snap_angle = src.snap_angle;
-                        vp.grid_spacing = src.grid_spacing;
-                        vp.grid_major = src.grid_major;
-                        vp.frozen_layers = src.frozen_layers.clone();
-                        n += 1;
-                    }
-                }
-                self.tabs[i].dirty = true;
-                self.command_line.push_output(
-                    crate::tf!("SYNCPVIEWPORTS: synced {n} viewport(s) to the master.").as_ref(),
-                );
-            }
-
-            // HIDE — hidden-line view of the active viewport.
-            "HIDE" => {
-                return Some(Task::done(Message::SetRenderMode(
-                    document::entities::ViewportRenderMode::HiddenLine,
-                )));
-            }
-
-            // VISUALSTYLES <name> — put the active viewport in one of the seven
-            // render modes. The style-definition manager is not modelled.
-            cmd if cmd.starts_with("VISUALSTYLES ") => {
-                use crate::modules::view::visual_style;
-                let name = cmd.strip_prefix("VISUALSTYLES").unwrap_or("").trim();
-                match visual_style::mode_for_keyword(name) {
-                    Some(mode) => return Some(Task::done(Message::SetRenderMode(mode))),
-                    // Listed from the table, so the names offered are the names
-                    // that work.
-                    None => self
-                        .command_line
-                        .push_info(crate::t!(visual_style::keyword_prompt()).as_ref()),
-                }
-            }
-
-            _ => return None,
-        }
-        Some(self.finish_dispatch(cmd))
-    }
 
     /// Replace the current layout's user viewports with `rects`
     /// (`cx, cz, width, height`), returning how many were created.
@@ -1934,11 +266,11 @@ impl OpenCADStudio {
         rects: &[(f64, f64, f64, f64)],
         label: &str,
     ) -> usize {
-        let layout_name = self.tabs[i].scene.current_layout.clone();
+        let layout_name = self.tabs[i].scene.session.current_layout.clone();
         let layout_block = self.tabs[i].scene.current_layout_block_handle_pub();
         let to_erase: Vec<document::Handle> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|e| match e {
                 document::EntityType::Viewport(vp)
@@ -1968,9 +300,10 @@ impl OpenCADStudio {
             vp.width = *w;
             vp.height = *h;
             vp.id = 2; // re-numbered below
+            ocs_model::entities::layout_sheet::show_ucs_icon_at_origin(&mut vp);
             match self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .add_entity_to_layout(document::EntityType::Viewport(Box::new(vp)), &layout_name)
             {
                 Ok(handle) => {
@@ -1987,7 +320,7 @@ impl OpenCADStudio {
         let mut id_counter = 2_i16;
         let handles: Vec<document::Handle> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|e| match e {
                 document::EntityType::Viewport(vp)
@@ -2000,7 +333,7 @@ impl OpenCADStudio {
             .collect();
         for h in handles {
             if let Some(document::EntityType::Viewport(vp)) =
-                self.tabs[i].scene.document.get_entity_mut(h)
+                self.tabs[i].scene.session.document.get_entity_mut(h)
             {
                 vp.id = id_counter;
                 id_counter += 1;
@@ -2097,8 +430,10 @@ fn parse_viewport_scale(value: &str, sheet_unit: f64) -> Option<f64> {
             }
         }
     }
-    let factor = text.parse::<f64>().ok()?;
-    if factor.is_finite() && factor > 0.0 {
+    let factor =
+        crate::entities::entry::parse_entry(text, crate::entities::entry::EntryKind::Scalar)
+            .ok()?;
+    if factor > 0.0 {
         Some(factor)
     } else {
         None
@@ -2219,28 +554,6 @@ impl CadCommand for DrawOrderCommand {
         }
     }
 
-    fn is_selection_gathering(&self) -> bool {
-        matches!(
-            self.step,
-            DrawOrderStep::SelectObjects | DrawOrderStep::PickReference { .. }
-        )
-    }
-
-    fn on_selection_complete(
-        &mut self,
-        handles: Vec<document::Handle>,
-    ) -> crate::command::CmdResult {
-        if matches!(self.step, DrawOrderStep::PickReference { .. }) {
-            self.references = handles
-                .into_iter()
-                .filter(|handle| !self.selected.contains(handle))
-                .collect();
-        } else {
-            self.selected = handles;
-        }
-        crate::command::CmdResult::NeedPoint
-    }
-
     fn on_enter(&mut self) -> crate::command::CmdResult {
         match self.step {
             DrawOrderStep::SelectObjects => {
@@ -2345,6 +658,37 @@ impl CadCommand for DrawOrderCommand {
     fn on_point(&mut self, _pt: glam::DVec3) -> crate::command::CmdResult {
         crate::command::CmdResult::NeedPoint
     }
+
+    fn selection_gathering(&self) -> Option<&dyn crate::command::SelectionGathering> {
+        Some(self)
+    }
+
+    fn selection_gathering_mut(&mut self) -> Option<&mut dyn crate::command::SelectionGathering> {
+        Some(self)
+    }
+}
+
+impl crate::command::SelectionGathering for DrawOrderCommand {
+    fn is_selection_gathering(&self) -> bool {
+        matches!(
+            self.step,
+            DrawOrderStep::SelectObjects | DrawOrderStep::PickReference { .. }
+        )
+    }
+    fn on_selection_complete(
+        &mut self,
+        handles: Vec<document::Handle>,
+    ) -> crate::command::CmdResult {
+        if matches!(self.step, DrawOrderStep::PickReference { .. }) {
+            self.references = handles
+                .into_iter()
+                .filter(|handle| !self.selected.contains(handle))
+                .collect();
+        } else {
+            self.selected = handles;
+        }
+        crate::command::CmdResult::NeedPoint
+    }
 }
 
 impl OpenCADStudio {
@@ -2364,7 +708,7 @@ impl OpenCADStudio {
         let selected: Vec<document::Handle> = selected.to_vec();
         let relative_assignments = relative.and_then(|(above, references)| {
             assign_relative_group_keys(
-                &self.tabs[i].scene.document,
+                &self.tabs[i].scene.session.document,
                 self.tabs[i].scene.interaction_block_handle(),
                 &selected,
                 references,
@@ -2392,7 +736,7 @@ impl OpenCADStudio {
         let fb_baseline: Option<(u64, u64)> = if to_front_opt.is_some() {
             let selected_set: rustc_hash::FxHashSet<u64> =
                 selected.iter().map(|h| h.value()).collect();
-            let doc_ref = &self.tabs[i].scene.document;
+            let doc_ref = &self.tabs[i].scene.session.document;
             let overrides: rustc_hash::FxHashMap<u64, u64> = doc_ref
                 .objects
                 .values()
@@ -2450,7 +794,7 @@ impl OpenCADStudio {
             None
         };
 
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         let th = ensure_draw_order_table(doc, block_handle);
         if let Some(ObjectType::SortEntitiesTable(table)) = doc.objects.get_mut(&th) {
             if let Some(assignments) = &relative_assignments {
@@ -2614,6 +958,2329 @@ fn assign_back_group_keys(
     out
 }
 
+inventory::submit!(crate::command::CommandStart::new(&["CUIEXPORT"], || {
+    use crate::command::FreeTextValuePromptCommand;
+    Box::new(FreeTextValuePromptCommand::new(
+        "CUIEXPORT",
+        "CUIEXPORT  file to save shortcuts to:",
+    ))
+}));
+
+fn start_webversion(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    app.command_line
+        .push_info(crate::t!("Opening OCS Web...").as_ref());
+    Some(crate::sys::open_url(
+        crate::io::update_check::WEB_PAGE,
+        app.windows.main_window,
+    ))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["WEBVERSION"],
+    start_webversion
+));
+
+/// ── DWGPROPS — Drawing Properties dialog ─────────────────────
+fn start_dwgprops(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    app.open_drawing_properties();
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DWGPROPS", "DWGPROP"],
+    start_dwgprops
+));
+
+fn start_geographiclocation(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    app.open_geographic_location();
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["GEOGRAPHICLOCATION"],
+    start_geographiclocation
+));
+
+fn start_report(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    // Pre-fill the GitHub issue body with version + platform so
+    // reports arrive with the basics already filled in. The rule
+    // is `***`: text typed right above a `---` line turns into a
+    // Markdown heading.
+    let body = format!(
+        "<!-- Describe the issue and the steps to reproduce it. -->\n\n\n\
+         ***\n- Open CAD Studio: v{}\n- Revision: {} ({}, {})\n- Platform: {}\n",
+        env!("OCS_FULL_VERSION"),
+        env!("OCS_GIT_REV"),
+        env!("OCS_COMMIT_DATE"),
+        env!("OCS_BUILD_PROFILE"),
+        crate::sys::platform_info(),
+    );
+    let url = format!(
+        "https://github.com/HakanSeven12/OpenCADStudio/issues/new?body={}",
+        crate::sys::percent_encode(&body)
+    );
+    app.command_line
+        .push_info(crate::t!("Opening feedback page...").as_ref());
+    Some(crate::sys::open_url(&url, app.windows.main_window))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REPORT"],
+    start_report
+));
+
+fn start_about(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::About(AboutMsg::Open)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ABOUT"],
+    start_about
+));
+
+/// The user's own commands from the right-click menu, at the
+/// cursor: bound to a key, a menu without leaving the drawing.
+fn start_popmenu(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let i = app.active_tab;
+    let at = app.tabs[i].scene.selection.borrow().input.last_move_pos;
+    let Some(at) = at.filter(|_| !app.menus.context_menu_custom.custom.is_empty()) else {
+        app.command_line.push_info(
+            crate::t!("POPMENU  Add commands to the right-click menu with its Customize row first.")
+                .as_ref(),
+        );
+        return Some(Task::none());
+    };
+    {
+        let mut sel = app.tabs[i].scene.selection.borrow_mut();
+        sel.menu.open(at);
+        sel.menu.user = true;
+    }
+    app.command_line.collapse_overlay_lines();
+    app.menus.menu_bar_popup = None;
+    app.menus.context_menu_editing = None;
+    Some(app.unfocus_widgets())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["POPMENU"],
+    start_popmenu
+));
+
+/// The check the program makes at start, on request: the notice
+/// when a newer release is out, a line saying so when not.
+fn start_checkforupdates(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    if cfg!(target_arch = "wasm32") {
+        app.command_line
+            .push_output(&crate::tr!("view", "web-always-latest"));
+        return Some(Task::none());
+    }
+    app.command_line
+        .push_info(&crate::tr!("view", "checking-for-updates"));
+    Some(Task::perform(
+        crate::app::update::check_for_update(app.disabled_addons()),
+        |v0| Message::Update(UpdateMsg::CheckManual(v0)),
+    ))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CHECKFORUPDATES"],
+    start_checkforupdates
+));
+
+fn start_plugins(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::Plugin(PluginMsg::ManagerOpen)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PLUGINS", "PLUGINMANAGER", "APPLOAD"],
+    start_plugins
+));
+
+fn start_changelog(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    app.command_line
+        .push_info(crate::t!("Opening release notes...").as_ref());
+    Some(crate::sys::open_url(
+        crate::io::update_check::RELEASES_PAGE,
+        app.windows.main_window,
+    ))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CHANGELOG"],
+    start_changelog
+));
+
+/// ── ALIASEDIT — command-alias editor ───────────────────────────
+/// Opens the command-alias table editor (ocad.pgp). Keyboard
+/// key-bindings are edited separately via CUI (below).
+fn start_aliasedit(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::Alias(AliasMsg::EditorOpen)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ALIASEDIT"],
+    start_aliasedit
+));
+
+/// ── CUI — keyboard shortcut / key-binding editor ───────────────
+fn start_cui(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::Ribbon(RibbonMsg::CustomizeOpen)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CUI"],
+    start_cui
+));
+
+/// ── OPTIONS / OP — the preferences dialog ──────────────────────
+/// Both names were registered for autocomplete but never dispatched,
+/// so typing either one answered "Unknown command" and the dialog
+/// could only be reached from the button on the start page.
+fn start_options(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::Options(OptionsMsg::Open)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["OPTIONS", "OP"],
+    start_options
+));
+
+fn start_parametersclose(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    if app.tabs[app.active_tab]
+        .active_block_edit_session()
+        .is_some()
+        && app.panels_shown.show_parameters_manager
+    {
+        return Some(
+            app.dock_set_open(crate::ui::dock::PanelId::ParametersManager, false),
+        );
+    }
+    if app.focus_dialog(crate::app::ModalKind::NamedParameters) {
+        app.active_modal = None;
+        app.named_parameter_editor_rows.clear();
+        app.reset_modal_geometry();
+    }
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PARAMETERSCLOSE"],
+    start_parametersclose
+));
+
+/// ── Layout Manager GUI ─────────────────────────────────────────
+fn start_layoutmanager(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::LayoutManager(LayoutManagerMsg::Open)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["LAYOUTMANAGER", "LAYOUTPANEL"],
+    start_layoutmanager
+));
+
+/// How far the model's plan view is turned, in radians as VIEWTWIST counts
+/// them; 0 for a view that is not a plan view.
+fn plan_twist(scene: &crate::scene::Scene) -> f64 {
+    let camera = scene.view_state.camera.borrow();
+    let plan = (camera.rotation * glam::Vec3::Z).z > 1.0 - 1e-6;
+    let twist = -f64::from(camera.roll());
+    // The camera keeps the turn in single precision: no turn reads as none.
+    if plan && twist.abs() > 1e-6 {
+        twist
+    } else {
+        0.0
+    }
+}
+
+/// ── Layout / viewport ──────────────────────────────────────────
+fn start_mview(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    use crate::modules::layout::mview::MviewCommand;
+    if app.tabs[i].scene.session.current_layout == "Model" {
+        let mut layouts = app.tabs[i].scene.layout_names();
+        layouts.retain(|name| name != "Model");
+        if layouts.is_empty() {
+            app.command_line
+                .push_error(crate::t!("MVIEW: switch to a paper space layout first.").as_ref());
+        } else {
+            let new_cmd = MviewCommand::from_model(layouts, plan_twist(&app.tabs[i].scene));
+            app.command_line.push_info(&new_cmd.prompt());
+            app.tabs[i].active_cmd = Some(Box::new(new_cmd));
+        }
+    } else {
+        let scene = &app.tabs[i].scene;
+        let layout = scene.session.current_layout.clone();
+        let views = scene.session.document.views.iter().cloned().collect();
+        let new_cmd = MviewCommand::new(layout, scene.mview_paper_bounds(), views)
+            .with_scales(scene.mview_scales(), scene.default_scale_unit_factor());
+        app.command_line.push_info(&new_cmd.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(new_cmd));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MVIEW"],
+    start_mview
+));
+
+/// MVSETUP — sheet border in model space, viewports on a layout.
+fn start_mvsetup(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let scene = &mut app.tabs[i].scene;
+    let target = (scene.session.current_layout == "Model").then(|| {
+        scene
+            .layout_names()
+            .into_iter()
+            .find(|name| name != "Model")
+            .unwrap_or_else(|| "Layout1".to_string())
+    });
+    // The sheet MVSETUP lays viewports out on: the layout it
+    // switches to from model space, or the current one.
+    let current = target
+        .clone()
+        .map(|name| std::mem::replace(&mut scene.session.current_layout, name));
+    let paper_bounds = scene
+        .printable_area_limits()
+        .or_else(|| scene.paper_limits())
+        .unwrap_or(((0.0, 0.0), (297.0, 210.0)));
+    if let Some(current) = current {
+        scene.session.current_layout = current;
+    }
+    use crate::modules::layout::mvsetup::MvsetupCommand;
+    let command = MvsetupCommand::new(target, paper_bounds);
+    app.command_line.push_info(&command.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(command));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MVSETUP"],
+    start_mvsetup
+));
+
+/// ── ALIGNSPACE — line a viewport's view up with the sheet: model
+/// points picked inside the viewport land on paper points
+/// picked on the sheet (#3132).
+fn start_alignspace(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let scene = &app.tabs[i].scene;
+    if scene.session.current_layout == "Model" {
+        app.command_line.push_error(
+            crate::t!("ALIGNSPACE: switch to a paper layout first.").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    let viewport = scene
+        .session.active_viewport
+        .or_else(|| {
+            scene.session.selection_set.selected.iter().copied().find(|handle| {
+                // The sheet viewport is told by the layout's stored order, not
+                // by its number: some drawings number it 2.
+                matches!(
+                    scene.session.document.get_entity(*handle),
+                    Some(document::EntityType::Viewport(_))
+                ) && !scene.is_sheet_viewport_handle(*handle)
+            })
+        })
+        .or_else(|| scene.first_user_viewport());
+    let Some(viewport) = viewport.filter(|&vp| {
+        scene.viewport_frame(vp).is_some_and(|frame| !frame.locked)
+    }) else {
+        app.command_line.push_error(
+            crate::t!("ALIGNSPACE: no unlocked plan-view viewport to align.")
+                .as_ref(),
+        );
+        return Some(Task::none());
+    };
+    use crate::modules::layout::alignspace::AlignSpacePointsCommand;
+    let command = AlignSpacePointsCommand::model();
+    app.command_line.push_info(&command.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(command));
+    app.pending.alignspace_pending = Some((viewport, Vec::new()));
+    if app.tabs[i].scene.session.active_viewport != Some(viewport) {
+        app.viewport_switch_keeps_command = true;
+        return Some(Task::done(Message::Space(SpaceMsg::EnterViewport(viewport))));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["ALIGNSPACE"],
+    start_alignspace
+));
+
+/// ── MSPACE / PSPACE ───────────────────────────────────────────
+/// They switch at once: what follows on the same line draws in the new space.
+fn start_mspace(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(app.update(Message::Space(SpaceMsg::MspaceCommand)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["MSPACE"],
+    start_mspace
+));
+
+fn start_pspace(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(app.update(Message::Space(SpaceMsg::PspaceCommand)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PSPACE"],
+    start_pspace
+));
+
+/// ── VPMAX / VPMIN — enlarge the active viewport and put it back ──
+/// The viewport grows to the printable area at its scale, with the model
+/// where it was on the sheet (in a perspective view, the target's plane),
+/// and VPMAX works inside it; a viewport clipped by a polygon shows the
+/// whole area meanwhile. VPMIN puts back its rectangle, its clipping, its
+/// whole view and its annotation scale and returns to the sheet. Both drop
+/// the selection, as a change of space does. Each drawing keeps its own.
+fn start_vpmax(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    maximize_viewport(app, i, None)
+}
+
+/// Maximizes the viewport the cursor works in, else `picked`, else the
+/// layout's first one.
+pub(in crate::app) fn maximize_viewport(
+    app: &mut OpenCADStudio,
+    i: usize,
+    picked: Option<document::Handle>,
+) -> Option<Task<Message>> {
+    if app.tabs[i].scene.session.current_layout == "Model" {
+        app.command_line
+            .push_error(crate::t!("VPMAX: switch to a paper layout first.").as_ref());
+        return Some(Task::none());
+    }
+    // A viewport maximized in a layout since deleted, or taken away by an
+    // undo, no longer holds VPMAX back.
+    let tab = &mut app.tabs[i];
+    if tab
+        .vpmax_state
+        .as_ref()
+        .is_some_and(|saved| !saved.is_live(&tab.scene.session.document))
+    {
+        tab.vpmax_state = None;
+    }
+    if app.tabs[i].vpmax_state.is_some() {
+        app.command_line
+            .push_error(crate::t!("VPMAX: a viewport is already maximized.").as_ref());
+        return Some(Task::none());
+    }
+    let scene = &app.tabs[i].scene;
+    let Some((layout, _)) = scene
+        .session
+        .find_layout(|name| name == scene.session.current_layout)
+    else {
+        app.command_line
+            .push_error(crate::t!("VPMAX: switch to a paper layout first.").as_ref());
+        return Some(Task::none());
+    };
+    let active = scene.session.active_viewport;
+    let Some(handle) = active.or(picked).or_else(|| scene.first_user_viewport()) else {
+        app.command_line.push_error(
+            crate::t!("VPMAX: this layout has no viewport to maximize.").as_ref(),
+        );
+        return Some(Task::none());
+    };
+    let Some(document::EntityType::Viewport(vp)) = scene.session.document.get_entity(handle)
+    else {
+        app.command_line
+            .push_error(crate::t!("VPMAX: the active viewport is gone.").as_ref());
+        return Some(Task::none());
+    };
+    // VPMIN puts back the viewport as it is now.
+    let before = vp.clone();
+    let annotation_scale = scene.session.document.viewport_annotation_scale(handle);
+    // Work inside the viewport, entered as a double click enters it, which
+    // first pins a view that frames itself, so its scale is the one shown.
+    // From inside, what the cursor marked over the old rectangle goes, and
+    // the view is pinned again: an undo inside the viewport may have put
+    // back one that the sheet frames by itself.
+    let task = if active == Some(handle) {
+        app.reset_space_interaction_state();
+        app.tabs[i].scene.normalize_active_viewport_view();
+        Task::none()
+    } else {
+        app.update_space(SpaceMsg::EnterViewport(handle))
+    };
+    // Entering keeps the selection for a command that goes on in the
+    // viewport; VPMAX has none, so nothing stays selected.
+    app.tabs[i].scene.session.deselect_all();
+    app.refresh_properties();
+    let scene = &app.tabs[i].scene;
+    let Some(document::EntityType::Viewport(vp)) = scene.session.document.get_entity(handle) else {
+        return Some(task);
+    };
+    let scale =
+        crate::scene::vp_effective_scale(vp.custom_scale, vp.view_height, vp.height);
+    let ((x0, y0), (x1, y1)) = scene
+        .printable_area_limits()
+        .unwrap_or(((0.0, 0.0), (297.0, 210.0)));
+    let (uw, uh) = ((x1 - x0).max(1.0), (y1 - y0).max(1.0));
+    let center = document::types::Vector3::new(x0 + uw / 2.0, y0 + uh / 2.0, 0.0);
+    // A viewport clipped by a polygon shows the whole printable area while
+    // maximized; VPMIN clips it again.
+    if let Some(document::EntityType::Viewport(vp)) =
+        app.tabs[i].scene.session.document.get_entity_mut(handle)
+    {
+        vp.status.non_rectangular_clipping = false;
+    }
+    app.tabs[i]
+        .scene
+        .resize_viewport_keeping_model(handle, center, uw, uh);
+    app.tabs[i].scene.epochs.camera_generation += 1;
+    app.tabs[i].vpmax_state = Some(crate::app::VpMaxState {
+        layout,
+        handle,
+        viewport: before,
+        annotation_scale,
+        scale,
+    });
+    app.command_line.push_output(
+        crate::tf!(
+            "VPMAX: viewport maximized to {uw:.1}×{uh:.1} at scale {}.",
+            viewport_scale_text(scale)
+        )
+        .as_ref(),
+    );
+    Some(task)
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VPMAX", "-VPMAX"],
+    start_vpmax
+));
+
+/// Back on the sheet, as PSPACE returns to it. Leaving the viewport drops
+/// what the cursor marked; already on the sheet, that goes here.
+fn return_to_the_sheet(app: &mut OpenCADStudio, i: usize) -> Task<Message> {
+    if app.tabs[i].scene.session.active_viewport.is_none() {
+        app.reset_space_interaction_state();
+    }
+    app.update_space(SpaceMsg::ExitViewport)
+}
+
+fn start_vpmin(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    let tab = &app.tabs[i];
+    let Some(saved) = tab.vpmax_state.as_ref() else {
+        app.command_line
+            .push_error(crate::t!("VPMIN: no viewport is maximized.").as_ref());
+        return Some(Task::none());
+    };
+    let session = &tab.scene.session;
+    let live = saved.is_live(&session.document);
+    let in_its_layout = session
+        .find_layout(|name| name == session.current_layout)
+        .is_some_and(|(layout, _)| layout == saved.layout);
+    if live && !in_its_layout {
+        let name = match session.document.objects.get(&saved.layout) {
+            Some(document::objects::ObjectType::Layout(layout)) => layout.name.clone(),
+            _ => String::new(),
+        };
+        app.command_line.push_error(
+            crate::tf!(
+                "VPMIN: return to layout '{}' before restoring the viewport.",
+                name
+            )
+            .as_ref(),
+        );
+        return Some(Task::none());
+    }
+    let Some(saved) = app.tabs[i].vpmax_state.take() else {
+        return Some(Task::none());
+    };
+    let viewport = if live {
+        app.tabs[i]
+            .scene
+            .session
+            .document
+            .get_entity_mut(saved.handle)
+    } else {
+        None
+    };
+    let Some(document::EntityType::Viewport(vp)) = viewport else {
+        // An undo took the viewport away, or its layout went. In its layout
+        // VPMIN still ends on the sheet.
+        app.command_line
+            .push_error(crate::t!("VPMIN: the maximized viewport is gone.").as_ref());
+        let task = if in_its_layout {
+            return_to_the_sheet(app, i)
+        } else {
+            Task::none()
+        };
+        return Some(task);
+    };
+    // The rectangle and the whole view as they were before VPMAX: what was
+    // zoomed, panned, turned or clipped while maximized goes, and the rest
+    // (lock, frozen layers) stays as it is now.
+    let before = &saved.viewport;
+    vp.center = before.center;
+    vp.width = before.width;
+    vp.height = before.height;
+    vp.view_target = before.view_target;
+    vp.view_center = before.view_center;
+    vp.view_height = before.view_height;
+    vp.custom_scale = before.custom_scale;
+    vp.view_direction = before.view_direction;
+    vp.twist_angle = before.twist_angle;
+    vp.lens_length = before.lens_length;
+    vp.front_clip_z = before.front_clip_z;
+    vp.back_clip_z = before.back_clip_z;
+    vp.status.perspective = before.status.perspective;
+    vp.status.non_rectangular_clipping = before.status.non_rectangular_clipping;
+    vp.status.front_clipping = before.status.front_clipping;
+    vp.status.back_clipping = before.status.back_clipping;
+    vp.status.front_clip_not_at_eye = before.status.front_clip_not_at_eye;
+    // A scale picked while maximized also named the annotation scale, which
+    // goes back with the scale. A scale deleted meanwhile is not named again.
+    let doc = &mut app.tabs[i].scene.session.document;
+    if doc.viewport_annotation_scale(saved.handle) != saved.annotation_scale {
+        let scale = saved.annotation_scale.filter(|scale| {
+            matches!(
+                doc.objects.get(scale),
+                Some(document::objects::ObjectType::Scale(_))
+            )
+        });
+        match scale {
+            Some(scale) => doc.set_viewport_annotation_scale(saved.handle, scale),
+            None => {
+                if let Some(record) =
+                    doc.xrecord_mut(saved.handle, "ASDK_XREC_ANNOTATION_SCALE_INFO")
+                {
+                    // Also drops the record's DWG reference to the scale.
+                    record.remove_by_code(340);
+                }
+            }
+        }
+    }
+    app.tabs[i].scene.notify_viewport_changed(saved.handle);
+    app.tabs[i].scene.epochs.camera_generation += 1;
+    app.tabs[i].dirty = true;
+    let task = return_to_the_sheet(app, i);
+    app.command_line.push_output(
+        crate::tf!(
+            "VPMIN: viewport restored to {:.1}×{:.1} at scale {}.",
+            before.width,
+            before.height,
+            viewport_scale_text(saved.scale)
+        )
+        .as_ref(),
+    );
+    Some(task)
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VPMIN", "-VPMIN"],
+    start_vpmin
+));
+
+impl OpenCADStudio {
+    /// Put back, as VPMIN does, the viewport VPMAX maximized in drawing `i`
+    /// when it is maximized in the layout on screen; `None` when there is no
+    /// such viewport. For work on the sheet that the maximized viewport would
+    /// get wrong: what it changes stays when VPMIN later puts back the
+    /// viewport, and an undo would give back the maximized one.
+    pub(in crate::app) fn put_back_maximized_viewport(
+        &mut self,
+        i: usize,
+    ) -> Option<Task<Message>> {
+        let tab = &self.tabs[i];
+        let saved = tab.vpmax_state.as_ref()?;
+        let session = &tab.scene.session;
+        let here = saved.is_live(&session.document)
+            && session
+                .find_layout(|name| name == session.current_layout)
+                .is_some_and(|(layout, _)| layout == saved.layout);
+        if !here {
+            return None;
+        }
+        start_vpmin(self, "VPMIN", i)
+    }
+}
+
+/// ── VPCLIP — clip a viewport by a boundary, or delete its clip ──
+/// A viewport maximized in the layout goes back first, as VPMIN puts it
+/// back: the boundary is drawn over the viewport as it stays on the sheet,
+/// Delete is offered for the clip it had, and an undo takes back only the
+/// clip.
+fn start_vpclip(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let restored = app.put_back_maximized_viewport(i);
+    let command = crate::modules::layout::mview::MviewCommand::vpclip_select();
+    app.command_line.push_info(&command.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(command));
+    let task = app.finish_dispatch(command_text);
+    Some(match restored {
+        Some(restored) => Task::batch([restored, task]),
+        None => task,
+    })
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VPCLIP"],
+    start_vpclip
+));
+
+/// ── VPLAYER — per-viewport layer freeze/thaw ──────────────────
+fn start_vplayer(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let scene = &app.tabs[i].scene;
+    if scene.session.current_layout == "Model" {
+        app.command_line.push_error(
+            crate::t!("VPLAYER: switch to a paper space layout first.").as_ref(),
+        );
+    } else if scene.session.active_viewport.is_none() {
+        app.command_line.push_error(
+            crate::t!("VPLAYER: enter a viewport first (double-click or MS).").as_ref(),
+        );
+    } else {
+        use crate::modules::layout::vplayer::VplayerCommand;
+        let vp_handle = scene.session.active_viewport.unwrap();
+        // Collect current frozen layer names for display.
+        let frozen_names: Vec<String> = {
+            if let Some(document::EntityType::Viewport(vp)) =
+                scene.session.document.get_entity(vp_handle)
+            {
+                vp.frozen_layers
+                    .iter()
+                    .filter_map(|h| {
+                        scene
+                            .session.document
+                            .layers
+                            .iter()
+                            .find(|l| l.handle == *h)
+                            .map(|l| l.name.clone())
+                    })
+                    .collect()
+            } else {
+                vec![]
+            }
+        };
+        if frozen_names.is_empty() {
+            app.command_line.push_info(
+                crate::t!("VPLAYER: no frozen layers in active viewport.").as_ref(),
+            );
+        } else {
+            app.command_line.push_info(
+                crate::tf!("VPLAYER: frozen layers: {}", frozen_names.join(", "))
+                    .as_ref(),
+            );
+        }
+        let new_cmd = VplayerCommand::new(vp_handle);
+        app.command_line.push_info(&new_cmd.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(new_cmd));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VPLAYER"],
+    start_vplayer
+));
+
+/// ── Draw Order ────────────────────────────────────────────────
+/// TEXTTOFRONT / TEXTTOBACK — move every text and dimension object to
+/// the front (or back) of the draw order via the DRAWORDER machinery.
+fn start_texttofront(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let to_front = cmd.ends_with("FRONT");
+    let block_handle = app.tabs[i].scene.interaction_block_handle();
+    let handles: rustc_hash::FxHashSet<document::Handle> = app.tabs[i]
+        .scene
+        .session.document
+        .entities()
+        .filter(|e| {
+            let c = e.common();
+            (c.owner_handle == block_handle || c.owner_handle.is_null())
+                && matches!(
+                    e,
+                    document::EntityType::Text(_)
+                        | document::EntityType::MText(_)
+                        | document::EntityType::Dimension(_)
+                )
+        })
+        .map(|e| e.common().handle)
+        .collect();
+    if handles.is_empty() {
+        app.command_line
+            .push_info(crate::tf!("{cmd}: no text or dimension objects.").as_ref());
+        return Some(Task::none());
+    }
+    app.tabs[i].scene.replace_selection(handles);
+    app.dispatch_families(
+        if to_front {
+            "DRAWORDER FRONT"
+        } else {
+            "DRAWORDER BACK"
+        },
+        i,
+    )
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["TEXTTOFRONT", "TEXTTOBACK"],
+    start_texttofront
+));
+
+fn start_draworder_front(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let selected: Vec<document::Handle> = app.tabs[i]
+        .scene
+        .selected_entities()
+        .iter()
+        .map(|(h, _)| *h)
+        .collect();
+    if selected.is_empty() {
+        use crate::modules::draw::select::SelectObjectsCommand;
+        let selection = SelectObjectsCommand::plain("DRAWORDER", cmd);
+        app.command_line.push_info(&selection.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(selection));
+    } else if matches!(cmd, "DRAWORDER_ABOVE" | "DRAWORDER_UNDER") {
+        let command =
+            DrawOrderCommand::for_reference_pick(selected, cmd == "DRAWORDER_ABOVE");
+        app.command_line.push_info(&command.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(command));
+    } else {
+        let primitive = if cmd == "DRAWORDER_FRONT" {
+            "DRAWORDER FRONT"
+        } else {
+            "DRAWORDER BACK"
+        };
+        return Some(app.apply_cmd_result(crate::command::CmdResult::Relaunch(
+            primitive.to_string(),
+            selected,
+        )));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &[
+        "DRAWORDER_FRONT",
+        "DRAWORDER_BACK",
+        "DRAWORDER_ABOVE",
+        "DRAWORDER_UNDER"
+    ],
+    start_draworder_front
+));
+
+/// CUIEXPORT <path> — write the keyboard-shortcut customizations
+/// (the drawing-independent CUI data) to a plain "KEY COMMAND" file.
+fn start_cuiexport_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let path = cmd.trim_start_matches("CUIEXPORT").trim();
+    if path.is_empty() {
+        app.command_line.push_error(
+            crate::t!(
+                "Usage: CUIEXPORT <path> — save the keyboard shortcuts to a file."
+            )
+            .as_ref(),
+        );
+        return Some(Task::none());
+    }
+    let mut keys: Vec<(&String, &String)> = app.shortcut_editor.shortcut_bindings.iter().collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    let text: String = keys.iter().map(|(k, v)| format!("{k} {v}\n")).collect();
+    let count = app.shortcut_editor.shortcut_bindings.len();
+    match std::fs::write(path, text) {
+        Ok(()) => app.command_line.push_output(
+            crate::tf!("CUIEXPORT: wrote {count} shortcut(s) to \"{path}\".").as_ref(),
+        ),
+        Err(e) => app
+            .command_line
+            .push_error(crate::tf!("CUIEXPORT: cannot write \"{path}\": {e}").as_ref()),
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "CUIEXPORT ",
+    start: start_cuiexport_args,
+});
+
+fn start_vpscale_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let value = cmd
+        .strip_prefix("VPSCALE")
+        .map(|rest| rest.trim().to_string())
+        .unwrap_or_default();
+    let scene = &app.tabs[i].scene;
+    if scene.session.current_layout == "Model" {
+        app.command_line
+            .push_error(crate::t!("VPSCALE: switch to a paper layout first.").as_ref());
+    } else {
+        let target = scene
+            .session.selection_set.selected
+            .iter()
+            .copied()
+            .find(|handle| {
+                // The sheet viewport is told by the layout's stored order, not
+                // by its number: some drawings number it 2.
+                matches!(
+                    scene.session.document.get_entity(*handle),
+                    Some(document::EntityType::Viewport(_))
+                ) && !scene.is_sheet_viewport_handle(*handle)
+            })
+            .or_else(|| scene.layout_viewport_handles().into_iter().next());
+        let Some(target) = target else {
+            app.command_line.push_error(
+                crate::t!("VPSCALE: no layout viewport to scale.").as_ref(),
+            );
+            return Some(Task::none());
+        };
+        if value.is_empty() || value == "?" {
+            let report = describe_viewport_scale(&app.tabs[i].scene, target);
+            app.command_line.push_output(&report);
+            return Some(Task::none());
+        }
+        // A named scale in the drawing's own list wins; otherwise
+        // accept a ratio (1:40), a sheet scale like the standard
+        // ones, or a bare paper/model factor. Either goes through
+        // the same path ZOOM nXP uses.
+        // The picker exposes effective viewport factors, whereas
+        // scale_ratio intentionally exposes the drawing's raw
+        // paper/drawing units for page setups.
+        let factor = scene
+            .scale_list()
+            .into_iter()
+            .find(|(name, _, _)| name.eq_ignore_ascii_case(&value))
+            .map(|(_, _, factor)| factor)
+            .or_else(|| {
+                parse_viewport_scale(&value, scene.default_scale_unit_factor())
+            });
+        let applied = factor
+            .map(|factor| {
+                app.tabs[i]
+                    .scene
+                    .set_viewport_scale_factor_for(target, factor)
+            })
+            .unwrap_or(false);
+        if applied {
+            app.push_undo_snapshot(i, "VPSCALE");
+            app.tabs[i].dirty = true;
+            let report = describe_viewport_scale(&app.tabs[i].scene, target);
+            app.command_line.push_output(&report);
+        } else {
+            app.command_line.push_error(
+                crate::tf!("VPSCALE: cannot apply '{value}' (locked viewport or unknown scale).")
+                    .as_ref(),
+            );
+        }
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "VPSCALE ",
+    start: start_vpscale_args,
+});
+
+fn start_vplock_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let value = cmd
+        .strip_prefix("VPLOCK")
+        .map(|rest| rest.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let scene = &app.tabs[i].scene;
+    if scene.session.current_layout == "Model" {
+        app.command_line
+            .push_error(crate::t!("VPLOCK: switch to a paper layout first.").as_ref());
+    } else {
+        let target = scene
+            .session.selection_set.selected
+            .iter()
+            .copied()
+            .find(|handle| {
+                // The sheet viewport is told by the layout's stored order, not
+                // by its number: some drawings number it 2.
+                matches!(
+                    scene.session.document.get_entity(*handle),
+                    Some(document::EntityType::Viewport(_))
+                ) && !scene.is_sheet_viewport_handle(*handle)
+            })
+            .or_else(|| scene.layout_viewport_handles().into_iter().next());
+        let Some(target) = target else {
+            app.command_line
+                .push_error(crate::t!("VPLOCK: no layout viewport to lock.").as_ref());
+            return Some(Task::none());
+        };
+        let current = matches!(
+            scene.session.document.get_entity(target),
+            Some(document::EntityType::Viewport(vp)) if vp.status.locked
+        );
+        let next = match value.as_str() {
+            "" | "TOGGLE" => Some(!current),
+            "ON" | "YES" | "1" => Some(true),
+            "OFF" | "NO" | "0" => Some(false),
+            "?" => None,
+            _ => {
+                app.command_line.push_error(
+                    crate::t!("VPLOCK: expected ON, OFF or TOGGLE.").as_ref(),
+                );
+                return Some(Task::none());
+            }
+        };
+        if let Some(next) = next {
+            app.push_undo_snapshot(i, "VPLOCK");
+            if let Some(document::EntityType::Viewport(vp)) =
+                app.tabs[i].scene.session.document.get_entity_mut(target)
+            {
+                vp.status.locked = next;
+            }
+            app.tabs[i].dirty = true;
+            app.command_line.push_output(&crate::tf!(
+                "VPLOCK: viewport display {}.",
+                if next { "locked" } else { "unlocked" }
+            ));
+        } else {
+            app.command_line.push_output(&crate::tf!(
+                "VPLOCK: viewport is {}.",
+                if current { "locked" } else { "unlocked" }
+            ));
+        }
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "VPLOCK ",
+    start: start_vplock_args,
+});
+
+fn start_draworder_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    let option = parts.get(1).unwrap_or(&"").to_uppercase();
+    let i = app.active_tab;
+    let selected: Vec<document::Handle> = app.tabs[i]
+        .scene
+        .selected_entities()
+        .iter()
+        .map(|(h, _)| *h)
+        .filter(|handle| !app.tabs[i].scene.is_layer_locked(*handle))
+        .collect();
+    if selected.is_empty() {
+        app.command_line
+            .push_error(crate::t!("DRAWORDER: select entities first.").as_ref());
+    } else {
+        let relative_above = match option.as_str() {
+            "A" | "ABOVE" => Some(true),
+            "U" | "UNDER" | "BELOW" => Some(false),
+            _ => None,
+        };
+        let references: Vec<_> = parts
+            .iter()
+            .skip(2)
+            .filter_map(|text| {
+                u64::from_str_radix(
+                    text.trim_start_matches("0x").trim_start_matches("0X"),
+                    16,
+                )
+                .ok()
+                .map(document::Handle::new)
+            })
+            .filter(|handle| !selected.contains(handle))
+            .collect();
+        let to_front_opt = match option.as_str() {
+            "F" | "FRONT" => Some(true),
+            "B" | "BACK" => Some(false),
+            _ => None,
+        };
+
+        let relative = relative_above.map(|above| (above, references.as_slice()));
+        let applicable = to_front_opt.is_some()
+            || relative.is_some_and(|(above, references)| {
+                assign_relative_group_keys(
+                    &app.tabs[i].scene.session.document,
+                    app.tabs[i].scene.interaction_block_handle(),
+                    &selected,
+                    references,
+                    above,
+                )
+                .is_some()
+            });
+        if applicable {
+            app.push_undo_snapshot(i, "DRAWORDER");
+            match app.apply_draw_order(i, &selected, to_front_opt, relative) {
+                Some(None) => app.command_line.push_info(
+                    crate::t!(
+                        "DRAWORDER: selection reordered relative to reference objects."
+                    )
+                    .as_ref(),
+                ),
+                Some(Some(to_front)) => {
+                    let dir = if to_front { "front" } else { "back" };
+                    app.command_line.push_info(
+                        crate::tf!(
+                            "DRAWORDER: moved {} entities to {}.",
+                            selected.len(),
+                            dir
+                        )
+                        .as_ref(),
+                    );
+                }
+                None => {}
+            }
+        } else {
+            app.command_line.push_error(
+                crate::t!("Usage: DRAWORDER F|FRONT | B|BACK | A|ABOVE <handle> | U|UNDER <handle>").as_ref()
+            );
+        }
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "DRAWORDER ",
+    start: start_draworder_args,
+});
+
+/// VISUALSTYLES <name> — put the active viewport in one of the seven
+/// render modes. The style-definition manager is not modelled.
+fn start_visualstyles_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    use crate::modules::view::visual_style;
+    let name = cmd.strip_prefix("VISUALSTYLES").unwrap_or("").trim();
+    match visual_style::mode_for_keyword(name) {
+        Some(mode) => return Some(Task::done(Message::RenderMenu(RenderMenuMsg::SetRenderMode(mode)))),
+        // Listed from the table, so the names offered are the names
+        // that work.
+        None => app
+            .command_line
+            .push_info(crate::t!(visual_style::keyword_prompt()).as_ref()),
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "VISUALSTYLES ",
+    start: start_visualstyles_args,
+});
+
+/// The command a dialog belongs to, for its help page.
+fn dialog_help_topic(kind: ModalKind) -> Option<&'static str> {
+    Some(match kind {
+        ModalKind::Options => "OPTIONS",
+        ModalKind::Aliases => "ALIASEDIT",
+        ModalKind::Shortcuts => "SHORTCUTS",
+        ModalKind::Filter => "FILTER",
+        ModalKind::QuickSelect => "QSELECT",
+        ModalKind::LayerStateManager | ModalKind::LayerStateEditor => "LAYERSTATE",
+        ModalKind::LayerTranslator => "LAYTRANS",
+        ModalKind::DrawingUnits => "UNITS",
+        ModalKind::RibbonCustomize => "CUI",
+        ModalKind::BlockDefinition => "BLOCK",
+        ModalKind::PdfAttach => "PDFATTACH",
+        ModalKind::PointCloudAttach => "POINTCLOUDATTACH",
+        ModalKind::XrefAttach => "XATTACH",
+        ModalKind::WriteBlock => "WBLOCK",
+        ModalKind::GeometricTolerance => "TOLERANCE",
+        ModalKind::AttDef => "ATTDEF",
+        ModalKind::AttMan => "BATTMAN",
+        ModalKind::Field => "FIELD",
+        ModalKind::DraftingSettings => "DSETTINGS",
+        ModalKind::Plot | ModalKind::PlotPreview => "PLOT",
+        ModalKind::PrintAll => "PUBLISH",
+        ModalKind::MultiPlot => "PUBLISH",
+        ModalKind::LayoutManager => "PAGESETUP",
+        ModalKind::TextStyle => "STYLE",
+        ModalKind::TableStyle => "TABLESTYLE",
+        ModalKind::MlStyle => "MLSTYLE",
+        ModalKind::MLeaderStyle => "MLEADERSTYLE",
+        ModalKind::DimStyle => "DIMSTYLE",
+        ModalKind::LinetypeManager => "LINETYPE",
+        ModalKind::Rename => "RENAME",
+        ModalKind::Purge => "PURGE",
+        ModalKind::DrawingProperties => "DWGPROPS",
+        ModalKind::GeographicLocation => "GEOGRAPHICLOCATION",
+        ModalKind::ReviewNote => "REVIEWNOTE",
+        ModalKind::SelectSimilarSettings => "SELECTSIMILAR",
+        ModalKind::FindReplace => "FIND",
+        ModalKind::Overkill => "OVERKILL",
+        ModalKind::ArrayClassic => "ARRAYCLASSIC",
+        ModalKind::ConformSurface => "CONFORMSURFACE",
+        ModalKind::CompositeSurface => "CREATECOMPOSITESURFACE",
+        ModalKind::SurfaceElevations => "SURFACEELEVATIONS",
+        ModalKind::ShrinkWrap => "SHRINKWRAP",
+        ModalKind::SurfaceOffset => "SURFACEOFFSET",
+        ModalKind::CutFillMap => "CUTFILLMAP",
+        ModalKind::ChangeElevation => "CHANGEELEVATION",
+        ModalKind::ConformString => "CONFORMSTRING",
+        ModalKind::ExtendGrade => "EXTENDGRADE",
+        ModalKind::ConformDrainage => "CONFORMDRAINAGE",
+        ModalKind::McExport => "MCEXPORT",
+        ModalKind::ConformPoint => "CONFORMPOINT",
+        ModalKind::PointStyle => "PTYPE",
+        ModalKind::AttributeEditor => "EATTEDIT",
+        ModalKind::VisualStyles => "VISUALSTYLES",
+        ModalKind::ScaleManager => "SCALELISTEDIT",
+        ModalKind::InsertTable => "TABLE",
+        ModalKind::DataLinkManager => "DATALINK",
+        ModalKind::DataExtraction => "DATAEXTRACTION",
+        ModalKind::Spell => "SPELL",
+        ModalKind::Txt2MtxtSettings => "TXT2MTXT",
+        ModalKind::MatchPropSettings => "MATCHPROP",
+        ModalKind::PluginManager => "PLUGINS",
+        _ => return None,
+    })
+}
+
+impl OpenCADStudio {
+    /// What F1 / HELP without a name is about: the dialog that is up, else the
+    /// running command, else the command or variable name typed on the
+    /// command line, else the focused tool window. `None` opens the help
+    /// home page.
+    pub(in crate::app) fn help_context(&self) -> Option<String> {
+        if let Some(topic) = self.active_modal.and_then(dialog_help_topic) {
+            return Some(topic.to_string());
+        }
+        if let Some(command) = self.tabs[self.active_tab].active_cmd.as_ref() {
+            return Some(command.name().to_string());
+        }
+        if let Some(typed) = self.command_line.input.split_whitespace().next() {
+            let typed = typed.to_ascii_uppercase();
+            return Some(self.resolve_alias(&typed).unwrap_or(typed));
+        }
+        self.tool_ui
+            .tool_focus
+            .and_then(dialog_help_topic)
+            .map(str::to_string)
+    }
+
+    /// Opens the help page of `topic` (the home page for `None`).
+    pub(in crate::app) fn open_help(&mut self, topic: Option<&str>) -> Task<Message> {
+        let url = help_url(topic);
+        self.command_line
+            .push_info(crate::tf!("Opening help: {}", url).as_ref());
+        crate::sys::open_url(&url, self.windows.main_window)
+    }
+}
+
+/// HELP opens the wiki; without a name (F1, which runs transparently) it
+/// opens the page of what is in hand ([`OpenCADStudio::help_context`]), and
+/// `HELP <name>` opens the page of a command or alias, or searches the wiki.
+fn start_help_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let topic = match command_text.strip_prefix("HELP").map(str::trim) {
+        Some(name) if !name.is_empty() => {
+            let name = name.to_ascii_uppercase();
+            Some(app.resolve_alias(&name).unwrap_or(name))
+        }
+        _ => app.help_context(),
+    };
+    Some(app.open_help(topic.as_deref()))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["HELP"],
+    start_help_args
+));
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "HELP ",
+    start: start_help_args,
+});
+
+fn start_useri_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let is_real = cmd.starts_with("USERR");
+    let rest = if is_real {
+        cmd.trim_start_matches("USERR").trim()
+    } else {
+        cmd.trim_start_matches("USERI").trim()
+    };
+    let parts: Vec<&str> = rest.splitn(2, ' ').collect();
+    let slot: Option<usize> = parts.first().and_then(|s| s.parse().ok());
+    let value = parts.get(1).copied().unwrap_or("").trim();
+    let i = app.active_tab;
+    let h = &mut app.tabs[i].scene.session.document.header;
+    match (slot, value, is_real) {
+        (Some(n @ 1..=5), v, true) => {
+            if let Ok(val) = v.parse::<f64>() {
+                match n {
+                    1 => h.user_real1 = val,
+                    2 => h.user_real2 = val,
+                    3 => h.user_real3 = val,
+                    4 => h.user_real4 = val,
+                    _ => h.user_real5 = val,
+                }
+                app.tabs[i].dirty = true;
+                app.command_line
+                    .push_output(crate::tf!("USERR{n} = {val}").as_ref());
+            } else {
+                app.command_line
+                    .push_error(crate::t!("Usage: USERR <1-5> <real>").as_ref());
+            }
+        }
+        (Some(n @ 1..=5), v, false) => {
+            if let Ok(val) = v.parse::<i16>() {
+                match n {
+                    1 => h.user_int1 = val,
+                    2 => h.user_int2 = val,
+                    3 => h.user_int3 = val,
+                    4 => h.user_int4 = val,
+                    _ => h.user_int5 = val,
+                }
+                app.tabs[i].dirty = true;
+                app.command_line
+                    .push_output(crate::tf!("USERI{n} = {val}").as_ref());
+            } else {
+                app.command_line
+                    .push_error(crate::t!("Usage: USERI <1-5> <integer>").as_ref());
+            }
+        }
+        _ => app.command_line.push_error(
+            crate::t!("Usage: USERI <1-5> <int> | USERR <1-5> <real>").as_ref(),
+        ),
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "USERI ",
+    start: start_useri_args,
+});
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "USERR ",
+    start: start_useri_args,
+});
+
+fn start_cuiimport_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let path = cmd
+        .trim_start_matches("CUIIMPORT")
+        .trim_start_matches("CUILOAD")
+        .trim();
+    if path.is_empty() {
+        app.command_line.push_error(
+            crate::t!("Usage: CUIIMPORT <path> — load keyboard shortcuts from a file.")
+                .as_ref(),
+        );
+        return Some(Task::none());
+    }
+    Some(app.import_shortcuts_file(path))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "CUIIMPORT ",
+    start: start_cuiimport_args,
+});
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "CUILOAD ",
+    start: start_cuiimport_args,
+});
+
+/// ── Keyboard Shortcuts panel ──────────────────────────────────
+fn start_shortcuts_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let raw_rest = cmd.trim_start_matches("SHORTCUTS").trim();
+    let parts: Vec<&str> = raw_rest.splitn(3, ' ').collect();
+    let sub = parts.first().map(|s| s.to_uppercase()).unwrap_or_default();
+    match sub.as_str() {
+        "" | "LIST" | "?" => {
+            return Some(Task::done(Message::ShortcutsPanel(ShortcutsPanelMsg::Open)));
+        }
+        "SET" | "S" => {
+            // SHORTCUTS SET <key> <command>
+            // e.g. SHORTCUTS SET CTRL+D DIST
+            let key = parts.get(1).map(|s| s.to_uppercase()).unwrap_or_default();
+            let cmd_str = parts.get(2).map(|s| s.to_uppercase()).unwrap_or_default();
+            if key.is_empty() || cmd_str.is_empty() {
+                app.command_line.push_error(crate::t!("Usage: SHORTCUTS SET <key> <command>  e.g. SHORTCUTS SET CTRL+D DIST").as_ref());
+            } else {
+                let key = crate::app::shortcuts::normalize_key(&key);
+                if key.is_empty() {
+                    app.command_line.push_error(crate::t!("Usage: SHORTCUTS SET <key> <command>  e.g. SHORTCUTS SET CTRL+D DIST").as_ref());
+                } else {
+                    app.shortcut_editor.shortcut_bindings.insert(key.clone(), cmd_str.clone());
+                    crate::app::shortcuts::sync_space_dispatch_flag(
+                        &app.shortcut_editor.shortcut_bindings,
+                    );
+                    app.persist_settings_if_changed();
+                    app.command_line.push_output(
+                        crate::tf!("Shortcut set: {key} → {cmd_str}").as_ref(),
+                    );
+                }
+            }
+        }
+        "CLEAR" | "DELETE" | "REMOVE" => {
+            let key = parts.get(1).map(|s| s.to_uppercase()).unwrap_or_default();
+            if key.is_empty() {
+                app.command_line
+                    .push_error(crate::t!("Usage: SHORTCUTS CLEAR <key>").as_ref());
+            } else if app
+                .shortcut_editor.shortcut_bindings
+                .remove(&crate::app::shortcuts::normalize_key(&key))
+                .is_some()
+            {
+                crate::app::shortcuts::sync_space_dispatch_flag(
+                    &app.shortcut_editor.shortcut_bindings,
+                );
+                app.persist_settings_if_changed();
+                app.command_line
+                    .push_output(crate::tf!("Shortcut '{key}' removed.").as_ref());
+            } else {
+                app.command_line
+                    .push_error(crate::tf!("Shortcut '{key}' not found.").as_ref());
+            }
+        }
+        _ => {
+            app.command_line.push_error(
+                crate::t!("Usage: SHORTCUTS LIST | SET <key> <cmd> | CLEAR <key>")
+                    .as_ref(),
+            );
+        }
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SHORTCUTS"],
+    start_shortcuts_args
+));
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "SHORTCUTS ",
+    start: start_shortcuts_args,
+});
+
+fn start_alignspace_model_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let points: Vec<glam::DVec2> = cmd["ALIGNSPACE_MODEL ".len()..]
+        .split_whitespace()
+        .filter_map(|v| v.parse::<f64>().ok())
+        .collect::<Vec<_>>()
+        .chunks_exact(3)
+        .map(|p| glam::DVec2::new(p[0], p[1]))
+        .collect();
+    let Some((viewport, model)) = app.pending.alignspace_pending.take() else {
+        return Some(Task::none());
+    };
+    if cmd.starts_with("ALIGNSPACE_MODEL ") {
+        use crate::modules::layout::alignspace::AlignSpacePointsCommand;
+        let command = AlignSpacePointsCommand::paper(points.len());
+        app.command_line.push_info(&command.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(command));
+        app.pending.alignspace_pending = Some((viewport, points));
+        app.viewport_switch_keeps_command = true;
+        return Some(Task::done(Message::Space(SpaceMsg::ExitViewport)));
+    }
+    if app.tabs[i]
+        .scene
+        .align_viewport_view(viewport, &model, &points)
+    {
+        app.push_undo_snapshot(i, "ALIGNSPACE");
+        app.tabs[i].dirty = true;
+        let report = describe_viewport_scale(&app.tabs[i].scene, viewport);
+        app.command_line.push_output(&report);
+    } else {
+        app.command_line.push_error(
+            crate::t!("ALIGNSPACE: the points must not coincide.").as_ref(),
+        );
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "ALIGNSPACE_MODEL ",
+    start: start_alignspace_model_args,
+});
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "ALIGNSPACE_PAPER ",
+    start: start_alignspace_model_args,
+});
+
+fn start_chspace_target_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let Some(handles) = app.pending.chspace_pending.take() else {
+        return Some(Task::none());
+    };
+    let scene = &app.tabs[i].scene;
+    let Some(frame) = scene
+        .session.active_viewport
+        .and_then(|vp| scene.viewport_frame(vp))
+        .filter(crate::scene::viewport_ref::ViewportFrame::is_plan)
+    else {
+        app.command_line.push_error(
+            crate::t!("CHSPACE: No plan-view viewport to change space through.")
+                .as_ref(),
+        );
+        return Some(Task::none());
+    };
+    app.chspace_through(i, handles, false, frame);
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["CHSPACE_TARGET"],
+    start_chspace_target_args
+));
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "CHSPACE_TARGET ",
+    start: start_chspace_target_args,
+});
+
+/// Edit a USERI1..USERI5 / USERR1..USERR5 slot. Lets the user
+/// store drawing-scoped scalars (and save them through round-trip)
+/// even though we don't have a LISP / DIESEL runtime yet.
+/// USERI 1 42        → header.user_int1 = 42
+/// USERR 3 1.5e-3    → header.user_real3 = 0.0015
+fn start_useri(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    use crate::command::UserRegCommand;
+    let name = if cmd == "USERR" { "USERR" } else { "USERI" };
+    let c = UserRegCommand::new(name);
+    app.command_line.push_info(&c.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(c));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["USERI", "USERR"],
+    start_useri
+));
+
+fn start_parameters(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    // Inside a block edit session the command names the definition's
+    // parameters, which the docked manager lists and edits; the global
+    // formula modal is what is left when no definition is open.
+    if app.tabs[app.active_tab]
+        .active_block_edit_session()
+        .is_some()
+    {
+        let id = crate::ui::dock::PanelId::ParametersManager;
+        let open = !app.dock_panel_visible(id);
+        return Some(app.dock_set_open(id, open));
+    }
+    Some(Task::done(Message::NamedParameters(NamedParametersMsg::Open)))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PARAMETERS"],
+    start_parameters
+));
+
+/// ── VPSCALE / VPLOCK — per-viewport plot scale and lock ──────
+/// A layout viewport is the only place a repeatable plot scale can
+/// live, so both commands refuse to run in model space.
+fn start_vpscale(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.tabs[i].scene.session.current_layout == "Model" {
+        app.command_line
+            .push_error(crate::t!("VPSCALE: switch to a paper layout first.").as_ref());
+    } else {
+        use crate::command::ValuePromptCommand;
+        let c = ValuePromptCommand::new(
+            "VPSCALE",
+            "VPSCALE  Enter scale (1:50, 0.02 or ? to list) <current>:",
+        );
+        app.command_line.push_info(&c.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(c));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VPSCALE", "-VPSCALE"],
+    start_vpscale
+));
+
+fn start_vplock(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.tabs[i].scene.session.current_layout == "Model" {
+        app.command_line
+            .push_error(crate::t!("VPLOCK: switch to a paper layout first.").as_ref());
+    } else {
+        use crate::command::ValuePromptCommand;
+        let c =
+            ValuePromptCommand::new("VPLOCK", "VPLOCK  Enter ON/OFF/TOGGLE <toggle>:");
+        app.command_line.push_info(&c.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(c));
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VPLOCK", "-VPLOCK"],
+    start_vplock
+));
+
+/// ── CHSPACE — move objects between model and paper space through
+/// a viewport, keeping their apparent size and place (#1428).
+/// Inside a viewport the selection goes to the sheet; on the
+/// sheet it goes into the model through the viewport under it.
+fn start_chspace(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let handles: Vec<document::Handle> = app.tabs[i]
+        .scene
+        .selected_entities()
+        .into_iter()
+        .map(|(h, _)| h)
+        .collect();
+    if app.tabs[i].scene.session.current_layout == "Model" {
+        app.command_line.push_error(
+            crate::t!("CHSPACE: Command not allowed in the Model tab.").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    if handles.is_empty() {
+        use crate::modules::draw::select::SelectObjectsCommand;
+        let cmd = SelectObjectsCommand::new("CHSPACE");
+        app.command_line.push_info(&cmd.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(cmd));
+        return Some(Task::none());
+    }
+    // From the sheet with several viewports, ask which one the
+    // objects go into; Ctrl+R or a double-click makes it current.
+    if app.tabs[i].scene.session.active_viewport.is_none()
+        && app.tabs[i].scene.viewport_list().len() > 1
+    {
+        use crate::command::ValuePromptCommand;
+        app.pending.chspace_pending = Some(handles);
+        let c = ValuePromptCommand::new(
+            "CHSPACE_TARGET",
+            "CHSPACE  Set the TARGET viewport active and press ENTER to continue:",
+        );
+        app.command_line.push_info(&c.prompt());
+        app.tabs[i].active_cmd = Some(Box::new(c));
+        return Some(Task::none());
+    }
+    let scene = &app.tabs[i].scene;
+    let to_paper = scene.session.active_viewport.is_some();
+    let frame = match scene.session.active_viewport {
+        Some(vp) => scene.viewport_frame(vp),
+        None => {
+            // The viewport under the middle of the selection.
+            let (mut lo, mut hi) = (glam::DVec2::MAX, glam::DVec2::MIN);
+            for wire in scene.wire_models_for(&handles) {
+                let [x0, y0, x1, y1] = wire.aabb.map(f64::from);
+                if [x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+                    lo = lo.min(glam::DVec2::new(x0, y0));
+                    hi = hi.max(glam::DVec2::new(x1, y1));
+                }
+            }
+            let mid = (lo + hi) * 0.5;
+            mid.is_finite()
+                .then(|| scene.viewport_frames_at_paper_point(mid.extend(0.0)))
+                .and_then(|frames| frames.into_iter().next())
+        }
+    };
+    let Some(frame) = frame.filter(crate::scene::viewport_ref::ViewportFrame::is_plan) else {
+        app.command_line.push_error(
+            crate::t!("CHSPACE: No plan-view viewport to change space through.")
+                .as_ref(),
+        );
+        return Some(Task::none());
+    };
+    app.chspace_through(i, handles, to_paper, frame);
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CHSPACE"],
+    start_chspace
+));
+
+/// HATCHTOBACK ÔÇö move every hatch object in the active space to the back of the draw order.
+fn start_hatchtoback(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    use document::objects::ObjectType;
+    let block_handle = app.tabs[i].scene.interaction_block_handle();
+    let doc_ref = &app.tabs[i].scene.session.document;
+
+    // 1. Read existing SortEntitiesTable overrides.
+    let mut overrides: Option<rustc_hash::FxHashMap<u64, u64>> = None;
+    for obj in doc_ref.objects.values() {
+        if let ObjectType::SortEntitiesTable(t) = obj {
+            if t.block_owner_handle == block_handle {
+                if !t.is_empty() {
+                    overrides = Some(
+                        t.entries()
+                            .map(|e| (e.entity_handle.value(), e.sort_handle.value()))
+                            .collect(),
+                    );
+                }
+                break;
+            }
+        }
+    }
+
+    // 2. Pre-filter locked layers with zero string allocation.
+    let locked_layers: rustc_hash::FxHashSet<&str> = doc_ref
+        .layers
+        .iter()
+        .filter(|l| l.is_locked())
+        .map(|l| l.name.as_str())
+        .collect();
+    let has_locked_layers = !locked_layers.is_empty();
+
+    // 3. Single pass over entities in the active space.
+    let mut hatches_to_move: Vec<document::Handle> = Vec::new();
+    let mut min_eff = u64::MAX;
+
+    for e in doc_ref.entities() {
+        let c = e.common();
+        if c.owner_handle != block_handle && !c.owner_handle.is_null() {
+            continue;
+        }
+        let hv = c.handle.value();
+        if matches!(e, document::EntityType::Hatch(_)) {
+            if !has_locked_layers || !locked_layers.contains(c.layer.as_str()) {
+                hatches_to_move.push(c.handle);
+            }
+        } else {
+            let eff = match &overrides {
+                Some(map) => map.get(&hv).copied().unwrap_or(hv),
+                None => hv,
+            };
+            min_eff = min_eff.min(eff);
+        }
+    }
+
+    if hatches_to_move.is_empty() {
+        app.command_line
+            .push_info(crate::tf!("{cmd}: no hatch objects.").as_ref());
+        return Some(Task::none());
+    }
+
+    if min_eff == u64::MAX {
+        min_eff = 1;
+    }
+
+    // Compute all sort-key assignments before any mutable step:
+    // the exhausted-floor path needs one more read-only pass over
+    // entities to find colliding siblings to lift.
+    let assigns = assign_back_group_keys(
+        doc_ref,
+        block_handle,
+        &hatches_to_move,
+        min_eff,
+        overrides.as_ref(),
+        &locked_layers,
+    );
+
+    // Dictionary ownership and handle allocation are part of this undo step.
+    let pending_delta = app.begin_undo(i, "DRAWORDER", hatches_to_move.len(), false);
+    let th = ensure_draw_order_table(&mut app.tabs[i].scene.session.document, block_handle);
+
+    if let Some(ObjectType::SortEntitiesTable(table)) =
+        app.tabs[i].scene.session.document.objects.get_mut(&th)
+    {
+        for (h, sort) in &assigns {
+            table.add_entry(*h, document::Handle::new(*sort));
+        }
+    }
+
+    if let Some(pending) = pending_delta {
+        app.commit_undo_delta(i, pending);
+    }
+
+    // 6. Invalidate ONLY draw-depth cache without dropping whole-drawing tessellations or spatial indexes.
+    let changes: Vec<(document::Handle, crate::scene::ChangeKind)> = hatches_to_move
+        .iter()
+        .map(|h| (*h, crate::scene::ChangeKind::Modified))
+        .collect();
+    app.tabs[i].scene.bump_entities(&changes);
+    app.tabs[i].scene.invalidate_draw_depth();
+
+    app.tabs[i].dirty = true;
+    app.command_line.push_info(
+        crate::tf!(
+            "DRAWORDER: moved {} entities to back.",
+            hatches_to_move.len()
+        )
+        .as_ref(),
+    );
+
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["HATCHTOBACK"],
+    start_hatchtoback
+));
+
+fn start_draworder(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let selected: Vec<document::Handle> = app.tabs[i]
+        .scene
+        .selected_entities()
+        .iter()
+        .map(|(h, _)| *h)
+        .collect();
+    let c = DrawOrderCommand::new(selected);
+    app.command_line.push_info(&c.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(c));
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["DRAWORDER"],
+    start_draworder
+));
+
+/// HIDE — hidden-line view of the active viewport.
+fn start_hide(_app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    Some(Task::done(Message::RenderMenu(RenderMenuMsg::SetRenderMode(
+        document::entities::ViewportRenderMode::HiddenLine,
+    ))))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["HIDE"],
+    start_hide
+));
+
+/// SYNCPVIEWPORTS — copy the first selected viewport's display settings
+/// (view direction/target, scale, snap/grid, frozen layers) to the rest.
+fn start_syncpviewports(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let vps: Vec<document::Handle> = app.tabs[i]
+        .scene
+        .selected_entities()
+        .iter()
+        .filter(|(_, e)| matches!(e, document::EntityType::Viewport(_)))
+        .map(|(h, _)| *h)
+        .filter(|handle| !app.tabs[i].scene.is_layer_locked(*handle))
+        .collect();
+    // The layout's own sheet viewport is neither a master nor a viewport to
+    // sync: its view is the sheet's own.
+    let vps = app.tabs[i].scene.without_sheet_viewports(&vps);
+    if vps.len() < 2 {
+        app.command_line.push_error(
+            crate::t!("SYNCPVIEWPORTS: select two or more viewports (the first is the master).").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    let src = match app.tabs[i].scene.session.document.get_entity(vps[0]) {
+        Some(document::EntityType::Viewport(vp)) => vp.clone(),
+        _ => {
+            app.command_line.push_error(
+                crate::t!("SYNCPVIEWPORTS: master is not a viewport.").as_ref(),
+            );
+            return Some(Task::none());
+        }
+    };
+    app.push_undo_snapshot(i, "SYNCPVIEWPORTS");
+    let mut n = 0usize;
+    for h in &vps[1..] {
+        if let Some(document::EntityType::Viewport(vp)) =
+            app.tabs[i].scene.session.document.get_entity_mut(*h)
+        {
+            vp.view_direction = src.view_direction;
+            vp.view_target = src.view_target;
+            vp.view_height = src.view_height;
+            vp.snap_base = src.snap_base;
+            vp.snap_spacing = src.snap_spacing;
+            vp.snap_angle = src.snap_angle;
+            vp.grid_spacing = src.grid_spacing;
+            vp.grid_major = src.grid_major;
+            vp.frozen_layers = src.frozen_layers.clone();
+            n += 1;
+        }
+    }
+    app.tabs[i].dirty = true;
+    app.command_line.push_output(
+        crate::tf!("SYNCPVIEWPORTS: synced {n} viewport(s) to the master.").as_ref(),
+    );
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["SYNCPVIEWPORTS", "VPSYNC"],
+    start_syncpviewports
+));
+
+/// ── Viewport arrangement shortcuts ────────────────────────────
+/// Tile the model viewports into preset splits. Each delegates to the
+/// matching VPORTS configuration so the Model/paper handling stays in
+/// one place.
+fn start_horizontal(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.dispatch_families("VPORTS 2H", i)
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["HORIZONTAL"],
+    start_horizontal
+));
+
+fn start_vertical(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.dispatch_families("VPORTS 2V", i)
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VERTICAL"],
+    start_vertical
+));
+
+fn start_vpjoin(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.dispatch_families("VPORTS SINGLE", i)
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VPJOIN"],
+    start_vpjoin
+));
+
+fn start_cascade(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.dispatch_families("VPORTS 4", i)
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["CASCADE"],
+    start_cascade
+));
+
+/// ── VPORTS — list or create preset viewport configurations ────
+/// VPORTS                    list the viewports in this layout
+/// VPORTS 2H|2V|4|SINGLE     apply a preset arrangement
+/// VPORTS SAVE <name>        save the current rectangles
+/// VPORTS RESTORE <name>     re-create them
+/// VPORTS LIST / DELETE <n>  manage the saved configurations
+/// -VPORTS is the scriptable alias.
+fn start_vports_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let line = cmd.trim_start_matches('-');
+    let mut words = line.split_whitespace();
+    words.next(); // VPORTS
+    let sub = words.next().unwrap_or("").to_uppercase();
+    let tail: Vec<&str> = words.collect();
+    let scene = &app.tabs[i].scene;
+    match sub.as_str() {
+        "SAVE" => {
+            let Some(name) = tail.first() else {
+                app.command_line.push_error(
+                    crate::t!("VPORTS SAVE: name the configuration.").as_ref(),
+                );
+                return Some(Task::none());
+            };
+            if scene.session.current_layout == "Model" {
+                app.command_line.push_error(
+                    crate::t!("VPORTS SAVE: switch to a paper layout first.").as_ref(),
+                );
+                return Some(Task::none());
+            }
+            let layout_block = scene.current_layout_block_handle_pub();
+            let rects: Vec<(f64, f64, f64, f64)> = scene
+                .session.document
+                .entities()
+                .filter_map(|e| match e {
+                    document::EntityType::Viewport(vp)
+                        if vp.id > 1 && vp.common.owner_handle == layout_block =>
+                    {
+                        Some((vp.center.x, vp.center.y, vp.width, vp.height))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if rects.is_empty() {
+                app.command_line.push_error(
+                    crate::t!("VPORTS SAVE: this layout has no viewports.").as_ref(),
+                );
+                return Some(Task::none());
+            }
+            let value = rects
+                .iter()
+                .map(|(x, y, w, h)| format!("{x:.9},{y:.9},{w:.9},{h:.9}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            let key = vports_config_key(name);
+            crate::io::set_drawing_variable(
+                &mut app.tabs[i].scene.session.document,
+                &key,
+                &value,
+            );
+            vports_config_remember(&mut app.tabs[i].scene.session.document, name);
+            app.tabs[i].dirty = true;
+            app.command_line.push_output(
+                crate::tf!(
+                    "VPORTS: saved configuration '{}' with {} viewport(s).",
+                    name,
+                    rects.len()
+                )
+                .as_ref(),
+            );
+            return Some(Task::none());
+        }
+        "RESTORE" => {
+            let Some(name) = tail.first() else {
+                app.command_line.push_error(
+                    crate::t!("VPORTS RESTORE: name the configuration.").as_ref(),
+                );
+                return Some(Task::none());
+            };
+            if scene.session.current_layout == "Model" {
+                app.command_line.push_error(
+                    crate::t!("VPORTS RESTORE: switch to a paper layout first.")
+                        .as_ref(),
+                );
+                return Some(Task::none());
+            }
+            let key = vports_config_key(name);
+            let Some(value) = crate::io::drawing_variable(&scene.session.document, &key)
+                .filter(|value| !value.trim().is_empty())
+            else {
+                app.command_line.push_error(
+                    crate::tf!("VPORTS: no saved configuration named '{name}'.")
+                        .as_ref(),
+                );
+                return Some(Task::none());
+            };
+            let rects = parse_vport_rects(&value);
+            if rects.is_empty() {
+                app.command_line.push_error(
+                    crate::tf!("VPORTS: configuration '{name}' holds no rectangles.")
+                        .as_ref(),
+                );
+                return Some(Task::none());
+            }
+            let n = app.apply_viewport_rects(i, &rects, "RESTORE");
+            app.command_line.push_output(
+                crate::tf!("VPORTS: restored '{name}' with {n} viewport(s).").as_ref(),
+            );
+            return Some(Task::none());
+        }
+        "LIST" => {
+            let names = vports_config_names(&scene.session.document);
+            if names.is_empty() {
+                app.command_line
+                    .push_info(crate::t!("No saved viewport configurations.").as_ref());
+            } else {
+                app.command_line
+                    .push_output(crate::t!("Saved viewport configurations:").as_ref());
+                for name in names {
+                    let rects = crate::io::drawing_variable(
+                        &scene.session.document,
+                        &vports_config_key(&name),
+                    )
+                    .map(|value| parse_vport_rects(&value).len())
+                    .unwrap_or(0);
+                    app.command_line.push_output(
+                        crate::tf!("  {name}  ({rects} viewport(s))").as_ref(),
+                    );
+                }
+            }
+            return Some(Task::none());
+        }
+        "DELETE" | "DEL" => {
+            let Some(name) = tail.first() else {
+                app.command_line.push_error(
+                    crate::t!("VPORTS DELETE: name the configuration.").as_ref(),
+                );
+                return Some(Task::none());
+            };
+            let key = vports_config_key(name);
+            if crate::io::drawing_variable(&scene.session.document, &key)
+                .filter(|value| !value.trim().is_empty())
+                .is_none()
+            {
+                app.command_line.push_error(
+                    crate::tf!("VPORTS: no saved configuration named '{name}'.")
+                        .as_ref(),
+                );
+                return Some(Task::none());
+            }
+            app.push_undo_snapshot(i, "VPORTS DELETE");
+            crate::io::set_drawing_variable(&mut app.tabs[i].scene.session.document, &key, "");
+            vports_config_forget(&mut app.tabs[i].scene.session.document, name);
+            app.tabs[i].dirty = true;
+            app.command_line
+                .push_output(crate::tf!("VPORTS: deleted '{name}'.").as_ref());
+            return Some(Task::none());
+        }
+        _ => {}
+    }
+    if scene.session.current_layout == "Model" {
+        // Bare VPORTS → ask for the configuration interactively;
+        // the next command-line entry supplies it.
+        if sub.is_empty() {
+            app.pending.awaiting_vports = true;
+            app.command_line.push_info(
+                crate::t!("VPORTS  Configuration [SIngle/2H/2V/4]:").as_ref(),
+            );
+            return Some(app.focus_cmd_input());
+        }
+        // Model space: split the tiled viewport layout via pane_grid.
+        use iced::widget::pane_grid::{Axis, Configuration as C};
+        let split_at = |axis, ratio, a, b| C::Split {
+            axis,
+            ratio,
+            a: Box::new(a),
+            b: Box::new(b),
+        };
+        let split = |axis, a, b| split_at(axis, 0.5, a, b);
+        // Three equal bands: a third, then half of the rest.
+        let thirds = |axis| {
+            split_at(
+                axis,
+                1.0 / 3.0,
+                C::Pane(0),
+                split(axis, C::Pane(1), C::Pane(2)),
+            )
+        };
+        let config: Option<(C<usize>, usize)> = match sub.as_str() {
+            "SINGLE" | "SI" | "1" => Some((C::Pane(0), 1)),
+            "2H" | "2" => Some((split(Axis::Horizontal, C::Pane(0), C::Pane(1)), 2)),
+            "2V" => Some((split(Axis::Vertical, C::Pane(0), C::Pane(1)), 2)),
+            // Three: the big one on the named side.
+            "3R" | "3" => Some((
+                split(
+                    Axis::Vertical,
+                    split(Axis::Horizontal, C::Pane(0), C::Pane(1)),
+                    C::Pane(2),
+                ),
+                3,
+            )),
+            "3L" => Some((
+                split(
+                    Axis::Vertical,
+                    C::Pane(0),
+                    split(Axis::Horizontal, C::Pane(1), C::Pane(2)),
+                ),
+                3,
+            )),
+            "3A" => Some((
+                split(
+                    Axis::Horizontal,
+                    C::Pane(0),
+                    split(Axis::Vertical, C::Pane(1), C::Pane(2)),
+                ),
+                3,
+            )),
+            "3B" => Some((
+                split(
+                    Axis::Horizontal,
+                    split(Axis::Vertical, C::Pane(0), C::Pane(1)),
+                    C::Pane(2),
+                ),
+                3,
+            )),
+            "3V" => Some((thirds(Axis::Vertical), 3)),
+            "3H" => Some((thirds(Axis::Horizontal), 3)),
+            "4" => Some((
+                split(
+                    Axis::Vertical,
+                    split(Axis::Horizontal, C::Pane(0), C::Pane(2)),
+                    split(Axis::Horizontal, C::Pane(1), C::Pane(3)),
+                ),
+                4,
+            )),
+            _ => None,
+        };
+        match config {
+            Some((config, n)) => {
+                app.tabs[i].scene.set_model_panes(config);
+                // The panes' sizes now, not at the next frame: a ZOOM run
+                // straight after (a script, CVPORT) fits the pane it is in,
+                // not the whole canvas.
+                let (vw, vh) = app.tabs[i].scene.selection.borrow().view.vp_size;
+                app.tabs[i].scene.sync_tiles_from_panes(vw, vh);
+                app.tabs[i].scene.epochs.camera_generation += 1;
+                app.command_line
+                    .push_output(crate::tf!("VPORTS: {n} viewport(s).").as_ref());
+            }
+            None => {
+                app.command_line.push_error(
+                    crate::t!("VPORTS: use SINGLE | 2H | 2V | 4.").as_ref(),
+                );
+            }
+        }
+    } else if sub.is_empty() {
+        // ── List existing viewports ──────────────────────────
+        let layout_block = scene.current_layout_block_handle_pub();
+        let viewports: Vec<_> = scene
+            .session.document
+            .entities()
+            .filter_map(|e| {
+                if let document::EntityType::Viewport(vp) = e {
+                    if vp.id > 1 && vp.common.owner_handle == layout_block {
+                        Some((
+                            vp.id,
+                            vp.center,
+                            vp.width,
+                            vp.height,
+                            crate::scene::vp_effective_scale(
+                                vp.custom_scale,
+                                vp.view_height,
+                                vp.height,
+                            ),
+                            vp.is_on(),
+                            vp.status.locked,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if viewports.is_empty() {
+            app.command_line.push_info(crate::t!("No viewports. Use MVIEW to create one, or VPORTS 2H / 2V / 4 / SINGLE.").as_ref());
+        } else {
+            app.command_line.push_output(
+                crate::tf!(
+                    "{} viewport(s) in layout \"{}\":",
+                    viewports.len(),
+                    scene.session.current_layout
+                )
+                .as_ref(),
+            );
+            for (id, center, w, h, scale, is_on, locked) in &viewports {
+                let state = match (is_on, locked) {
+                    (true, true) => "On, Locked",
+                    (true, false) => "On",
+                    (false, _) => "Off",
+                };
+                app.command_line.push_output(crate::tf!(
+                    "  VP #{id}: {w:.1}×{h:.1} @ ({:.1},{:.1})  scale={scale:.4}  [{state}]",
+                    center.x, center.y
+                ).as_ref());
+            }
+        }
+    } else {
+        // ── Preset arrangement: new viewports in an area ─────
+        // Asks for the area (Fit = the printable area) and adds
+        // the viewports there; existing ones stay.
+        use crate::modules::layout::mview::MviewCommand;
+        let layout = scene.session.current_layout.clone();
+        let paper_bounds = scene
+            .printable_area_limits()
+            .or_else(|| scene.paper_limits())
+            .unwrap_or(((0.0, 0.0), (297.0, 210.0)));
+        match MviewCommand::with_tiles(layout, paper_bounds, &sub) {
+            Some(new_cmd) => {
+                app.command_line.push_info(&new_cmd.prompt());
+                app.tabs[i].active_cmd = Some(Box::new(new_cmd));
+            }
+            None => app.command_line.push_error(
+                crate::t!("VPORTS: unknown option. Use VPORTS 2H | 2V | 4 | SINGLE")
+                    .as_ref(),
+            ),
+        }
+    }
+    Some(app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VPORTS", "-VPORTS"],
+    start_vports_args
+));
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "VPORTS ",
+    start: start_vports_args,
+});
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "-VPORTS ",
+    start: start_vports_args,
+});
+
+/// ── Color Scheme / Theme selector ─────────────────────────────
+fn start_colorscheme_prompt(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    use crate::command::ValuePromptCommand;
+    let c = ValuePromptCommand::new(
+        "COLORSCHEME",
+        "COLORSCHEME  Enter theme name (or ? to list):",
+    );
+    app.command_line.push_output(&crate::tf!(
+        "Available themes: {}",
+        "DARK LIGHT DRACULA NORD SOLARIZED_LIGHT SOLARIZED_DARK \
+         GRUVBOX_LIGHT GRUVBOX_DARK TOKYONIGHT TOKYONIGHTSTORM TOKYONIGHTLIGHT \
+         KANAGAWAWAVE KANAGAWADRAGON KANAGAWALOTUS MOONFLY NIGHTFLY OXOCARBON FERRA \
+         SYSTEM (follows the OS or browser color scheme)",
+    ));
+    app.command_line.push_info(&crate::tf!(
+        "Current color scheme: <{}>",
+        app.theme.ui_theme.name
+    ));
+    app.command_line.push_info(&c.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(c));
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandMatch {
+    matches: |cmd| cmd.eq_ignore_ascii_case("COLORSCHEME"),
+    start: start_colorscheme_prompt,
+});
+
+fn start_colorscheme_args(app: &mut OpenCADStudio, command_text: &str, _i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let sub = cmd.split_once(' ').map(|(_, r)| r.trim()).unwrap_or("");
+    let upper_sub = sub.to_ascii_uppercase();
+    if upper_sub.is_empty() {
+        app.command_line.push_output(&crate::tf!(
+            "Current color scheme: <{}>",
+            app.theme.ui_theme.name
+        ));
+        return Some(Task::none());
+    }
+    if upper_sub == "LIST" || upper_sub == "?" {
+        app.command_line.push_output(&crate::tf!("Available themes: {}",
+            "DARK LIGHT DRACULA NORD SOLARIZED_LIGHT SOLARIZED_DARK \
+             GRUVBOX_LIGHT GRUVBOX_DARK TOKYONIGHT TOKYONIGHTSTORM TOKYONIGHTLIGHT \
+             KANAGAWAWAVE KANAGAWADRAGON KANAGAWALOTUS MOONFLY NIGHTFLY OXOCARBON FERRA \
+             FUSION_BLACK FUSION_WHITE STUDIO_DARK \
+             SYSTEM (follows the OS or browser color scheme)",
+        ));
+        return Some(Task::none());
+    }
+    if sub == "0" || sub == "1" {
+        app.command_line.push_error(
+            crate::t!("COLORSCHEME: 0 and 1 are COLORTHEME options. Enter a theme name (e.g. DARK, LIGHT, DRACULA) or use COLORTHEME.").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    // SYSTEM keeps its own name in the saved config and resolves
+    // to a concrete Light/Dark theme at run time — the browser's
+    // prefers-color-scheme on the web, the Windows personalization
+    // setting natively. Re-running the command re-resolves; there
+    // is no live preference listener.
+    if upper_sub == "SYSTEM" {
+        if app.theme.ui_theme.name == "Custom" {
+            app.theme.saved_custom_palette = Some(app.theme.ui_theme.palette);
+        }
+        let resolved = crate::app::config::resolve_system_theme();
+        let name = resolved.to_string();
+        app.theme.ui_theme.name = "System".to_string();
+        app.theme.ui_theme.palette =
+            crate::app::config::UiThemePalette::from_iced(resolved.seed());
+        app.theme.theme_color_inputs = app.theme.ui_theme.palette.hex_values();
+        app.theme.active_theme = resolved;
+        app.sync_model_space_theme(true);
+        app.persist_settings_if_changed();
+        app.command_line.push_output(
+            crate::tf!("Color scheme set to 'System' (currently {name}).").as_ref(),
+        );
+        return Some(Task::none());
+    }
+    let theme = crate::app::config::parse_theme_name(sub);
+    if let Some(t) = theme {
+        if app.theme.ui_theme.name == "Custom" {
+            app.theme.saved_custom_palette = Some(app.theme.ui_theme.palette);
+        }
+        let name = t.to_string();
+        app.theme.ui_theme.name = t.to_string();
+        app.theme.ui_theme.palette = crate::app::config::UiThemePalette::from_iced(t.seed());
+        app.theme.theme_color_inputs = app.theme.ui_theme.palette.hex_values();
+        app.theme.active_theme = t.clone();
+        app.sync_model_space_theme(true);
+        app.persist_settings_if_changed();
+        app.command_line
+            .push_output(crate::tf!("Color scheme set to '{name}'.").as_ref());
+        Some(Task::none())
+    } else {
+        app.command_line.push_error(
+            crate::tf!(
+                "COLORSCHEME: unknown theme '{}'. Type COLORSCHEME LIST for options.",
+                sub
+            )
+            .as_ref(),
+        );
+        Some(Task::none())
+    }
+}
+
+inventory::submit!(crate::app::commands::AppCommandMatch {
+    matches: |cmd| cmd.to_ascii_uppercase().starts_with("COLORSCHEME "),
+    start: start_colorscheme_args,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2631,8 +3298,8 @@ mod tests {
     fn options_and_its_alias_dispatch_from_the_start_page() {
         let mut app = fresh_app();
         let i = app.active_tab;
-        assert!(app.dispatch_view("OPTIONS", i).is_some());
-        assert!(app.dispatch_view("OP", i).is_some());
+        assert!(app.dispatch_families("OPTIONS", i).is_some());
+        assert!(app.dispatch_families("OP", i).is_some());
         assert!(crate::app::commands::start_allowed("OPTIONS"));
         assert!(crate::app::commands::start_allowed("OP"));
     }
@@ -2643,7 +3310,7 @@ mod tests {
         let _ = app.run_command_line("HATCHTOBACK");
         let i = app.active_tab;
         let block_handle = app.tabs[i].scene.current_layout_block_handle_pub();
-        let table_exists = app.tabs[i].scene.document.objects.values().any(|obj| {
+        let table_exists = app.tabs[i].scene.session.document.objects.values().any(|obj| {
             if let ObjectType::SortEntitiesTable(t) = obj {
                 t.block_owner_handle == block_handle
             } else {
@@ -2675,7 +3342,7 @@ mod tests {
         let block_handle = app.tabs[i].scene.current_layout_block_handle_pub();
         let table = app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|obj| {
@@ -2732,7 +3399,7 @@ mod tests {
         let block_handle = app.tabs[i].scene.current_layout_block_handle_pub();
         let table = app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|obj| {
@@ -2773,7 +3440,7 @@ mod tests {
         let h_foreign = app.tabs[i]
             .scene
             .add_entity_clone(EntityType::Hatch(Default::default()));
-        if let Some(entity) = app.tabs[i].scene.document.get_entity_mut(h_foreign) {
+        if let Some(entity) = app.tabs[i].scene.session.document.get_entity_mut(h_foreign) {
             entity.common_mut().owner_handle = other_block;
         }
 
@@ -2781,7 +3448,7 @@ mod tests {
         let _ = app.run_command_line("HATCHTOBACK");
 
         let block_handle = app.tabs[i].scene.current_layout_block_handle_pub();
-        let table_exists = app.tabs[i].scene.document.objects.values().any(|obj| {
+        let table_exists = app.tabs[i].scene.session.document.objects.values().any(|obj| {
             if let ObjectType::SortEntitiesTable(t) = obj {
                 t.block_owner_handle == block_handle
             } else {
@@ -2805,7 +3472,7 @@ mod tests {
 
         let table = app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|obj| {
@@ -2859,7 +3526,7 @@ mod tests {
         let block_handle = app.tabs[i].scene.current_layout_block_handle_pub();
         let table = app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|obj| {
@@ -2927,7 +3594,7 @@ mod tests {
 
         // Lock layer "LOCKED_LAYER".
         app.tabs[i].scene.ensure_layer("LOCKED_LAYER");
-        if let Some(layer) = app.tabs[i].scene.document.layers.get_mut("LOCKED_LAYER") {
+        if let Some(layer) = app.tabs[i].scene.session.document.layers.get_mut("LOCKED_LAYER") {
             layer.flags.locked = true;
         }
 
@@ -2945,7 +3612,7 @@ mod tests {
         let _ = app.run_command_line("HATCHTOBACK");
 
         let block_handle = app.tabs[i].scene.current_layout_block_handle_pub();
-        let table_exists = app.tabs[i].scene.document.objects.values().any(|obj| {
+        let table_exists = app.tabs[i].scene.session.document.objects.values().any(|obj| {
             if let ObjectType::SortEntitiesTable(t) = obj {
                 t.block_owner_handle == block_handle
             } else {
@@ -2966,7 +3633,7 @@ mod tests {
 
         let table = app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|obj| {
@@ -3076,7 +3743,7 @@ mod tests {
         // but three hatches need to fit behind it.
         {
             use document::objects::{ObjectType, SortEntitiesTable};
-            let doc = &mut app.tabs[i].scene.document;
+            let doc = &mut app.tabs[i].scene.session.document;
             let nh = document::Handle::new(doc.next_handle());
             let mut table = SortEntitiesTable::for_block(block_handle);
             table.handle = nh;
@@ -3129,7 +3796,7 @@ mod tests {
         let block_handle = app.tabs[i].scene.current_layout_block_handle_pub();
         let table = app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|obj| {
@@ -3144,9 +3811,9 @@ mod tests {
         assert!(table.entries().any(|e| e.entity_handle == h_hatch));
 
         // Perform UNDO.
-        let _ = app.update(crate::app::Message::Undo);
+        let _ = app.update(crate::app::Message::History(crate::ui::messages::HistoryMsg::Undo));
 
-        let table_after_undo = app.tabs[i].scene.document.objects.values().find_map(|obj| {
+        let table_after_undo = app.tabs[i].scene.session.document.objects.values().find_map(|obj| {
             if let ObjectType::SortEntitiesTable(t) = obj {
                 if t.block_owner_handle == block_handle {
                     return Some(t);
@@ -3165,7 +3832,7 @@ mod tests {
         let block_handle = app.tabs[i].scene.current_layout_block_handle_pub();
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|obj| {
@@ -3198,7 +3865,7 @@ mod tests {
             .scene
             .add_entity_clone(EntityType::Line(Default::default()));
         let model = app.tabs[i].scene.model_space_block_handle();
-        app.tabs[i].scene.document.add_layout("Sheet").unwrap();
+        app.tabs[i].scene.session.document.add_layout("Sheet").unwrap();
         app.tabs[i].scene.set_current_layout("Sheet".into());
         let mut viewport = document::entities::Viewport::new();
         viewport.id = 2;
@@ -3206,7 +3873,7 @@ mod tests {
         let viewport = app.tabs[i]
             .scene
             .add_entity(EntityType::Viewport(Box::new(viewport)));
-        app.tabs[i].scene.active_viewport = Some(viewport);
+        app.tabs[i].scene.session.active_viewport = Some(viewport);
 
         app.tabs[i]
             .scene
@@ -3215,7 +3882,7 @@ mod tests {
 
         let order: rustc_hash::FxHashMap<u64, u64> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|obj| match obj {
@@ -3303,7 +3970,7 @@ mod tests {
 
         {
             use document::objects::{ObjectType, SortEntitiesTable};
-            let doc = &mut app.tabs[i].scene.document;
+            let doc = &mut app.tabs[i].scene.session.document;
             let nh = document::Handle::new(doc.next_handle());
             let mut table = SortEntitiesTable::for_block(block_handle);
             table.handle = nh;
@@ -3469,7 +4136,7 @@ mod tests {
 
         let ordered = |above| {
             let mut assignments = assign_relative_group_keys(
-                &app.tabs[i].scene.document,
+                &app.tabs[i].scene.session.document,
                 block,
                 &selected,
                 &references,
@@ -3520,7 +4187,7 @@ mod tests {
 
         assert!(!app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .any(|object| { matches!(object, ObjectType::SortEntitiesTable(_)) }));
@@ -3542,20 +4209,20 @@ mod tests {
         orphan.add_entry(entity, document::Handle::new(7));
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .insert(orphan_handle, ObjectType::SortEntitiesTable(orphan));
 
-        let resolved = ensure_draw_order_table(&mut app.tabs[i].scene.document, block);
+        let resolved = ensure_draw_order_table(&mut app.tabs[i].scene.session.document, block);
         assert_eq!(resolved, orphan_handle);
         let dictionary_handle = app.tabs[i]
             .scene
-            .document
+            .session.document
             .extension_dictionary_handle(block)
             .expect("block extension dictionary");
         let ObjectType::Dictionary(dictionary) = app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .get(&dictionary_handle)
             .expect("dictionary object")
@@ -3568,7 +4235,7 @@ mod tests {
         );
         let ObjectType::SortEntitiesTable(table) = app.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .get(&orphan_handle)
             .expect("sort table")
@@ -3579,7 +4246,7 @@ mod tests {
         assert!(table
             .entries()
             .any(|entry| { entry.entity_handle == entity && entry.sort_handle.value() == 7 }));
-        assert!(app.tabs[i].scene.document.allocate_handle().value() > orphan_handle.value());
+        assert!(app.tabs[i].scene.session.document.allocate_handle().value() > orphan_handle.value());
     }
 
     #[test]
@@ -3990,7 +4657,7 @@ mod tests {
             .active_cmd
             .as_ref()
             .is_some_and(
-                |command| command.name() == "DRAWORDER" && command.is_selection_gathering()
+                |command| command.name() == "DRAWORDER" && command.selection_gathering().map_or(false, |cap| cap.is_selection_gathering())
             ));
     }
 }
@@ -4040,19 +4707,19 @@ impl OpenCADStudio {
         let scene = &mut self.tabs[i].scene;
         let entities: Vec<document::EntityType> = handles
             .iter()
-            .filter_map(|h| scene.document.get_entity(*h).cloned())
+            .filter_map(|h| scene.session.document.get_entity(*h).cloned())
             .collect();
-        scene.deselect_all();
+        scene.session.deselect_all();
         scene.erase_entities(&handles);
         // The clones land in the other space: the sheet with no active
         // viewport, the model with one.
-        let active = scene.active_viewport;
-        scene.active_viewport = if to_paper { None } else { Some(frame.viewport) };
+        let active = scene.session.active_viewport;
+        scene.session.active_viewport = if to_paper { None } else { Some(frame.viewport) };
         let moved: Vec<document::Handle> = entities
             .into_iter()
             .map(|e| scene.add_entity_clone(e))
             .collect();
-        scene.active_viewport = active;
+        scene.session.active_viewport = active;
         for step in &steps {
             scene.transform_entities(&moved, step);
         }
@@ -4097,7 +4764,7 @@ mod vports_dropdown_tests {
                 cmd,
             });
             assert_eq!(
-                app.tabs[i].scene.model_tiles.borrow().len(),
+                app.tabs[i].scene.view_state.model_tiles.borrow().len(),
                 want,
                 "{label}"
             );
@@ -4107,6 +4774,8 @@ mod vports_dropdown_tests {
 
 #[cfg(test)]
 mod viewport_highlight_tests {
+    use crate::ui::messages::ViewportMsg;
+    use crate::ui::ribbon::RibbonMsg;
     use crate::app::{Message, OpenCADStudio};
 
     fn tool() -> crate::modules::ToolDef {
@@ -4136,7 +4805,7 @@ mod viewport_highlight_tests {
             dropdown_id: "VPORTS_CONFIG",
             cmd: "VPORTS 2V".into(),
         });
-        assert_eq!(app.tabs[i].scene.model_tiles.borrow().len(), 2);
+        assert_eq!(app.tabs[i].scene.view_state.model_tiles.borrow().len(), 2);
         app.tabs[i].scene.selection.borrow_mut().input.pointer_away = true;
         assert!(
             app.model_viewport_outline(&app.tabs[i]).is_none(),
@@ -4144,9 +4813,9 @@ mod viewport_highlight_tests {
         );
 
         app.tabs[i].scene.sync_tiles_from_panes(800.0, 600.0);
-        app.tabs[i].scene.active_model_tile.set(1);
+        app.tabs[i].scene.view_state.active_model_tile.set(1);
 
-        let _ = app.update(Message::ViewportOutlineSwitchHover(true));
+        let _ = app.update(Message::Viewport(ViewportMsg::OutlineSwitchHover(true)));
         let (rect, alpha) = app
             .model_viewport_outline(&app.tabs[i])
             .expect("outline on the switch");
@@ -4155,11 +4824,11 @@ mod viewport_highlight_tests {
             "the right-hand viewport: {rect:?}"
         );
         assert!((alpha - 0.5).abs() < 1e-6);
-        let _ = app.update(Message::ViewportHighlightOpacity(70));
+        let _ = app.update(Message::Viewport(ViewportMsg::HighlightOpacity(70)));
         let (_, alpha) = app.model_viewport_outline(&app.tabs[i]).unwrap();
         assert!((alpha - 0.7).abs() < 1e-6, "the wheel step shows at once");
 
-        let _ = app.update(Message::ViewportOutlineSwitchHover(false));
+        let _ = app.update(Message::Viewport(ViewportMsg::OutlineSwitchHover(false)));
         assert!(
             app.model_viewport_outline(&app.tabs[i]).is_none(),
             "gone once the pointer leaves"
@@ -4185,7 +4854,7 @@ mod viewport_highlight_tests {
                 .borrow_mut()
                 .input
                 .pointer_away = true;
-            let _ = app.update(Message::ViewportOutlineSwitchHover(true));
+            let _ = app.update(Message::Viewport(ViewportMsg::OutlineSwitchHover(true)));
             assert!(app
                 .model_viewport_outline(&app.tabs[app.active_tab])
                 .is_some());
@@ -4207,14 +4876,14 @@ mod viewport_highlight_tests {
         );
 
         two(&mut app);
-        let _ = app.update(Message::WindowResized(700.0, 500.0));
+        let _ = app.update(Message::Window(crate::ui::messages::WindowMsg::Resized(700.0, 500.0)));
         assert!(
             app.model_viewport_outline(&app.tabs[i]).is_none(),
             "a resize ends the hover"
         );
 
         two(&mut app);
-        let _ = app.update(Message::ViewportHighlightOpacity(60));
+        let _ = app.update(Message::Viewport(ViewportMsg::HighlightOpacity(60)));
         assert!(
             app.model_viewport_outline(&app.tabs[i]).is_some(),
             "a wheel step keeps it"
@@ -4225,38 +4894,38 @@ mod viewport_highlight_tests {
     fn the_ribbon_switch_and_the_variables_control_the_hover_outline() {
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
-        assert!(app.model_space.viewport_hover_highlight, "on by default");
+        assert!(app.theme.model_space.viewport_hover_highlight, "on by default");
         assert_eq!(
-            app.model_space.viewport_hover_opacity, 50,
+            app.theme.model_space.viewport_hover_opacity, 50,
             "soft by default"
         );
         let t = tool();
-        let _ = app.update(Message::RibbonToolClick {
+        let _ = app.update(Message::Ribbon(RibbonMsg::ToolClick {
             tool_id: t.id.to_string(),
             event: t.event.clone(),
-        });
+        }));
         assert!(
-            !app.model_space.viewport_hover_highlight,
+            !app.theme.model_space.viewport_hover_highlight,
             "the switch turns it off"
         );
         assert!(
             !app.ribbon.show_viewport_highlight,
             "and its light goes out"
         );
-        let _ = app.update(Message::RibbonToolClick {
+        let _ = app.update(Message::Ribbon(RibbonMsg::ToolClick {
             tool_id: t.id.to_string(),
             event: t.event.clone(),
-        });
-        assert!(app.model_space.viewport_hover_highlight, "and on again");
+        }));
+        assert!(app.theme.model_space.viewport_hover_highlight, "and on again");
         assert!(app.ribbon.show_viewport_highlight);
 
         let _ = app.run_command_line("VPHIGHLIGHT 0");
-        assert!(!app.model_space.viewport_hover_highlight);
+        assert!(!app.theme.model_space.viewport_hover_highlight);
         let _ = app.run_command_line("VPHIGHLIGHTOPACITY 40");
-        assert_eq!(app.model_space.viewport_hover_opacity, 40);
+        assert_eq!(app.theme.model_space.viewport_hover_opacity, 40);
         let _ = app.run_command_line("VPHIGHLIGHTOPACITY 140");
         assert_eq!(
-            app.model_space.viewport_hover_opacity, 40,
+            app.theme.model_space.viewport_hover_opacity, 40,
             "out of range is refused"
         );
     }
@@ -4284,6 +4953,31 @@ mod viewport_highlight_tests {
             at(&app, 400.0),
             None,
             "on the divider no viewport is outlined"
+        );
+    }
+}
+
+inventory::submit!(crate::command::CommandStart::new(
+    &["CUIIMPORT", "CUILOAD"],
+    || Box::new(crate::command::FreeTextValuePromptCommand::new(
+        "CUIIMPORT",
+        "CUIIMPORT  shortcuts file to load:"
+    ))
+));
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+
+    /// A viewport scale typed as a plain factor takes arithmetic.
+    #[test]
+    fn a_viewport_scale_factor_takes_arithmetic() {
+        let scale = parse_viewport_scale("=1/50", 1.0).expect("a factor");
+        assert!((scale - 0.02).abs() < 1e-12);
+        assert_eq!(
+            parse_viewport_scale("2m", 1.0),
+            None,
+            "a length is no scale"
         );
     }
 }

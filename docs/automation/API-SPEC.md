@@ -124,11 +124,14 @@ starts listening, so the newest editor wins the file.
 |---|---|
 | `200` | Success (read or update) |
 | `201` | A resource was created (document, entities, block, group, selection set, layout) |
-| `400` | Validation failure — the body keeps the symbolic `code` and message |
+| `400` | Validation failure, malformed `Content-Length`, or invalid UTF-8 percent-encoding — the body keeps the symbolic `code` and message |
 | `401` | Missing or wrong bearer token (`code:"unauthorized"`) |
 | `404` | Unknown route, unknown handle (`code:"entity_absent"`), or unknown layout (`code:"layout_missing"`) |
 | `409` | State conflict (`stale_state`, `document_not_active`) or GUI required (`gui_required`) |
-| `503` | Dispatcher busy |
+| `413` | Request body exceeds `MAX_BODY` (`16 MiB`) |
+| `431` | Request line or headers exceed size/count bounds |
+| `501` | Unsupported HTTP framing (`Transfer-Encoding`) |
+| `503` | Dispatcher busy, or four interactive requests (`getpoint`, `user_select`, `plot`, `open`, `save`, `capture`) already waiting |
 
 The REST layer generates `request_id`s and caches the active `document_id`
 server-side, retrying once on retryable refusals — plain HTTP clients do not
@@ -182,7 +185,9 @@ envelope; mutations use the envelope of §1).
 
 ### 3.4 TCP (`--serve --port N`)
 
-The same JSONL protocol as §3.3 over `127.0.0.1:<N>`, one client at a time.
+The same JSONL protocol as §3.3 over `127.0.0.1:<N>`, accepting up to 8
+concurrent connections (15 s idle/read deadline per connection; operations
+still execute sequentially on the session).
 Every request line carries `"token":"<token>"` (the §3.1 token); a line
 without it is answered `{"ok":false,"code":"unauthorized"}` and the
 connection is closed.
@@ -211,6 +216,69 @@ operation's `cmd`. `ocs_render` reuses capture behavior with `view: "extents"`
 as its default. Session discovery, idempotency, validation, task behavior, and
 capability advertisement remain identical to the facade path. Set-up
 instructions: see the MCP section of [`README.md`](README.md).
+
+### 3.6 AI-tool session over HTTP (`--mcp --http [HOST:]PORT`)
+
+The §3.5 server over streamable HTTP (MCP 2025-06-18). Each `POST /mcp` carries
+one JSON-RPC message as `application/json` and is answered with one JSON-RPC
+message (`200`), or `202` with no body for a notification, a client's response,
+or a request withdrawn by `notifications/cancelled`. A `GET /mcp` with
+`Accept: text/event-stream` opens the server-to-client stream: queued
+notifications (task progress, log lines) arrive as SSE `message` frames with
+per-session event ids, retained in a bounded history (256 per session) so a
+reconnect with `Last-Event-ID` replays what it missed. Messages are handled one
+at a time in arrival order by the same loop as stdio; one process is one MCP
+session.
+
+| Rule | Answer |
+|---|---|
+| A bare `PORT` (or host `localhost`) listens on `127.0.0.1`. Another address needs `OCS_MCP_TOKEN` of at least 32 characters. | The server does not start (exit code 2). |
+| `Host` must be exactly one of `localhost`, `127.0.0.1`, `::1`, the listen address (not `0.0.0.0`/`::`) or a name in `OCS_MCP_HOSTS` (comma-separated). | `403` |
+| An `Origin` header must name an origin in `OCS_MCP_ORIGINS` (comma-separated). | `403` |
+| When `OCS_MCP_TOKEN` is set, on any address: exactly one `Authorization: Bearer <token>`, compared in constant time. `OCS_MCP_TOKEN_FILE` names a file holding the token instead (takes precedence), re-read on mtime change so the secret rotates without a restart. | `401` with `WWW-Authenticate: Bearer` |
+| Method `POST` (or `GET` with `Accept: text/event-stream` for the event stream); path `/mcp` (or `/`). | `405` with `Allow: POST`; `404` |
+| `Content-Type: application/json`; one `Content-Length`, no chunked body, at most 16 MiB. | `415`; `411`; `413` |
+| The body is JSON. | `400` with a JSON-RPC parse error (`-32700`) |
+
+The checks run in this order, so a client that has not passed Host, Origin and
+token learns nothing else; only a request that cannot be read at all (a bad
+request line, header or `Content-Length`) gets `400` or `431` before them. At most 8 connections are served at once. The
+request line and headers must arrive within 5 s (each line at most 8 KiB, all
+of them at most 64 KiB, else `431`), and the body within 15 s; a connection
+that misses a deadline is closed.
+
+### 3.7 Managed mode (`OPENAEC_BEHEERD=1`)
+
+With `OPENAEC_BEHEERD=1`, the §3.5/§3.6 server keeps every file an agent names
+inside the work folder `OPENAEC_MAP`. The adapter checks each `ocs_read` and
+`ocs_execute` request (intent tools included) and each `batch` step before it
+reaches the editor; a refused step fails with code `managed_mode`.
+
+- A file field is confined: its real path, after symbolic links, must lie in
+  the work folder, and the request carries that real path on. A new file is
+  judged by its longest existing parent, with no `..` in the rest; a relative
+  path is relative to the work folder. The work folder may hold no symbolic
+  link and no file with several hard links. Without a usable `OPENAEC_MAP`,
+  no file is allowed.
+- Execute requests may carry only their operation's declared parameters and
+  the envelope fields; `client_id` is set to the adapter's own.
+- Per operation: file fields of `new`, `open`, `embed_image`, `dgn_import`,
+  `xref_set_path`, `save_verified`, `wblock`, `block_import`, `plot`, `save`
+  (also the drawing's own file when `save` has no `path`), `batch`
+  (`steps_file`) and `takeoff` (`output_path`) are confined; a `plot_style`
+  with a folder is confined; `xref_reload`/`xref_bind` need the reference
+  found inside the work folder in the active drawing; record fields whose name
+  names a file are refused in `property`, `set_properties`, `entities_create`
+  and `records_create`, and so are `entities_file` and `records_file`;
+  `action` and `node_graph` accept a fixed list; `click`, `pointer`, `key`,
+  `script_run`, `plugin_reload` and the bare `capture` read are refused.
+- Typed commands (`run`, `start`, `command`): one command per call, either a host command
+  that uses no file or a command in a loaded plugin's declared
+  `command_prefixes` namespace (a prefix ending in `_`). The plugin confines
+  its own file arguments. `run` is sent with `"chain": false` (§6.10).
+
+The operator guide, with the list of host commands, actions and what managed
+mode does not cover, is in [`README.md`](README.md) (Managed mode).
 
 ---
 
@@ -1011,19 +1079,19 @@ REST: **route** `POST /wblock`.
 | `layout_delete` | `name` | Deletes a paper layout; result has canonical `deleted`, `current`, `layouts`. Deleting the current layout falls back to Model. One undo step. |
 | `page_setup_get` (read) | `layout` | Returns canonical `layout` and the stored `page_setup` fields below, including for Model. |
 | `page_setup_set` | `layout` plus optional fields below | Updates the stored setup and returns its canonical layout, paper, scale, and plot style. One undo step. |
-| `plot` | `path` (`.pdf` or `.svg`), `layout` (`"Model"` default, a name, or `"all"`), `area` (`"extents"` default, `"display"`, `"limits"`, `"window"` + `window:[…]`, `"layout"`), `paper`, `orientation`, `shade`, `fit`/`scale`, `center`, `offset_x/offset_y`, `upside_down`, `plot_style` (CTB/STB), output toggles `apply_plot_styles`, `transparency`, `lineweights`, `scale_lineweights`, `paperspace_last`, `merge_lines`, `stamp`, SVG-only `non_scaling_stroke`, `text_as_outlines` and `layer_attributes` (all default `false`; outlines replace searchable text with glyph paths, layer attributes tag each drawn item with a `data-layer` group), and `"per_page":true` (with `layout:"all"` writes **one output file per layout**, returning `result.files`) | Writes PDF or SVG synchronously with no device dialogs; result reports `{path,pages,page_sizes}` (millimetres). |
+| `plot` | `path` (`.pdf` or `.svg`), `layout` (`"Model"` default, a name, or `"all"`), `area` (`"extents"` default, `"display"`, `"limits"`, `"window"` + `window:[…]`, `"layout"`), `paper`, `orientation`, `shade`, `fit`/`scale`, `center`, `offset_x/offset_y`, `upside_down`, `plot_style` (CTB/STB), output toggles `apply_plot_styles`, `transparency`, `lineweights`, `scale_lineweights`, `paperspace_last`, `vector_edges` (default `false`; on, a shaded viewport, plotted as a raster, also gets its solids' visible edges as vectors), `merge_lines`, `stamp`, SVG-only `non_scaling_stroke`, `text_as_outlines` and `layer_attributes` (all default `false`; outlines replace searchable text with glyph paths, layer attributes tag each drawn item with a `data-layer` group), and `"per_page":true` (with `layout:"all"` writes **one output file per layout**, returning `result.files`) | Writes PDF or SVG synchronously with no device dialogs; result reports `{path,pages,page_sizes}` (millimetres). |
 
 The `page_setup` read object contains `initialized`, `paper`,
 `paper_width_mm`, `paper_height_mm`, `rotation` (0/90/180/270 degrees),
 `orientation`, `scale:{numerator,denominator,fit}`, `center`, `plot_style`,
-`area`, `view`, `window`, `offset_x`, and `offset_y`. `window` is
+`transparency`, `area`, `view`, `window`, `offset_x`, and `offset_y`. `window` is
 `[x0,y0,x1,y1]` for a window plot and `null` otherwise.
 
 `page_setup_set` retains its compatible request shape: `layout`, `paper`
 (catalog name), `orientation` (`portrait`/`landscape`), `fit:true` or
 `scale:"1:100"`, `center`, `offset_x`/`offset_y` (finite millimetre values),
 `area` (`extents`/`display`/`limits`/`layout`/`window`),
-`window:[x0,y0,x1,y1]`, and `plot_style`. Explicit fields win; every omitted
+`window:[x0,y0,x1,y1]`, `plot_style`, and `transparency`. Explicit fields win; every omitted
 field keeps its stored value, so an orientation-only update preserves paper,
 scale, offsets, area, and all other settings. Orientation is the effective sheet
 orientation: a natively landscape medium uses rotation 0 for landscape and a
@@ -1284,8 +1352,13 @@ dedicated op needed:
 
 ### 6.9a DGN import — `dgn_import`
 
-`{path,model?,units?,mapping?,codepage?}` imports synchronously through the
-same conversion/placement path as `-DGNIMPORT`, with no prompt replay. Model
+`{path,model?,units?,mapping?,codepage?}` imports through the same
+conversion/placement path as `-DGNIMPORT`, with no prompt replay. Reading,
+conversion and, for a new drawing, building it run off the UI thread; the
+operation settles once the import is placed (`accepted`/`running` until then).
+A new drawing edited, saved or closed before the import is built is left alone:
+the import opens in another new drawing, which `state.document_id` then names;
+`cancel` during the build drops the import and leaves the new drawing empty. Model
 lookup is case-insensitive and defaults to the first design model; units are
 `Master`/`Sub`, mapping is `Standard` with optional `;codepage=N`, and numeric
 `codepage` overrides suffix/stored settings (0/1252 select the default).
@@ -1341,7 +1414,7 @@ for the mutations.
 
 | Op | Purpose |
 |---|---|
-| `run` | Execute one command line headlessly (`"cmd":"LINE 0,0 10,10"` — command name + space-separated prompt answers; points `x,y[,z]`, options by displayed token). Response `status` is `completed` or `waiting_input`. Requires `document_id`. |
+| `run` | Execute one command line headlessly (`"cmd":"LINE 0,0 10,10"` — command name + space-separated prompt answers; points `x,y[,z]`, options by displayed token). Response `status` is `completed` or `waiting_input`. Requires `document_id`. Words a one-shot command leaves start the next command (`REGEN CIRCLE 0,0 5`); with `"chain": false` only the first command runs and the rest is reported in `unconsumed`. |
 | `start` / `input` | Interactive dialog: `start` opens a command, `state.command.accepts` lists the valid input kinds (`text`, `token`, `point`, `entity`, `structure`, `selection`, `enter`), `input` feeds one. |
 | `cancel` | Aborts the running command — or retracts this client's own pending pick (§6.12). A command another client holds is refused with `command_busy` unless the request carries `"force":true`; `state.command_owner_client_id` names the holder (null when the user holds it). |
 | `batch` | `steps[]` — sequential ops (≤ 64) where each step sees the previous step's state; stops at the first failure and reports `completed_steps` / `next_step`. |
@@ -1734,6 +1807,7 @@ code it describes.
 | Piece H — person-in-the-loop | GUI-hosted `--http` channel, `user_select`, `getpoint`, the on-screen pending signals | §3.2, §6.12, §7.2 |
 | Piece I — DGN import | `dgn_import` named options over the shared `-DGNIMPORT` conversion pipeline | §6.9a |
 | Piece J — external references | `xrefs`, `xref_reload`/`unload`/`detach`/`bind`/`set_path`/`set_type` | §6.9b |
+| Piece K — MCP over HTTP and managed mode | `--mcp --http [HOST:]PORT`, `OCS_MCP_TOKEN`/`OCS_MCP_HOSTS`/`OCS_MCP_ORIGINS`; `OPENAEC_BEHEERD`/`OPENAEC_MAP`; `run` with `"chain": false` | §3.6, §3.7, §6.10 |
 
 Sections §3.2/§6.12 (piece H) additionally require the desktop build; over a
 headless session every documented request still answers truthfully

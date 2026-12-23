@@ -1,8 +1,11 @@
 //! App-level LAYWALK tests: the override, its lifecycle, and the actions the
 //! pallet can take on the drawing.
 
+
+
 #[cfg(test)]
 mod tests {
+    use crate::ui::messages::LayoutMsg;
     use crate::app::{Message, OpenCADStudio};
     use crate::ui::dock::PanelId;
     use crate::ui::window::layer_walk::{LayerWalkMenuItem, LayerWalkMsg};
@@ -19,8 +22,8 @@ mod tests {
     /// one — exactly what the LAYER command does when it creates a table row.
     fn add_layer(app: &mut OpenCADStudio, tab: usize, name: &str) {
         let mut layer = document::tables::Layer::new(name);
-        layer.handle = app.tabs[tab].scene.document.allocate_handle();
-        let _ = app.tabs[tab].scene.document.layers.add(layer);
+        layer.handle = app.tabs[tab].scene.session.document.allocate_handle();
+        let _ = app.tabs[tab].scene.session.document.layers.add(layer);
     }
 
     /// `WALLS` / `DOOR` with two / one objects, `GHOST` with none. The current
@@ -37,7 +40,7 @@ mod tests {
                 line.common.layer = layer.to_string();
                 let _ = app.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .add_entity(EntityType::Line(line));
             }
         }
@@ -55,7 +58,7 @@ mod tests {
             .iter()
             .filter(|n| {
                 tab.scene
-                    .layer_walk_hidden(tab.scene.document.layers.get(n))
+                    .layer_walk_hidden(tab.scene.session.document.layers.get(n))
             })
             .map(|n| n.to_string())
             .collect()
@@ -116,7 +119,7 @@ mod tests {
         assert!(app.tabs[i].scene.layer_walk_active_for_current_space());
         // The layer table is the proof it is a temporary view, not an edit.
         for name in ["WALLS", "DOOR", "GHOST"] {
-            let l = app.tabs[i].scene.document.layers.get(name).unwrap();
+            let l = app.tabs[i].scene.session.document.layers.get(name).unwrap();
             assert!(!l.flags.off && !l.flags.frozen, "{name} unchanged");
         }
         assert!(!app.tabs[i].dirty);
@@ -139,7 +142,7 @@ mod tests {
         );
         walk(&mut app, LayerWalkMsg::Close);
         assert!(app.tabs[i].layer_walk.is_none());
-        assert!(!app.tabs[i].scene.layer_walk_active());
+        assert!(!app.tabs[i].scene.session.layer_walk_active());
         assert!(!app.tabs[i].dirty);
         assert_eq!(app.tabs[i].history.undo_stack.len(), undo_before);
     }
@@ -164,7 +167,7 @@ mod tests {
         assert!(
             !app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get("WALLS")
                 .unwrap()
@@ -174,7 +177,7 @@ mod tests {
         assert!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get("DOOR")
                 .unwrap()
@@ -184,7 +187,7 @@ mod tests {
         assert!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get("GHOST")
                 .unwrap()
@@ -194,7 +197,7 @@ mod tests {
         assert!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get("0")
                 .unwrap()
@@ -205,7 +208,7 @@ mod tests {
         assert!(app.tabs[i].dirty);
         assert_eq!(app.tabs[i].history.undo_stack.len(), undo_before + 1);
         // The override is gone: what is on screen is now the table's own doing.
-        assert!(!app.tabs[i].scene.layer_walk_active());
+        assert!(!app.tabs[i].scene.session.layer_walk_active());
         assert!(app.tabs[i].layer_walk.is_none());
     }
 
@@ -228,7 +231,7 @@ mod tests {
         assert!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get("DOOR")
                 .unwrap()
@@ -264,9 +267,9 @@ mod tests {
                 shift: false,
             },
         );
-        assert!(app.tabs[app.active_tab].scene.layer_walk_active());
+        assert!(app.tabs[app.active_tab].scene.session.layer_walk_active());
         let _ = app.dock_set_open(PanelId::Laywalk, false);
-        assert!(!app.tabs[app.active_tab].scene.layer_walk_active());
+        assert!(!app.tabs[app.active_tab].scene.session.layer_walk_active());
         assert!(app.tabs[app.active_tab].layer_walk.is_none());
     }
 
@@ -284,7 +287,7 @@ mod tests {
         );
         let _ = app.run_command_line("LAYOFF");
         assert!(app.tabs[app.active_tab].layer_walk.is_none());
-        assert!(!app.tabs[app.active_tab].scene.layer_walk_active());
+        assert!(!app.tabs[app.active_tab].scene.session.layer_walk_active());
     }
 
     #[test]
@@ -300,7 +303,7 @@ mod tests {
             },
         );
         let _ = app.dispatch_command("ERASE");
-        assert!(!app.tabs[app.active_tab].scene.layer_walk_active());
+        assert!(!app.tabs[app.active_tab].scene.session.layer_walk_active());
     }
 
     #[test]
@@ -310,7 +313,7 @@ mod tests {
         assert!(app.tabs[app.active_tab].layer_walk.is_some());
         let _ = app.run_command_line("LAYWALK");
         assert!(app.tabs[app.active_tab].layer_walk.is_none());
-        assert!(!app.tabs[app.active_tab].scene.layer_walk_active());
+        assert!(!app.tabs[app.active_tab].scene.session.layer_walk_active());
     }
 
     #[test]
@@ -345,11 +348,11 @@ mod tests {
                 shift: false,
             },
         );
-        assert!(app.tabs[i].scene.layer_walk_active());
+        assert!(app.tabs[i].scene.session.layer_walk_active());
         let other = document::Document::new();
-        app.tabs[i].scene.document = other;
+        app.tabs[i].scene.session.document = other;
         app.reset_layer_walk_for(i);
-        assert!(!app.tabs[i].scene.layer_walk_active());
+        assert!(!app.tabs[i].scene.session.layer_walk_active());
         assert!(app.tabs[i].layer_walk_rows.is_empty());
     }
 
@@ -377,11 +380,11 @@ mod tests {
         // Another command renames one walked layer and deletes the other.
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .rename("WALLS", "WALL-NEW")
             .ok();
-        let _ = app.tabs[i].scene.document.layers.remove("DOOR");
+        let _ = app.tabs[i].scene.session.document.layers.remove("DOOR");
         app.refresh_layer_panel();
         assert_eq!(
             rows(&app),
@@ -448,7 +451,7 @@ mod tests {
         let mut app = three_layer_drawing();
         let i = app.active_tab;
         // `WALLS` is current; walking to `DOOR` alone hides it.
-        app.tabs[i].scene.document.header.current_layer_name = "WALLS".into();
+        app.tabs[i].scene.session.document.header.current_layer_name = "WALLS".into();
         app.open_layer_walk();
         walk(
             &mut app,
@@ -466,7 +469,7 @@ mod tests {
     fn keep_result_turns_the_current_layer_off() {
         let mut app = three_layer_drawing();
         let i = app.active_tab;
-        app.tabs[i].scene.document.header.current_layer_name = "WALLS".into();
+        app.tabs[i].scene.session.document.header.current_layer_name = "WALLS".into();
         app.open_layer_walk();
         walk(
             &mut app,
@@ -478,7 +481,7 @@ mod tests {
         );
         let undo_before = app.tabs[i].history.undo_stack.len();
         walk(&mut app, LayerWalkMsg::KeepResult);
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         let off = |n: &str| doc.layers.get(n).map(|l| l.flags.off).unwrap_or(false);
         assert!(
             off("WALLS"),
@@ -504,7 +507,7 @@ mod tests {
         );
         walk(&mut app, LayerWalkMsg::ToggleLayer0AlwaysOn(true));
         walk(&mut app, LayerWalkMsg::KeepResult);
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         let off = |n: &str| doc.layers.get(n).map(|l| l.flags.off).unwrap_or(false);
         assert!(!off("0"), "the pin keeps layer 0 on through the commit");
         assert!(off("WALLS") && off("GHOST"));
@@ -515,7 +518,7 @@ mod tests {
         let mut app = three_layer_drawing();
         let i = app.active_tab;
         app.open_layer_walk();
-        app.tabs[i].scene.document.header.current_layer_name = "WALLS".into();
+        app.tabs[i].scene.session.document.header.current_layer_name = "WALLS".into();
         app.walk_rebuild();
         walk(
             &mut app,
@@ -668,7 +671,7 @@ mod tests {
                 shift: false,
             },
         );
-        assert!(!app.tabs[app.active_tab].scene.layer_walk_active());
+        assert!(!app.tabs[app.active_tab].scene.session.layer_walk_active());
         walk(
             &mut app,
             LayerWalkMsg::MenuItem(LayerWalkMenuItem::ZoomExtents),
@@ -690,10 +693,10 @@ mod tests {
         line.common.layer = "ONLY".to_string();
         let _ = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Line(line));
         // `ONLY` is current, so the walk can hide the one other layer it has.
-        app.tabs[i].scene.document.header.current_layer_name = "ONLY".into();
+        app.tabs[i].scene.session.document.header.current_layer_name = "ONLY".into();
         app.open_layer_walk();
         walk(
             &mut app,
@@ -729,7 +732,7 @@ mod tests {
         // The title counts every layer, and the override is one small set.
         assert_eq!(session(&app).selected, vec!["LAYER1234"]);
         walk(&mut app, LayerWalkMsg::Close);
-        assert!(!app.tabs[i].scene.layer_walk_active());
+        assert!(!app.tabs[i].scene.session.layer_walk_active());
     }
 
     #[test]
@@ -745,7 +748,7 @@ mod tests {
         line.common.layer = "PLAN|WALLS".to_string();
         let _ = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Line(line));
         app.open_layer_walk();
         assert!(rows(&app).contains(&"PLAN|WALLS".to_string()));
@@ -784,12 +787,12 @@ mod tests {
         assert!(!app.dock_panel_visible(PanelId::Laywalk));
         let handles: Vec<document::Handle> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| e.common().layer == "DOOR")
             .map(|e| e.common().handle)
             .collect();
-        app.tabs[i].scene.selected = handles.into_iter().collect();
+        app.tabs[i].scene.session.selection_set.selected = handles.into_iter().collect();
         // `handle_relaunch` clears the live prompt before dispatching its name.
         app.tabs[i].active_cmd = None;
         let _ = app.run_command_line("LAYWALK_SELECT");
@@ -815,8 +818,8 @@ mod tests {
         walk(&mut app, LayerWalkMsg::Purge);
         assert!(session(&app).purge_confirm);
         walk(&mut app, LayerWalkMsg::PurgeConfirm(true));
-        assert!(app.tabs[i].scene.document.layers.get("GHOST").is_none());
-        assert!(app.tabs[i].scene.document.layers.get("WALLS").is_some());
+        assert!(app.tabs[i].scene.session.document.layers.get("GHOST").is_none());
+        assert!(app.tabs[i].scene.session.document.layers.get("WALLS").is_some());
         assert_eq!(app.tabs[i].history.undo_stack.len(), undo_before + 1);
         // The list re-reads the table after the removal.
         assert!(!rows(&app).contains(&"GHOST".to_string()));
@@ -841,7 +844,7 @@ mod tests {
         assert!(!session(&app).purge_confirm);
         walk(&mut app, LayerWalkMsg::PurgeConfirm(true));
         assert_eq!(app.tabs[i].history.undo_stack.len(), undo_before);
-        assert!(app.tabs[i].scene.document.layers.get("WALLS").is_some());
+        assert!(app.tabs[i].scene.session.document.layers.get("WALLS").is_some());
     }
 
     #[test]
@@ -865,7 +868,7 @@ mod tests {
             app.active_modal,
             Some(crate::app::ModalKind::LayerStateEditor)
         ));
-        let draft = app.layer_state_edit_draft.as_ref().expect("a draft");
+        let draft = app.layer_manager.layer_state.edit_draft.as_ref().expect("a draft");
         let off = |name: &str| {
             draft
                 .layers
@@ -878,7 +881,7 @@ mod tests {
         assert!(off("DOOR") && off("GHOST"), "the walk's hide is the state");
         assert!(off("0"), "the walk hides the current layer like any other");
         // Nothing was written to the document by opening the editor.
-        assert!(app.tabs[i].scene.document.layer_states().is_empty());
+        assert!(app.tabs[i].scene.session.document.layer_states().is_empty());
     }
 
     #[test]
@@ -898,11 +901,11 @@ mod tests {
             &mut app,
             LayerWalkMsg::MenuItem(LayerWalkMenuItem::SelectObjectsOnLayer),
         );
-        assert_eq!(app.tabs[i].scene.selected.len(), 2);
-        let selected = app.tabs[i].scene.selected.clone();
+        assert_eq!(app.tabs[i].scene.session.selection_set.selected.len(), 2);
+        let selected = app.tabs[i].scene.session.selection_set.selected.clone();
         let all_on_walls = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| selected.contains(&e.common().handle))
             .all(|e| e.common().layer == "WALLS");
@@ -948,19 +951,19 @@ mod tests {
         let model = app.tabs[i].scene.interaction_space_key_pub();
         assert_eq!(session(&app).space, Some(model));
         // Walking into a layout re-targets the override and drops model's.
-        let _ = app.update(Message::LayoutSwitch("Layout1".into()));
+        let _ = app.update(Message::Layout(LayoutMsg::Switch("Layout1".into())));
         assert_eq!(
             session(&app).space,
             Some(app.tabs[i].scene.interaction_space_key_pub())
         );
         assert_ne!(session(&app).space, Some(model));
-        assert!(app.tabs[i].scene.space_layer_walk(model).is_none());
+        assert!(app.tabs[i].scene.session.space_layer_walk(model).is_none());
         assert!(app.tabs[i].scene.layer_walk_active_for_current_space());
         walk(&mut app, LayerWalkMsg::Close);
         let layout = app.tabs[i].scene.interaction_space_key_pub();
-        assert!(app.tabs[i].scene.space_layer_walk(layout).is_none());
-        assert!(app.tabs[i].scene.space_layer_walk(model).is_none());
-        assert!(!app.tabs[i].scene.layer_walk_active());
+        assert!(app.tabs[i].scene.session.space_layer_walk(layout).is_none());
+        assert!(app.tabs[i].scene.session.space_layer_walk(model).is_none());
+        assert!(!app.tabs[i].scene.session.layer_walk_active());
     }
 
     #[test]
@@ -968,7 +971,7 @@ mod tests {
         let mut app = three_layer_drawing();
         let i = app.active_tab;
         let model = app.tabs[i].scene.interaction_space_key_pub();
-        let _ = app.update(Message::LayoutSwitch("Layout1".into()));
+        let _ = app.update(Message::Layout(LayoutMsg::Switch("Layout1".into())));
         let mut vp = document::entities::Viewport::default();
         vp.width = 200.;
         vp.height = 100.;
@@ -986,16 +989,16 @@ mod tests {
             },
         );
         let paper = app.tabs[i].scene.interaction_space_key_pub();
-        let _ = app.update(Message::EnterViewport(handle));
+        let _ = app.update(Message::Space(crate::ui::messages::SpaceMsg::EnterViewport(handle)));
         assert_ne!(app.tabs[i].scene.interaction_space_key_pub(), paper);
         assert_eq!(
             session(&app).space,
             Some(app.tabs[i].scene.interaction_space_key_pub())
         );
         assert!(app.tabs[i].scene.layer_walk_active_for_current_space());
-        let _ = app.update(Message::ExitViewport);
+        let _ = app.update(Message::Space(crate::ui::messages::SpaceMsg::ExitViewport));
         assert_eq!(session(&app).space, Some(paper));
-        assert!(app.tabs[i].scene.space_layer_walk(paper).is_some());
-        assert!(app.tabs[i].scene.space_layer_walk(model).is_none());
+        assert!(app.tabs[i].scene.session.space_layer_walk(paper).is_some());
+        assert!(app.tabs[i].scene.session.space_layer_walk(model).is_none());
     }
 }

@@ -32,70 +32,15 @@ impl OpenCADStudio {
     }
 
     fn model_space_owner(tab: &crate::app::DocumentTab) -> Option<Handle> {
-        (tab.active_block_edit_session().is_none() && tab.scene.current_layout == "Model")
-            .then_some(tab.scene.document.header.model_space_block_handle)
+        (tab.active_block_edit_session().is_none() && tab.scene.session.current_layout == "Model")
+            .then_some(tab.scene.session.document.header.model_space_block_handle)
     }
 
-    pub(super) fn dispatch_bricscad_visibility(
-        &mut self,
-        cmd: &str,
-        i: usize,
-    ) -> Option<Task<Message>> {
-        match cmd {
-            "VISIBILITYSTATESPANELOPEN" => {
-                self.set_bricscad_visibility_panel(true);
-                return Some(Task::none());
-            }
-            "VISIBILITYSTATESPANELCLOSE" => {
-                self.set_bricscad_visibility_panel(false);
-                return Some(Task::none());
-            }
-            _ => {}
-        }
-        if cmd == "VISIBILITYSTATES" {
-            let Some(owner) = self.visibility_states_owner(i) else {
-                return Some(Task::none());
-            };
-            let parameters = bricscad::parameter_states(&self.tabs[i].scene.document, owner);
-            let command = VisibilityStatesCommand::new(parameters);
-            self.command_line.push_info(&command.prompt());
-            self.command_line.set_step_options(command.options());
-            self.tabs[i].active_cmd = Some(Box::new(command));
-            return Some(Task::none());
-        }
-        let fields = cmd.strip_prefix("_VISIBILITYSTATES")?;
-        let fields: Vec<&str> = fields.strip_prefix(SEP)?.split(SEP).collect();
-        let (parameter, state, action, picked) = match fields.as_slice() {
-            [parameter, state, action] => (*parameter, *state, *action, false),
-            [parameter, state, action, PICKED] => (*parameter, *state, *action, true),
-            _ => return Some(Task::none()),
-        };
-        let action = match action {
-            "ADD" => Action::Add,
-            "REMOVE" => Action::Remove,
-            "VISIBLE" => Action::Visible,
-            "INVISIBLE" => Action::Invisible,
-            "SELECT" => Action::Select,
-            _ => return Some(Task::none()),
-        };
-        if action != Action::Select && !picked && self.tabs[i].scene.selected.is_empty() {
-            self.pick_for_bricscad_visibility(i, cmd);
-            return Some(Task::none());
-        }
-        self.tabs[i].active_cmd = None;
-        let objects = if action == Action::Select {
-            Vec::new()
-        } else {
-            self.tabs[i].scene.selected_handles_in_order()
-        };
-        self.apply_bricscad_visibility(i, parameter, state, action, &objects);
-        Some(Task::none())
-    }
 
     /// Ask for the objects of `cmd` (`_VISIBILITYSTATES` with its fields).
     fn pick_for_bricscad_visibility(&mut self, i: usize, cmd: &str) {
         use crate::modules::draw::select::SelectObjectsCommand;
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         let pending = format!("{cmd}{SEP}{PICKED}");
         let command =
             SelectObjectsCommand::with_prompt("VISIBILITYSTATES", &pending, "Select objects:");
@@ -120,13 +65,13 @@ impl OpenCADStudio {
         // what the editor holds goes into the drawing first.
         self.tabs[i].scene.sync_native_parametric_graph();
         let mut scene = crate::scene::Scene::new();
-        scene.document = self.tabs[i].scene.document.clone();
+        scene.session.document = self.tabs[i].scene.session.document.clone();
         scene.load_named_parameters_from_document();
         scene.load_parametric_constraints_from_document();
         match scene.edit_bricscad_visibility(owner, parameter, state, action, objects) {
             Ok(()) => {
                 self.push_undo_snapshot(i, "VISIBILITYSTATES");
-                self.apply_action_document_and_bump(i, scene.document);
+                self.apply_action_document_and_bump(i, scene.session.document);
                 self.tabs[i].scene.load_named_parameters_from_document();
                 self.tabs[i]
                     .scene
@@ -134,13 +79,13 @@ impl OpenCADStudio {
                 self.tabs[i].dirty = true;
                 self.finish_pending_history(i);
                 if action != Action::Select {
-                    self.tabs[i].scene.deselect_all();
+                    self.tabs[i].scene.session.deselect_all();
                 }
-                let shown = bricscad::parameter_states(&self.tabs[i].scene.document, owner)
+                let shown = bricscad::parameter_states(&self.tabs[i].scene.session.document, owner)
                     .into_iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case(parameter))
                     .and_then(|_| {
-                        bricscad::current_state(&self.tabs[i].scene.document, owner, parameter)
+                        bricscad::current_state(&self.tabs[i].scene.session.document, owner, parameter)
                     });
                 if let Some(shown) = shown {
                     self.command_line
@@ -158,7 +103,7 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn set_bricscad_visibility_panel(&mut self, open: bool) {
         let id = crate::ui::dock::PanelId::BricscadVisibility;
-        self.bricscad_visibility.show = open;
+        self.palettes.bricscad_visibility.show = open;
         if open {
             self.dock_open_at_default(id);
         } else {
@@ -178,12 +123,12 @@ impl OpenCADStudio {
             tab.edit_revision,
             crate::i18n::language_generation(),
         );
-        let mut cache = self.bricscad_visibility.cache.borrow_mut();
+        let mut cache = self.palettes.bricscad_visibility.cache.borrow_mut();
         match cache.as_ref() {
             Some((at, model)) if *at == key => Some(model.clone()),
             _ => {
                 let model = Rc::new(crate::ui::window::bricscad_visibility::read(
-                    &tab.scene.document,
+                    &tab.scene.session.document,
                 ));
                 *cache = Some((key, model.clone()));
                 Some(model)
@@ -193,7 +138,7 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn on_bricscad_visibility(&mut self, message: VisMsg) -> Task<Message> {
         let i = self.active_tab;
-        let panel = &mut self.bricscad_visibility;
+        let panel = &mut self.palettes.bricscad_visibility;
         match message {
             VisMsg::Select(parameter, state) => {
                 self.apply_bricscad_visibility(i, &parameter, &state, Action::Select, &[]);
@@ -265,9 +210,9 @@ impl OpenCADStudio {
                     return Task::none();
                 }
                 if self.apply_bricscad_visibility(i, &parameter, &name, Action::NewState, &[]) {
-                    self.bricscad_visibility.page = Some((parameter, name));
+                    self.palettes.bricscad_visibility.page = Some((parameter, name));
                 } else {
-                    self.bricscad_visibility.new_state = Some((parameter, name));
+                    self.palettes.bricscad_visibility.new_state = Some((parameter, name));
                 }
             }
             VisMsg::Cancel => {
@@ -306,8 +251,8 @@ impl OpenCADStudio {
                 }
             }
             VisMsg::Highlight(entity) => {
-                if self.tabs[i].scene.document.get_entity(entity).is_some() {
-                    self.tabs[i].scene.deselect_all();
+                if self.tabs[i].scene.session.document.get_entity(entity).is_some() {
+                    self.tabs[i].scene.session.deselect_all();
                     self.tabs[i].scene.select_entity(entity, true);
                     self.refresh_properties();
                 }
@@ -316,3 +261,80 @@ impl OpenCADStudio {
         Task::none()
     }
 }
+
+fn start_visibility_states_panel_open(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    app.set_bricscad_visibility_panel(true);
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VISIBILITYSTATESPANELOPEN"],
+    start_visibility_states_panel_open
+));
+
+fn start_visibility_states_panel_close(app: &mut OpenCADStudio, _command_text: &str, _i: usize) -> Option<Task<Message>> {
+    app.set_bricscad_visibility_panel(false);
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VISIBILITYSTATESPANELCLOSE"],
+    start_visibility_states_panel_close
+));
+
+/// VISIBILITYSTATES: the states of the visibility parameters of the block
+/// the selection or the Block Editor names.
+fn start_visibility_states(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    let Some(owner) = app.visibility_states_owner(i) else {
+        return Some(Task::none());
+    };
+    let parameters = bricscad::parameter_states(&app.tabs[i].scene.session.document, owner);
+    let command = VisibilityStatesCommand::new(parameters);
+    app.command_line.push_info(&command.prompt());
+    app.command_line.set_step_options(command.options());
+    app.tabs[i].active_cmd = Some(Box::new(command));
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["VISIBILITYSTATES"],
+    start_visibility_states
+));
+
+/// `_VISIBILITYSTATES<SEP>parameter<SEP>state<SEP>action[<SEP>PICKED]`: the
+/// states panel's actions; anything else is not this command's.
+fn start_visibility_states_action(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    let fields = cmd.strip_prefix("_VISIBILITYSTATES")?;
+    let fields: Vec<&str> = fields.strip_prefix(SEP)?.split(SEP).collect();
+    let (parameter, state, action, picked) = match fields.as_slice() {
+        [parameter, state, action] => (*parameter, *state, *action, false),
+        [parameter, state, action, PICKED] => (*parameter, *state, *action, true),
+        _ => return Some(Task::none()),
+    };
+    let action = match action {
+        "ADD" => Action::Add,
+        "REMOVE" => Action::Remove,
+        "VISIBLE" => Action::Visible,
+        "INVISIBLE" => Action::Invisible,
+        "SELECT" => Action::Select,
+        _ => return Some(Task::none()),
+    };
+    if action != Action::Select && !picked && app.tabs[i].scene.session.selection_set.selected.is_empty() {
+        app.pick_for_bricscad_visibility(i, cmd);
+        return Some(Task::none());
+    }
+    app.tabs[i].active_cmd = None;
+    let objects = if action == Action::Select {
+        Vec::new()
+    } else {
+        app.tabs[i].scene.selected_handles_in_order()
+    };
+    app.apply_bricscad_visibility(i, parameter, state, action, &objects);
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "_VISIBILITYSTATES",
+    start: start_visibility_states_action,
+});

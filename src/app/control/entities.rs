@@ -190,12 +190,96 @@ impl OpenCADStudio {
     /// layers they name, and commit everything as one undoable step. All definitions are validated before the first
     /// entity is added, so the batch is all-or-nothing.
     pub(super) fn control_entities_create(&mut self, req: &Value) -> Result<Task<Message>, Value> {
-        let list = req["entities"]
-            .as_array()
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| failure("entities_required", "Supply entities:[{type:…},…]"))?;
+        let loaded_from_file: Option<Vec<Value>> =
+            if let Some(path_val) = req.get("entities_file").filter(|v| !v.is_null()) {
+                if req.get("entities").is_some_and(|v| !v.is_null()) {
+                    return Err(failure(
+                        "invalid_request",
+                        "Supply either entities or entities_file, not both",
+                    ));
+                }
+                let path = path_val
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        failure("invalid_request", "entities_file must be a non-empty string")
+                    })?;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = path;
+                    return Err(failure(
+                        "unsupported",
+                        "entities_file is not supported on wasm32",
+                    ));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let raw = std::fs::read_to_string(path).map_err(|e| {
+                        failure("read_failed", format!("Could not read entities_file '{path}': {e}"))
+                    })?;
+                    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                        failure("invalid_json", format!("Invalid JSON in entities_file '{path}': {e}"))
+                    })?;
+                    let arr = match parsed {
+                        Value::Array(arr) => arr,
+                        Value::Object(mut map) => map
+                            .remove("entities")
+                            .and_then(|v| match v {
+                                Value::Array(arr) => Some(arr),
+                                _ => None,
+                            })
+                            .ok_or_else(|| {
+                                failure(
+                                    "invalid_json",
+                                    format!("entities_file '{path}' must be a JSON array or an object with an 'entities' array"),
+                                )
+                            })?,
+                        _ => {
+                            return Err(failure(
+                                "invalid_json",
+                                format!("entities_file '{path}' must be a JSON array or an object with an 'entities' array"),
+                            ));
+                        }
+                    };
+                    if arr.is_empty() {
+                        return Err(failure(
+                            "entities_required",
+                            "entities_file must contain at least one entity definition",
+                        ));
+                    }
+                    Some(arr)
+                }
+            } else {
+                None
+            };
+        let list: &[Value] = match &loaded_from_file {
+            Some(arr) => arr.as_slice(),
+            None => req["entities"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    failure(
+                        "entities_required",
+                        "Supply entities:[{type:…},…] or entities_file",
+                    )
+                })?
+                .as_slice(),
+        };
+        let mut warnings: Vec<String> = Vec::new();
+        for (idx, spec) in list.iter().enumerate() {
+            if let Some(w) = spec["lineweight"].as_f64() {
+                if w.fract() == 0.0 && w >= i16::MIN as f64 && w <= i16::MAX as f64 {
+                    let raw = w as i16;
+                    if let Some((snapped, true)) = crate::entity_creation::snap_dxf_lineweight(raw) {
+                        warnings.push(format!(
+                            "entities[{idx}].lineweight: snapped non-standard DXF lineweight {raw} to nearest valid value {snapped}"
+                        ));
+                    }
+                }
+            }
+        }
         let built: Vec<document::EntityType> = {
-            let document = &self.tabs[self.active_tab].scene.document;
+            let document = &self.tabs[self.active_tab].scene.session.document;
             list.iter()
                 .map(|spec| build_entity(spec, Some(document)))
                 .collect::<Parsed<_>>()?
@@ -205,9 +289,9 @@ impl OpenCADStudio {
         // interactive insert path refuses the same cycle.
         {
             let scene = &self.tabs[self.active_tab].scene;
-            if let Some(container) = scene.block_edit_block.and_then(|definition| {
+            if let Some(container) = scene.block_edit.block_edit_block.and_then(|definition| {
                 scene
-                    .document
+                    .session.document
                     .block_records
                     .iter()
                     .find(|record| record.handle == definition)
@@ -216,7 +300,7 @@ impl OpenCADStudio {
                 for entity in &built {
                     if let document::EntityType::Insert(insert) = entity {
                         if crate::scene::block_service::would_create_cycle(
-                            &scene.document,
+                            &scene.session.document,
                             &container,
                             &insert.block_name,
                         ) {
@@ -234,13 +318,14 @@ impl OpenCADStudio {
         }
 
         let i = self.active_tab;
+        let target_layout = super::sheets::optional_layout_target(&self.tabs[i].scene, req)?;
         self.push_undo_snapshot(i, "ENTITIESCREATE");
         // Auto-create missing layers (Catalog §1.4: "create layer if missing")
         // after the undo snapshot, so undo removes them together with the
         // entities.
         let mut layers_created = Vec::new();
         {
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             for entity in &built {
                 let layer = entity.common().layer.clone();
                 if layer.is_empty() || document.layers.contains(&layer) {
@@ -257,18 +342,31 @@ impl OpenCADStudio {
         }
         let handles: Vec<String> = {
             let scene = &mut self.tabs[i].scene;
-            built
-                .into_iter()
-                .map(|entity| format!("{:X}", scene.add_entity(entity).value()))
-                .collect()
+            if let Some((ref layout_name, _)) = target_layout {
+                scene.with_transient_layout(layout_name, |scene| {
+                    built
+                        .into_iter()
+                        .map(|entity| format!("{:X}", scene.add_entity(entity).value()))
+                        .collect()
+                })
+            } else {
+                built
+                    .into_iter()
+                    .map(|entity| format!("{:X}", scene.add_entity(entity).value()))
+                    .collect()
+            }
         };
         self.post_ref_op(i);
         let created = handles.len();
-        self.set_control_result(json!({
+        let mut res = json!({
             "handles": handles,
             "created": created,
             "layers_created": layers_created,
-        }));
+        });
+        if !warnings.is_empty() {
+            res["warnings"] = json!(warnings);
+        }
+        self.set_control_result(res);
         Ok(Task::none())
     }
 
@@ -296,6 +394,7 @@ impl OpenCADStudio {
                     | "linetype_scale"
                     | "invisible"
                     | "label"
+                    | "layout"
                     | "op"
                     | "request_id"
                     | "document_id"
@@ -339,7 +438,8 @@ impl OpenCADStudio {
         }
 
         let i = self.active_tab;
-        let document = &self.tabs[i].scene.document;
+        let target_layout = super::sheets::optional_layout_target(&self.tabs[i].scene, req)?;
+        let document = &self.tabs[i].scene.session.document;
         let layer = req
             .get("layer")
             .map(|value| resolve_layer(document, value))
@@ -384,12 +484,28 @@ impl OpenCADStudio {
             .unwrap_or_else(|| "ENTITIESSET".to_string());
 
         require_existing(document, &handles)?;
+        if let Some((ref layout_name, block_handle)) = target_layout {
+            for &handle in &handles {
+                if document
+                    .get_entity(handle)
+                    .is_some_and(|e| e.common().owner_handle != block_handle)
+                {
+                    return Err(failure(
+                        "wrong_layout",
+                        format!(
+                            "Entity {:X} does not belong to layout '{layout_name}'",
+                            handle.value()
+                        ),
+                    ));
+                }
+            }
+        }
         for &handle in &handles {
             let scene = &self.tabs[i].scene;
             if scene.is_layer_locked(handle) {
                 return Err(failure("layer_locked", "entity is on a locked layer"));
             }
-            if scene.is_reference_only(handle) {
+            if scene.session.is_reference_only(handle) {
                 return Err(failure(
                     "reference_only",
                     "entity is reference-only (plugin-owned display data)",
@@ -518,11 +634,95 @@ impl OpenCADStudio {
     /// `entities_delete` — erase by handles. Every handle is
     /// checked up front; nothing is erased when one is missing.
     pub(super) fn control_entities_delete(&mut self, req: &Value) -> Result<Task<Message>, Value> {
-        let mut handles = hex_handles(req, "handles")?;
-        let mut seen = std::collections::HashSet::new();
-        handles.retain(|h| seen.insert(*h));
         let i = self.active_tab;
-        require_existing(&self.tabs[i].scene.document, &handles)?;
+        let target_layout = super::sheets::optional_layout_target(&self.tabs[i].scene, req)?;
+        let has_handles = req.get("handles").is_some_and(|v| !v.is_null());
+        let layer_filter = req
+            .get("layer")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let layer_prefix = req
+            .get("layer_prefix")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(|s| s.trim_end_matches('*'))
+            .filter(|s| !s.is_empty());
+
+        let mut handles: Vec<document::Handle> = if has_handles {
+            if layer_filter.is_some() || layer_prefix.is_some() {
+                return Err(failure(
+                    "invalid_request",
+                    "Supply either handles or layer/layer_prefix filters, not both",
+                ));
+            }
+            let mut parsed = hex_handles(req, "handles")?;
+            let mut seen = std::collections::HashSet::new();
+            parsed.retain(|h| seen.insert(*h));
+            require_existing(&self.tabs[i].scene.session.document, &parsed)?;
+            if let Some((ref layout_name, block_handle)) = target_layout {
+                let document = &self.tabs[i].scene.session.document;
+                for &handle in &parsed {
+                    if document
+                        .get_entity(handle)
+                        .is_some_and(|e| e.common().owner_handle != block_handle)
+                    {
+                        return Err(failure(
+                            "wrong_layout",
+                            format!(
+                                "Entity {:X} does not belong to layout '{layout_name}'",
+                                handle.value()
+                            ),
+                        ));
+                    }
+                }
+            }
+            parsed
+        } else if layer_filter.is_some() || layer_prefix.is_some() {
+            let space_owner = target_layout
+                .as_ref()
+                .map(|(_, h)| *h)
+                .unwrap_or_else(|| self.tabs[i].scene.current_layout_block_handle());
+            let prefix_lower = layer_prefix.map(str::to_ascii_lowercase);
+            self.tabs[i]
+                .scene
+                .session
+                .document
+                .entities()
+                .filter(|e| {
+                    if e.common().owner_handle != space_owner {
+                        return false;
+                    }
+                    if let Some(exact) = layer_filter {
+                        if !e.common().layer.eq_ignore_ascii_case(exact) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref pfx) = prefix_lower {
+                        if !e.common().layer.to_ascii_lowercase().starts_with(pfx) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|e| e.common().handle)
+                .collect()
+        } else {
+            return Err(failure(
+                "handles_required",
+                "Supply handles, layer, or layer_prefix for entities_delete",
+            ));
+        };
+
+        if handles.is_empty() {
+            self.set_control_result(json!({
+                "requested": 0,
+                "erased": 0,
+                "skipped": [],
+            }));
+            return Ok(Task::none());
+        }
+        handles.sort_by_key(|h| h.value());
         self.push_undo_snapshot(i, "ENTITIESDELETE");
         self.tabs[i].scene.erase_entities(&handles);
         // What the erase left in the drawing, and why.
@@ -530,10 +730,10 @@ impl OpenCADStudio {
         let skipped: Vec<Value> = handles
             .iter()
             .filter_map(|&h| {
-                let entity = scene.document.get_entity(h)?;
+                let entity = scene.session.document.get_entity(h)?;
                 let reason = if scene.is_layer_locked(h) {
                     "locked"
-                } else if scene.is_reference_only(h) || scene.native_edit_disabled(h) {
+                } else if scene.session.is_reference_only(h) || scene.native_edit_disabled(h) {
                     "not_editable"
                 } else if matches!(entity, document::EntityType::Viewport(_)) {
                     "sheet_viewport"
@@ -565,7 +765,25 @@ impl OpenCADStudio {
             .trim()
             .to_ascii_lowercase();
         let i = self.active_tab;
-        require_existing(&self.tabs[i].scene.document, &handles)?;
+        let target_layout = super::sheets::optional_layout_target(&self.tabs[i].scene, req)?;
+        require_existing(&self.tabs[i].scene.session.document, &handles)?;
+        if let Some((ref layout_name, block_handle)) = target_layout {
+            let document = &self.tabs[i].scene.session.document;
+            for &handle in &handles {
+                if document
+                    .get_entity(handle)
+                    .is_some_and(|e| e.common().owner_handle != block_handle)
+                {
+                    return Err(failure(
+                        "wrong_layout",
+                        format!(
+                            "Entity {:X} does not belong to layout '{layout_name}'",
+                            handle.value()
+                        ),
+                    ));
+                }
+            }
+        }
         if !matches!(
             action.as_str(),
             "move" | "copy" | "rotate" | "scale" | "mirror" | "array"
@@ -664,7 +882,7 @@ impl OpenCADStudio {
             .filter_map(|&h| {
                 let reason = if scene.is_layer_locked(h) {
                     "locked"
-                } else if scene.is_fixed_in_place(h) {
+                } else if scene.session.is_fixed_in_place(h) {
                     "civil_object_not_transformable"
                 } else {
                     return None;
@@ -677,6 +895,17 @@ impl OpenCADStudio {
         let scene = &mut self.tabs[i].scene;
         let mut created: Vec<String> = Vec::new();
         let affected;
+        let copy_in_target = |scene: &mut crate::scene::Scene, t: &EntityTransform| -> Vec<String> {
+            let new_handles = if let Some((ref layout_name, _)) = target_layout {
+                scene.with_transient_layout(layout_name, |scene| scene.copy_entities(&handles, t))
+            } else {
+                scene.copy_entities(&handles, t)
+            };
+            new_handles
+                .into_iter()
+                .map(|h| format!("{:X}", h.value()))
+                .collect()
+        };
         match action.as_str() {
             "move" | "rotate" | "scale" => {
                 let t = transform(req)?;
@@ -686,11 +915,7 @@ impl OpenCADStudio {
             "mirror" => {
                 let t = transform(req)?;
                 if req["copy"].as_bool().unwrap_or(false) {
-                    created = scene
-                        .copy_entities(&handles, &t)
-                        .into_iter()
-                        .map(|h| format!("{:X}", h.value()))
-                        .collect();
+                    created = copy_in_target(scene, &t);
                 } else {
                     scene.transform_entities(&handles, &t);
                 }
@@ -698,11 +923,7 @@ impl OpenCADStudio {
             }
             "copy" => {
                 let t = transform(req)?;
-                created = scene
-                    .copy_entities(&handles, &t)
-                    .into_iter()
-                    .map(|h| format!("{:X}", h.value()))
-                    .collect();
+                created = copy_in_target(scene, &t);
                 affected = movable;
             }
             "array" => {
@@ -720,12 +941,7 @@ impl OpenCADStudio {
                             row as f64 * row_spacing,
                             0.0,
                         ));
-                        created.extend(
-                            scene
-                                .copy_entities(&handles, &t)
-                                .into_iter()
-                                .map(|h| format!("{:X}", h.value())),
-                        );
+                        created.extend(copy_in_target(scene, &t));
                     }
                 }
                 affected = movable;
@@ -748,6 +964,82 @@ impl OpenCADStudio {
         Ok(Task::none())
     }
 
+    /// `draworder` — reorder entity draw order (front, back, above, below) with
+    /// optional layout targeting.
+    pub(super) fn control_draworder(&mut self, req: &Value) -> Result<Task<Message>, Value> {
+        let handles = hex_handles(req, "handles")?;
+        if handles.is_empty() {
+            return Err(failure("handles_required", "Supply at least one entity handle"));
+        }
+        let position = string(req, "position")?.to_ascii_lowercase();
+        let (to_front_opt, above_opt) = match position.as_str() {
+            "front" => (Some(true), None),
+            "back" => (Some(false), None),
+            "above" => (None, Some(true)),
+            "below" => (None, Some(false)),
+            other => {
+                return Err(failure(
+                    "invalid_position",
+                    format!("Unknown draworder position '{other}'; use front, back, above, or below"),
+                ));
+            }
+        };
+        let mut ref_handles: Vec<document::Handle> = Vec::new();
+        if let Some(above) = above_opt {
+            if let Some(single) = req["reference"].as_str().filter(|s| !s.trim().is_empty()) {
+                let h = u64::from_str_radix(single.trim(), 16)
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .map(document::Handle::new)
+                    .ok_or_else(|| failure("invalid_handle", format!("Invalid reference handle '{single}'")))?;
+                ref_handles.push(h);
+            }
+            if req.get("references").is_some() {
+                ref_handles.extend(hex_handles(req, "references")?);
+            }
+            if ref_handles.is_empty() {
+                let label = if above { "above" } else { "below" };
+                return Err(failure(
+                    "reference_required",
+                    format!("draworder position '{label}' requires 'reference' or 'references'"),
+                ));
+            }
+        }
+
+        let i = self.active_tab;
+        let target_layout = super::sheets::optional_layout_target(&self.tabs[i].scene, req)?;
+        require_existing(&self.tabs[i].scene.session.document, &handles)?;
+        if !ref_handles.is_empty() {
+            require_existing(&self.tabs[i].scene.session.document, &ref_handles)?;
+        }
+
+        self.push_undo_snapshot(i, "DRAWORDER");
+        let saved_layout = if let Some((ref layout_name, _)) = target_layout {
+            let prev = self.tabs[i].scene.session.current_layout.clone();
+            if !prev.eq_ignore_ascii_case(layout_name) {
+                self.tabs[i].scene.session.current_layout = layout_name.clone();
+                Some(prev)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let relative = above_opt.map(|above| (above, ref_handles.as_slice()));
+        let outcome = self.apply_draw_order(i, &handles, to_front_opt, relative);
+        if let Some(prev) = saved_layout {
+            self.tabs[i].scene.session.current_layout = prev;
+        }
+        let changed = outcome.is_some();
+        let affected: Vec<String> = handles.iter().map(|h| format!("{:X}", h.value())).collect();
+        self.set_control_result(json!({
+            "position": position,
+            "affected": affected,
+            "changed": changed,
+        }));
+        Ok(Task::none())
+    }
+
     /// `xdata_set` — replace one application's extended-data record on every
     /// listed handle. The APPID table entry is
     /// registered implicitly; an empty (or absent) `data` list removes the
@@ -760,10 +1052,10 @@ impl OpenCADStudio {
         }
         let values = parse_xdata_values(req)?;
         let i = self.active_tab;
-        require_existing(&self.tabs[i].scene.document, &handles)?;
+        require_existing(&self.tabs[i].scene.session.document, &handles)?;
         self.push_undo_snapshot(i, "XDATASET");
         {
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             for handle in &handles {
                 crate::scene::view::dispatch::set_entity_xdata(
                     document,
@@ -787,10 +1079,10 @@ impl OpenCADStudio {
         };
         let app = req["app"].as_str().unwrap_or("");
         let i = self.active_tab;
-        if let Err(error) = require_existing(&self.tabs[i].scene.document, &handles) {
+        if let Err(error) = require_existing(&self.tabs[i].scene.session.document, &handles) {
             return error;
         }
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let items: Vec<Value> = handles
             .iter()
             .filter_map(|handle| {
@@ -837,7 +1129,7 @@ impl OpenCADStudio {
             base
         };
         let i = self.active_tab;
-        require_existing(&self.tabs[i].scene.document, &handles)?;
+        require_existing(&self.tabs[i].scene.session.document, &handles)?;
 
         // World → block space translates `base` onto the block origin; the
         // inverse places the Insert so entities keep their world position.
@@ -860,6 +1152,138 @@ impl OpenCADStudio {
         self.set_control_result(json!({
             "block": name,
             "insert": format!("{:X}", insert.value()),
+        }));
+        Ok(Task::none())
+    }
+
+    /// `block_import` — import a named block definition (and its transitive
+    /// nested blocks, layers, linetypes, and styles) from an external DWG/DXF
+    /// file into the active document without leaving an Insert behind.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn control_block_import(&mut self, req: &Value) -> Result<Task<Message>, Value> {
+        let source_path = string(req, "source_path")?.trim().to_string();
+        let source_block = string(req, "source_block")?.trim().to_string();
+        if source_path.is_empty() || source_block.is_empty() {
+            return Err(failure(
+                "invalid_request",
+                "block_import requires non-empty source_path and source_block",
+            ));
+        }
+        let target_block_opt = req["target_block"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let overwrite = req["overwrite"].as_bool().unwrap_or(false);
+
+        let mut source_doc = crate::io::load_file(std::path::Path::new(&source_path))
+            .map_err(|e| failure("load_failed", format!("Could not load '{source_path}': {e}")))?;
+
+        let found = source_doc
+            .block_records
+            .iter()
+            .find(|br| br.name.eq_ignore_ascii_case(&source_block))
+            .map(|br| (br.name.clone(), br.entity_handles.len()));
+        let Some((canonical_source, source_entity_count)) = found else {
+            return Err(failure(
+                "block_missing",
+                format!("Block '{source_block}' does not exist in '{source_path}'"),
+            ));
+        };
+        if canonical_source.eq_ignore_ascii_case("*Model_Space")
+            || canonical_source
+                .to_ascii_lowercase()
+                .starts_with("*paper_space")
+        {
+            return Err(failure(
+                "invalid_block",
+                format!("Cannot import layout space block '{canonical_source}'"),
+            ));
+        }
+
+        let target_name = target_block_opt.unwrap_or_else(|| canonical_source.clone());
+        let i = self.active_tab;
+        let existing_name = self.tabs[i]
+            .scene
+            .session
+            .document
+            .block_records
+            .iter()
+            .find(|br| br.name.eq_ignore_ascii_case(&target_name))
+            .map(|br| br.name.clone());
+        if existing_name.is_some() && !overwrite {
+            return Err(failure(
+                "block_exists",
+                format!("Block '{target_name}' already exists; pass overwrite:true to replace it"),
+            ));
+        }
+
+        // Rename inside the temporary source_doc if target_name differs.
+        if canonical_source != target_name {
+            if let Some(mut record) = source_doc.block_records.remove(&canonical_source) {
+                record.name = target_name.clone();
+                let block_ent_handle = record.block_entity_handle;
+                let _ = source_doc.block_records.add(record);
+                if let Some(document::EntityType::Block(blk)) =
+                    source_doc.get_entity_mut(block_ent_handle)
+                {
+                    blk.name = target_name.clone();
+                }
+            }
+        }
+
+        let temp_insert = document::entities::Insert::new(
+            &target_name,
+            document::types::Vector3::ZERO,
+        );
+        let temp_handle = source_doc
+            .add_entity(document::EntityType::Insert(temp_insert))
+            .map_err(|e| failure("import_failed", e.to_string()))?;
+
+        use crate::app::command_driver::clipboard::{
+            copy_to_clipboard_kernel, finish_paste_in_scene, paste_entities_kernel, PasteSpace,
+        };
+        let (cloned, deps) = copy_to_clipboard_kernel(&source_doc, &[temp_handle]);
+
+        self.push_undo_snapshot(i, "BLOCKIMPORT");
+        {
+            let scene = &mut self.tabs[i].scene;
+            if let Some(ref existing) = existing_name {
+                erase_block_definition(scene, existing);
+            }
+            let first_new_handle = scene.session.document.next_handle();
+            let records_before = scene.session.document.block_records.len();
+            let (by_index, handle_map) = paste_entities_kernel(
+                &mut scene.session.document,
+                &cloned,
+                &deps,
+                None,
+                PasteSpace::Model,
+            );
+            finish_paste_in_scene(
+                scene,
+                &deps,
+                &by_index,
+                &handle_map,
+                records_before,
+                first_new_handle,
+            );
+            let temp_pasted: Vec<document::Handle> = by_index
+                .into_iter()
+                .filter(|h| !h.is_null())
+                .collect();
+            if !temp_pasted.is_empty() {
+                scene.erase_entities(&temp_pasted);
+            }
+        }
+        self.tabs[i].dirty = true;
+        self.post_ref_op(i);
+        self.refresh_layer_panel();
+        self.set_control_result(json!({
+            "source_path": source_path,
+            "source_block": canonical_source,
+            "target_block": target_name,
+            "entity_count": source_entity_count,
         }));
         Ok(Task::none())
     }
@@ -910,7 +1334,7 @@ impl OpenCADStudio {
     /// `gui_required`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn control_view_focus(&mut self, req: &Value) -> Result<Task<Message>, Value> {
-        if self.main_window.is_none() {
+        if self.windows.main_window.is_none() {
             return Err(failure(
                 "gui_required",
                 "view_focus needs the editor window",
@@ -918,10 +1342,10 @@ impl OpenCADStudio {
         }
         let handles = hex_handles(req, "handles")?;
         let i = self.active_tab;
-        require_existing(&self.tabs[i].scene.document, &handles)?;
+        require_existing(&self.tabs[i].scene.session.document, &handles)?;
         if req["highlight"].as_bool().unwrap_or(true) {
             let scene = &mut self.tabs[i].scene;
-            scene.deselect_all();
+            scene.session.deselect_all();
             for handle in &handles {
                 scene.select_entity(*handle, false);
             }
@@ -940,13 +1364,13 @@ impl OpenCADStudio {
 /// `*`-prefixed layout records are rejected by the callers. Returns the
 /// number of entities erased.
 pub(crate) fn erase_block_definition(scene: &mut crate::scene::Scene, name: &str) -> usize {
-    let Some(record) = scene.document.block_records.get(name) else {
+    let Some(record) = scene.session.document.block_records.get(name) else {
         return 0;
     };
     let owner = record.handle;
     let block_markers = [record.block_entity_handle, record.block_end_handle];
     let mut victims: Vec<document::Handle> = scene
-        .document
+        .session.document
         .entities()
         .filter(|entity| {
             entity.common().owner_handle == owner
@@ -960,7 +1384,7 @@ pub(crate) fn erase_block_definition(scene: &mut crate::scene::Scene, name: &str
         .collect();
     victims.extend_from_slice(&block_markers);
     scene.erase_entities(&victims);
-    scene.document.block_records.remove(name);
+    scene.session.document.block_records.remove(name);
     victims.len()
 }
 

@@ -7,58 +7,12 @@
 //! is open.
 
 use super::*;
-use crate::modules::draw::layers::laytrans::{self, Mapping, TargetLayer};
+use crate::modules::draw::layers::laytrans::{self, TargetLayer};
 use std::path::PathBuf;
-
-/// What goes on when the files are read.
-#[derive(Clone, Debug)]
-pub enum LayerFileJob {
-    /// LAYERSTATE IMPORT: store the state.
-    LayerStateImport,
-    /// LAYTRANS <standards>: translate the layers named alike.
-    TranslateSame,
-    /// -LAYTRANS <standards> [FROM=TO …]: translate these pairs, or the
-    /// layers named alike when there are none.
-    TranslatePairs(Vec<Mapping>),
-    /// -LAYTRANS LOAD <file> [<standards>]: translate the list.
-    TranslateList,
-    /// -LAYTRANS LIST <standards>: show the target layers.
-    ListTargets,
-    /// The Layer Translator window's standards file.
-    WindowStandards,
-    /// The Layer Translator window's mapping list.
-    WindowMappings,
-}
-
-/// The files to read.
-#[derive(Clone, Debug, Default)]
-pub struct LayerFiles {
-    /// A `.las` layer state.
-    pub layer_state: Option<PathBuf>,
-    /// A mapping list.
-    pub mappings: Option<PathBuf>,
-    /// A standards drawing.
-    pub standards: Option<PathBuf>,
-}
-
-/// What the reads gave; each is `None` when that file was not asked for.
-#[derive(Clone, Debug, Default)]
-pub struct LayerFilesRead {
-    pub layer_state: Option<Result<document::layer_state::LayerState, String>>,
-    pub mappings: Option<Result<Vec<Mapping>, String>>,
-    pub targets: Option<Result<Vec<TargetLayer>, String>>,
-}
-
-/// The end of a read: the drawing it was started for, the job, the files
-/// and what they gave.
-#[derive(Clone, Debug)]
-pub struct LayerFileRead {
-    pub tab_id: u64,
-    pub generation: u64,
-    pub job: LayerFileJob,
-    pub files: LayerFiles,
-    pub read: LayerFilesRead,
-}
+#[cfg(test)]
+use crate::ui::window::layer_translator::LayerTranslatorMsg;
+use crate::ui::window::layers::LayerMsg;
+pub use crate::ui::window::layers::{LayerFileJob, LayerFileRead, LayerFiles, LayerFilesRead};
 
 /// The readers that the commands used on the UI thread before.
 pub(in crate::app) fn read_layer_files(files: &LayerFiles) -> LayerFilesRead {
@@ -119,13 +73,13 @@ impl OpenCADStudio {
                 (files, read)
             },
             move |(files, read)| {
-                Message::LayerFileRead(Box::new(LayerFileRead {
+                Message::Layer(LayerMsg::FileRead(Box::new(LayerFileRead {
                     tab_id,
                     generation,
                     job,
                     files,
                     read,
-                }))
+                })))
             },
         )
     }
@@ -207,7 +161,7 @@ impl OpenCADStudio {
     ) {
         match targets {
             Ok(targets) => {
-                let state = self.layer_translator.get_or_insert_with(Default::default);
+                let state = self.layer_manager.layer_translator.get_or_insert_with(Default::default);
                 state.source_file = path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -274,7 +228,7 @@ mod tests {
     fn has_state(app: &OpenCADStudio, name: &str) -> bool {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .layer_state(name)
             .is_some()
     }
@@ -384,33 +338,33 @@ mod tests {
         let mut app = new_app();
         let _ = app.open_layer_translator(None);
         assert!(app.dialog_open(ModalKind::LayerTranslator));
-        let task = app.update(Message::LayerTranslatorLoaded(path.clone()));
+        let task = app.update(Message::LayerTranslator(LayerTranslatorMsg::Loaded(path.clone())));
         assert!(
-            app.layer_translator.as_ref().unwrap().targets.is_empty(),
+            app.layer_manager.layer_translator.as_ref().unwrap().targets.is_empty(),
             "nothing during the read"
         );
         app.drive_headless_task(task).expect("the read task");
         assert_eq!(
-            app.layer_translator.as_ref().unwrap().targets.len(),
+            app.layer_manager.layer_translator.as_ref().unwrap().targets.len(),
             2,
             "0 and WALLS"
         );
-        let task = app.update(Message::LayerTranslatorMappingsPath(
+        let task = app.update(Message::LayerTranslator(LayerTranslatorMsg::MappingsPath(
             mappings.clone(),
             false,
-        ));
+        )));
         app.drive_headless_task(task).expect("the read task");
-        assert_eq!(app.layer_translator.as_ref().unwrap().mappings.len(), 1);
+        assert_eq!(app.layer_manager.layer_translator.as_ref().unwrap().mappings.len(), 1);
 
-        app.layer_translator = Some(Default::default());
-        let task = app.update(Message::LayerTranslatorLoaded(path));
-        let mappings_task = app.update(Message::LayerTranslatorMappingsPath(mappings, false));
+        app.layer_manager.layer_translator = Some(Default::default());
+        let task = app.update(Message::LayerTranslator(LayerTranslatorMsg::Loaded(path)));
+        let mappings_task = app.update(Message::LayerTranslator(LayerTranslatorMsg::MappingsPath(mappings, false)));
         app.close_active_modal();
         assert!(!app.dialog_open(ModalKind::LayerTranslator));
         app.drive_headless_task(task).expect("the read task");
         app.drive_headless_task(mappings_task)
             .expect("the read task");
-        let state = app.layer_translator.as_ref();
+        let state = app.layer_manager.layer_translator.as_ref();
         assert!(state.is_none_or(|state| state.targets.is_empty() && state.mappings.is_empty()));
         let _ = std::fs::remove_dir_all(dir);
     }

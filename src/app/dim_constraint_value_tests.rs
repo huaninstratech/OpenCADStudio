@@ -16,20 +16,20 @@ use glam::DVec3;
 fn pin_whole_degrees(app: &mut OpenCADStudio, tab: usize) {
     let current = app.tabs[tab]
         .scene
-        .document
+        .session.document
         .header
         .current_dimstyle_name
         .clone();
     let style = app.tabs[tab]
         .scene
-        .document
+        .session.document
         .dim_styles
         .iter_mut()
         .find(|style| style.name.eq_ignore_ascii_case(current.trim()))
         .expect("the drawing's current dimension style");
     style.dimadec = 0;
     assert_eq!(
-        crate::scene::parametric_constraints::angle_decimals(&app.tabs[tab].scene.document, None),
+        crate::scene::parametric_constraints::angle_decimals(&app.tabs[tab].scene.session.document, None),
         0,
         "the pin took the style the label prints through"
     );
@@ -46,11 +46,11 @@ fn two_lines() -> (OpenCADStudio, usize, Handle, Handle) {
     // to the drawing's defaults, so every label prints the number it says.
     // The name the prompt offers is free in another sense: a new drawing has
     // no parameters, so the first `angN` is `ang1`.
-    app.tabs[i].scene.constraint_name_format = 2;
+    app.tabs[i].scene.parametrics.constraint_name_format = 2;
     pin_whole_degrees(&mut app, i);
     let drawn = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|entity| matches!(entity, EntityType::Line(_)))
         .map(|entity| entity.common().handle)
@@ -71,10 +71,10 @@ fn circles(at: &[&str], radius: &str) -> (OpenCADStudio, usize, Vec<Handle>) {
     // Pinned rather than left at the default, because the label below is
     // printed through it; a new drawing has no parameters, so the first
     // `radN` is `rad1`.
-    app.tabs[i].scene.constraint_name_format = 2;
+    app.tabs[i].scene.parametrics.constraint_name_format = 2;
     let drawn = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|entity| matches!(entity, EntityType::Circle(_)))
         .map(|entity| entity.common().handle)
@@ -97,7 +97,7 @@ fn prompt(app: &OpenCADStudio, tab: usize) -> String {
 }
 
 fn line_ends(app: &OpenCADStudio, tab: usize, handle: Handle) -> (DVec3, DVec3) {
-    match app.tabs[tab].scene.document.get_entity(handle) {
+    match app.tabs[tab].scene.session.document.get_entity(handle) {
         Some(EntityType::Line(line)) => (
             DVec3::new(line.start.x, line.start.y, line.start.z),
             DVec3::new(line.end.x, line.end.y, line.end.z),
@@ -107,7 +107,7 @@ fn line_ends(app: &OpenCADStudio, tab: usize, handle: Handle) -> (DVec3, DVec3) 
 }
 
 fn circle_state(app: &OpenCADStudio, tab: usize, handle: Handle) -> (DVec3, f64) {
-    match app.tabs[tab].scene.document.get_entity(handle) {
+    match app.tabs[tab].scene.session.document.get_entity(handle) {
         Some(EntityType::Circle(circle)) => (
             DVec3::new(circle.center.x, circle.center.y, circle.center.z),
             circle.radius,
@@ -147,7 +147,7 @@ fn label(
 ) -> (Option<String>, String, document::types::Color) {
     let entity = app.tabs[tab]
         .scene
-        .document
+        .session.document
         .get_entity(handle)
         .expect("the dimension is in the drawing");
     let dimension = crate::entities::dimension::as_dimension(entity).expect("a dimension");
@@ -349,7 +349,7 @@ fn editing_the_corner_turns_the_side_without_resizing_it() {
 #[test]
 fn a_solve_mode_of_zero_creates_the_corner_by_resizing_it() {
     let (mut app, i, first, second) = two_lines();
-    app.constraint_solve_mode = false;
+    app.prefs.constraint_solve_mode = false;
     walk_to_the_angular_prompt(&mut app, first, second);
     let drawn = length(&app, i, second);
     let _ = app.feed_command(StepInput::Text("90".into()));
@@ -375,7 +375,7 @@ fn a_solve_mode_of_zero_edits_the_corner_by_resizing_it() {
         solved(drawn, 30.0 * std::f64::consts::SQRT_2),
         "applying the corner kept the side it turns, found {drawn}"
     );
-    app.constraint_solve_mode = false;
+    app.prefs.constraint_solve_mode = false;
     let _ = app.dispatch_command("DCVALUE ang1 45");
     let turned = signed_angle(line_ends(&app, i, first), line_ends(&app, i, second));
     assert!(
@@ -398,7 +398,7 @@ fn assert_created_label_is_a_complete_record(
     dimension: Handle,
     value: f64,
 ) {
-    let document = &app.tabs[tab].scene.document;
+    let document = &app.tabs[tab].scene.session.document;
     let Some(EntityType::Dimension(printed)) = document.get_entity(dimension) else {
         panic!("the constraint's label is a dimension");
     };

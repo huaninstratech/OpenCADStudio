@@ -7,6 +7,8 @@ use super::*;
 use crate::ui::font_picker::{drawn_with, FontChoice, FontPickerEvent};
 use document::tables::TextStyle;
 use iced_test::Simulator;
+use crate::ui::style::textstyle::TextStyleMsg;
+use crate::ui::messages::MTextMsg;
 
 fn style(name: &str, font_file: &str, family: &str) -> TextStyle {
     let mut style = TextStyle::new(name);
@@ -19,7 +21,7 @@ fn style(name: &str, font_file: &str, family: &str) -> TextStyle {
 fn app_with(styles: Vec<TextStyle>) -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
-    let doc = &mut app.tabs[app.active_tab].scene.document;
+    let doc = &mut app.tabs[app.active_tab].scene.session.document;
     for mut style in styles {
         style.handle = doc.allocate_handle();
         doc.text_styles.add(style).unwrap();
@@ -41,9 +43,9 @@ fn font_list_open() -> OpenCADStudio {
         style("Office", "FontList-Test.ttf", &family),
         style("Lost", "lostfont.shx", ""),
     ]);
-    let _ = app.update(Message::TextStyleDialogOpen);
-    let _ = app.update(Message::TextStyleDialogSelect("Notes".into()));
-    let _ = app.update(Message::TextStyleFont(FontPickerEvent::Toggle));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::DialogOpen));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::DialogSelect("Notes".into())));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Font(FontPickerEvent::Toggle)));
     app
 }
 
@@ -88,13 +90,15 @@ fn the_font_list_opens_right_under_the_font_field() {
     let app = font_list_open();
     for width in [1280.0, 780.0] {
         let mut ui = window(&app, width);
-        // The Font style field sits under the Font field, left edges lined
-        // up; the open list covers it, framed and padded by 2 + 6.
+        // The Font field sits under its Name label, left edges lined up;
+        // the open list, framed and padded by 2 + 6, covers the Font style
+        // field below it.
+        let name = shown(&mut ui, "Name");
         let field = shown(&mut ui, "Regular");
         let title = shown(&mut ui, "IN THIS DRAWING");
         assert!(
-            (title.x - field.x - 8.0).abs() < 1.0,
-            "{width}: {field:?} {title:?}"
+            (title.x - name.x - 8.0).abs() < 1.0,
+            "{width}: {name:?} {title:?}"
         );
         assert!(
             (title.y - field.y).abs() < 20.0,
@@ -153,7 +157,7 @@ fn mtext_editor(raw: &str) -> OpenCADStudio {
     let mut app = app_with(vec![notes, style("Roman", "romans.shx", "")]);
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .header
         .current_text_style_name = "Notes".into();
     app.tabs[app.active_tab].scene.selection.borrow_mut().view.vp_size = (1280.0, 650.0);
@@ -184,7 +188,7 @@ fn the_origin_marks_sit_under_their_labels_in_both_themes() {
 fn the_font_field_shows_the_style_font_after_a_style_switch() {
     let mut app = mtext_editor("Text");
     shown(&mut window(&app, 1280.0), "lostfont.shx");
-    let _ = app.update(Message::MTextStyle("Roman".into()));
+    let _ = app.update(Message::MText(MTextMsg::Style("Roman".into())));
     // With nothing selected the style change is asked about first.
     let _ = app.update(Message::MTextDialog(
         crate::ui::window::mtext_dialogs::MTextDialogMsg::StyleYes,
@@ -201,11 +205,11 @@ fn a_truetype_font_switch_says_what_it_turned_off() {
     let mut vertical = style("Notes", "txt.shx", "");
     vertical.is_vertical = true;
     let mut app = app_with(vec![vertical]);
-    let _ = app.update(Message::TextStyleDialogOpen);
-    let _ = app.update(Message::TextStyleDialogSelect("Notes".into()));
-    let _ = app.update(Message::TextStyleFont(FontPickerEvent::Pick(
+    let _ = app.update(Message::TextStyle(TextStyleMsg::DialogOpen));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::DialogSelect("Notes".into())));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Font(FontPickerEvent::Pick(
         FontChoice::TrueType("Arial".into()),
-    )));
+    ))));
     shown(
         &mut window(&app, 1280.0),
         "Turned off for the TrueType font: Vertical.",

@@ -43,6 +43,10 @@ pub(crate) use self::grip_edit::*;
 pub(crate) use self::clipboard::*;
 pub(crate) use self::qselect_cmd::*;
 pub(crate) use self::properties::*;
+use crate::app::update::qselect::QSelectMsg;
+use crate::ui::messages::GripMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::SelectionEditMsg;
 
 impl OpenCADStudio {
     pub(super) fn on_command_append_char(&mut self, s: String) -> Task<Message> {
@@ -58,11 +62,7 @@ impl OpenCADStudio {
         }
         // A dialog owns the keyboard: typing while one is open (an open list
         // in it included) must not land in the command line behind it.
-        if self.active_modal.is_some()
-            || self.qselect.is_some()
-            || self.filter_dialog.is_some()
-            || self.layer_import.is_some()
-        {
+        if self.active_modal.is_some() {
             return Task::none();
         }
         // Filter out control characters — only push the typed
@@ -75,9 +75,21 @@ impl OpenCADStudio {
             // reshaping the field set when going polar → cartesian
             // (Distance → X, Y) or 2-D → 3-D (X, Y → X, Y, Z).
             // See #35.
-            if s == "," && self.dyn_input && !self.tabs[i].dyn_fields.is_empty() {
+            if s == "," && self.prefs.dyn_input && !self.tabs[i].dyn_fields.is_empty() {
                 self.dyn_comma_advance();
-                self.command_line.autocomplete_cursor = None;
+                self.command_line.reset_autocomplete();
+                self.refresh_active_cmd_preview(i);
+                return self.focus_cmd_input();
+            }
+            // `<` after a typed distance moves on to the angle field, so
+            // `@100<45` Enter commits the point in one go. Typed before any
+            // value it stays an angle override.
+            if s == "<"
+                && self.prefs.dyn_input
+                && self.command_line.input.is_empty()
+                && self.dyn_angle_advance()
+            {
+                self.command_line.reset_autocomplete();
                 self.refresh_active_cmd_preview(i);
                 return self.focus_cmd_input();
             }
@@ -90,12 +102,12 @@ impl OpenCADStudio {
             let untyped = self.tabs[i].dyn_fields.iter().all(|f| f.buffer.is_none());
             if (matches!(s.as_str(), "@" | "#") || (s == "*" && untyped))
                 && self.command_line.input.is_empty()
-                && self.dyn_input
+                && self.prefs.dyn_input
                 && self.dyn_has_coordinate_fields(i)
             {
                 self.dyn_set_coordinate_mode(s != "@");
-                self.dyn_coord_wcs = s == "*";
-                self.command_line.autocomplete_cursor = None;
+                self.dyn_ui.dyn_coord_wcs = s == "*";
+                self.command_line.reset_autocomplete();
                 self.refresh_active_cmd_preview(i);
                 return self.focus_cmd_input();
             }
@@ -113,7 +125,7 @@ impl OpenCADStudio {
                 });
             if dyn_field_char
                 && self.command_line.input.is_empty()
-                && self.dyn_input
+                && self.prefs.dyn_input
                 && !self.tabs[i].dyn_fields.is_empty()
             {
                 let a = self.tabs[i]
@@ -123,6 +135,20 @@ impl OpenCADStudio {
                     .buffer
                     .get_or_insert_with(String::new)
                     .push_str(&s);
+                self.release_rival_dimensions(i, a);
+                if self.tabs[i]
+                    .active_grip
+                    .as_ref()
+                    .is_some_and(|grip| grip.mode.uses_scalar_dynamic_input())
+                {
+                    self.command_line.input.push_str(&s);
+                }
+            } else if let Some(a) = self.dyn_unit_letter_field(i, &s) {
+                self.tabs[i].dyn_fields[a]
+                    .buffer
+                    .get_or_insert_with(String::new)
+                    .push_str(&s);
+                self.release_rival_dimensions(i, a);
                 if self.tabs[i]
                     .active_grip
                     .as_ref()
@@ -135,7 +161,7 @@ impl OpenCADStudio {
                 // entry an option keyword such as `2P` or `3P` (#2312).
                 if s.starts_with(|c: char| c.is_alphabetic())
                     && self.command_line.input.is_empty()
-                    && self.dyn_input
+                    && self.prefs.dyn_input
                     && !self.tabs[i].dyn_fields.is_empty()
                 {
                     let a = self.tabs[i]
@@ -150,9 +176,9 @@ impl OpenCADStudio {
                 // established uppercase normalization.
                 let preserve_case = self.tabs[i].active_cmd.is_none()
                     || self.is_free_text_active()
-                    || self.command_line.literal_spaces
-                    || self.command_line.input.starts_with('>')
-                    || s.starts_with('>');
+                    || self.command_line.allows_literal_spaces()
+                    || s.starts_with('>')
+                    || s.trim_start().starts_with('(');
                 if preserve_case {
                     self.command_line.input.push_str(&s);
                 } else {
@@ -164,8 +190,8 @@ impl OpenCADStudio {
                 let i = self.active_tab;
                 let (should_update, opts, prompt, suggestions) =
                     if let Some(cmd) = self.tabs[i].active_cmd.as_mut() {
-                        let changed = cmd.on_live_input(&live);
-                        let suggestions = cmd.text_suggestions(&live);
+                        let changed = cmd.command_line_assist_mut().is_some_and(|c| c.on_live_input(&live));
+                        let suggestions = cmd.command_line_assist().map_or(Vec::new(), |c| c.text_suggestions(&live));
                         if changed {
                             (true, cmd.options(), cmd.prompt(), suggestions)
                         } else {
@@ -188,8 +214,98 @@ impl OpenCADStudio {
                 }
             }
         }
-        self.command_line.autocomplete_cursor = None;
+        self.command_line.reset_autocomplete();
         self.focus_cmd_input()
+    }
+
+    /// The dynamic input field that keeps the letter `s` as part of a unit
+    /// name (`2m`, `50g`, `45d30'`), if any. Keywords come first: a letter
+    /// that starts an option keyword of the step with the field's text
+    /// (`2P`), or one that starts no unit name of the field's kind, goes to
+    /// the command line as before.
+    fn dyn_unit_letter_field(&self, i: usize, s: &str) -> Option<usize> {
+        use crate::command::DynRole;
+        use crate::entities::entry::{EntryKind, LENGTH};
+        // A grip's value field copies its text to the command line, so the
+        // line is not empty there.
+        let grip_copy = self.tabs[i]
+            .active_grip
+            .as_ref()
+            .is_some_and(|grip| grip.mode.uses_scalar_dynamic_input());
+        // Text the user is typing on the command line keeps the letter. A
+        // field holds digits only while dynamic input is on, and the unit
+        // check below needs a letter, so neither needs a test here.
+        if !(self.command_line.input.is_empty() || grip_copy) || self.tabs[i].dyn_fields.is_empty()
+        {
+            return None;
+        }
+        let a = self.tabs[i]
+            .dyn_active
+            .min(self.tabs[i].dyn_fields.len() - 1);
+        let field = &self.tabs[i].dyn_fields[a];
+        let typed = format!("{}{s}", field.buffer.as_deref()?);
+        let kind = match field.role {
+            DynRole::Angle | DynRole::AngleChange => EntryKind::Angle,
+            DynRole::Factor | DynRole::Count => EntryKind::Scalar,
+            _ => LENGTH,
+        };
+        let options = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .map_or(Vec::new(), |c| c.options());
+        letter_continues_unit(&typed, kind, &options).then_some(a)
+    }
+
+    /// Whether a space typed now is part of the entry, not its end: the
+    /// user's "Typed numbers" choice, at a step that reads a point, a
+    /// distance or an angle. Other steps (names, selection, free text) keep
+    /// their own rule for the space.
+    pub(in crate::app) fn space_types_into_entry(&self) -> bool {
+        let i = self.active_tab;
+        crate::entities::entry::entry_conventions().space_types_a_space
+            && self.tabs[i].active_cmd.is_some()
+            && !self.is_free_text_active()
+            && self.point_modifier_step(i)
+    }
+
+    /// The space key with the viewport focused (`COMMANDSPACE`): with the
+    /// "Typed numbers" choice, put the space into the entry being typed (the
+    /// focused dynamic input field, or the command line) and say so. An
+    /// empty entry takes no space: the key ends it, as Enter does.
+    pub(super) fn type_space_into_entry(&mut self) -> bool {
+        if !self.space_types_into_entry() {
+            return false;
+        }
+        let i = self.active_tab;
+        let grip_copy = self.tabs[i]
+            .active_grip
+            .as_ref()
+            .is_some_and(|grip| grip.mode.uses_scalar_dynamic_input());
+        if self.prefs.dyn_input
+            && !self.tabs[i].dyn_fields.is_empty()
+            && (self.command_line.input.is_empty() || grip_copy)
+        {
+            let a = self.tabs[i]
+                .dyn_active
+                .min(self.tabs[i].dyn_fields.len() - 1);
+            if let Some(buffer) = self.tabs[i].dyn_fields[a]
+                .buffer
+                .as_mut()
+                .filter(|b| !b.trim().is_empty())
+            {
+                buffer.push(' ');
+                if grip_copy {
+                    self.command_line.input.push(' ');
+                }
+                return true;
+            }
+        }
+        if self.command_line.input.trim().is_empty() {
+            return false;
+        }
+        self.command_line.input.push(' ');
+        self.command_line.typed_spaces = true;
+        true
     }
 
     pub(super) fn on_command_backspace(&mut self) -> Task<Message> {
@@ -203,13 +319,13 @@ impl OpenCADStudio {
         if cfg!(target_os = "macos")
             && self.command_line.input.is_empty()
             && self.tabs[i].active_cmd.is_none()
-            && !self.tabs[i].scene.selected.is_empty()
+            && !self.tabs[i].scene.session.selection_set.selected.is_empty()
         {
-            return Task::done(Message::DeleteSelected);
+            return Task::done(Message::SelectionEdit(SelectionEditMsg::DeleteSelected));
         }
         // Backspace edits the focused dynamic-input field first;
         // emptying it unlocks the field (back to cursor tracking).
-        if self.dyn_input && !self.tabs[i].dyn_fields.is_empty() {
+        if self.prefs.dyn_input && !self.tabs[i].dyn_fields.is_empty() {
             let a = self.tabs[i]
                 .dyn_active
                 .min(self.tabs[i].dyn_fields.len() - 1);
@@ -229,7 +345,7 @@ impl OpenCADStudio {
             }
         }
         self.command_line.input.pop();
-        self.command_line.autocomplete_cursor = None;
+        self.command_line.reset_autocomplete();
         self.command_line.cancel_history_navigation();
         // Live incremental search for INSERT/MINSERT
         {
@@ -237,7 +353,7 @@ impl OpenCADStudio {
             let i = self.active_tab;
             let (should_update, opts, prompt) = if let Some(cmd) = self.tabs[i].active_cmd.as_mut()
             {
-                if cmd.on_live_input(&live) {
+                if cmd.command_line_assist_mut().is_some_and(|c| c.on_live_input(&live)) {
                     (true, cmd.options(), cmd.prompt())
                 } else {
                     (false, Vec::new(), String::new())
@@ -264,6 +380,13 @@ impl OpenCADStudio {
     /// prompt on: that is taken too, or the same text was read again by the
     /// next step — ARRAYPOLAR's item count became its angle (#1571).
     fn offer_typed_text(&mut self, i: usize, text: &str) -> Option<Task<Message>> {
+        // A COGO point's name asked for the command (point creation
+        // settings) takes the typed text, as on the feed path.
+        if matches!(self.point_ui.point_name, crate::app::civil::PointName::Asking)
+            && self.tabs[i].active_cmd.as_ref().is_some_and(|c| c.point_field().is_some())
+        {
+            return Some(self.take_point_name(text));
+        }
         self.push_ucs_to_cmd(i);
         let command = self.tabs[i].active_cmd.as_mut()?;
         let before = crate::command::step_signature(command.as_ref());
@@ -277,6 +400,28 @@ impl OpenCADStudio {
         Some(self.focus_cmd_input())
     }
 
+    /// Refuses text the running step has no use for, as the reference does,
+    /// with a plain line before asking again. Text that tried to be a number
+    /// gets the reason after it (`step_error`, or the last read's); a mistyped
+    /// keyword does not.
+    pub(in crate::app) fn refuse_typed_text(
+        &mut self,
+        text: &str,
+        step_error: Option<crate::entities::entry::EntryError>,
+    ) {
+        let Some(command) = self.tabs[self.active_tab].active_cmd.as_deref() else {
+            return;
+        };
+        let mut line = crate::command::point_rejection_line(command);
+        let tried_a_number =
+            text.starts_with('=') || text.contains(|c: char| c.is_ascii_digit());
+        let why = step_error.or_else(crate::entities::entry::take_last_entry_error);
+        if let Some(why) = why.filter(|_| tried_a_number) {
+            line = format!("{line} ({why})");
+        }
+        self.command_line.push_rejection(&line);
+    }
+
     /// Attempt direct distance entry: if an active command is expecting a point,
     /// has an established anchor, and `text` parses as a scalar distance,
     /// project along the active reference ray (if any) or the current cursor
@@ -284,14 +429,21 @@ impl OpenCADStudio {
     /// `<angle` at a point prompt locks the next point's direction from the
     /// last point; a bare distance then runs along it. True when consumed.
     pub(in crate::app) fn try_angle_override(&mut self, text: &str) -> bool {
-        let (Some(angle), Some(_)) = (text.trim().strip_prefix('<'), self.last_point) else {
+        let Some(angle) = text.trim().strip_prefix('<') else {
             return false;
         };
+        // The direction runs from the last point, or from a hot grip.
+        if self.point_input.last_point.is_none()
+            && self.pending_anchor(self.active_tab).is_none()
+            && !self.grip_point_prompt(self.active_tab)
+        {
+            return false;
+        }
         let Some(angle) = crate::entities::common::parse_typed_direction(angle) else {
             return false;
         };
         let local = glam::DVec3::new(angle.cos(), angle.sin(), 0.0);
-        self.angle_override = Some(match &self.tabs[self.active_tab].active_ucs {
+        self.keys.angle_override = Some(match &self.tabs[self.active_tab].active_ucs {
             Some(ucs) => ucs_rotate_vec(local, ucs),
             None => local,
         });
@@ -299,6 +451,68 @@ impl OpenCADStudio {
         self.command_line
             .push_output(crate::tf!("Angle Override: {shown}").as_ref());
         true
+    }
+
+    /// The world point a typed coordinate stands for: read in the current UCS
+    /// unless it is starred, and added to `base` when it is relative (absolute
+    /// when there is no base). `None` when the text is no coordinate.
+    ///
+    /// Without a height of its own (`x,y`, `distance<angle`) the point lands
+    /// at ELEVATION, as a click does. Where the step asks for a displacement
+    /// the coordinate is a vector: it turns with the UCS axes, and neither
+    /// the UCS origin nor ELEVATION is added.
+    pub(in crate::app) fn typed_coordinate_wcs(
+        &self,
+        i: usize,
+        text: &str,
+        base: Option<glam::DVec3>,
+    ) -> Option<glam::DVec3> {
+        let (mut coord, kind) = parse_coord(text)?;
+        let ucs = self.tabs[i]
+            .active_ucs
+            .as_ref()
+            .filter(|_| !kind.is_world());
+        let vector = |v: glam::DVec3| ucs.map_or(v, |u| ucs_rotate_vec(v, u));
+        if let (true, Some(base)) = (kind.is_relative(), base) {
+            return Some(base + vector(coord));
+        }
+        let displacement = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .and_then(|c| c.point_step_details())
+            .is_some_and(|c| c.takes_displacement());
+        if displacement {
+            return Some(vector(coord));
+        }
+        // ELEVATION is a height above the current UCS: a point along the
+        // world axes under another UCS has none.
+        let in_current_ucs = !kind.is_world() || self.tabs[i].active_ucs.is_none();
+        if in_current_ucs && crate::entities::entry::coord_leaves_height_open(text) {
+            coord.z = self.drafting_elevation(i);
+        }
+        Some(ucs.map_or(coord, |u| ucs_to_wcs(coord, u)))
+    }
+
+    /// Enter at the second point of an edit whose first point then is the
+    /// displacement: the second point that gives it. The first point counts by
+    /// its coordinates in the current UCS, without the height ELEVATION gave
+    /// it. `None` when that is the point itself, which the command handles.
+    pub(in crate::app) fn first_point_displacement(&self, i: usize) -> Option<glam::DVec3> {
+        let base = self.tabs[i]
+            .active_cmd
+            .as_ref()?
+            .point_step_details()?
+            .first_point_as_displacement()?;
+        let elevation = self.drafting_elevation(i);
+        if self.tabs[i].active_ucs.is_none() && elevation == 0.0 {
+            return None;
+        }
+        let ucs = self.tabs[i].ucs_xform();
+        let mut vector = ucs.to_ucs(base);
+        if (vector.z - elevation).abs() < 1e-9 {
+            vector.z = 0.0;
+        }
+        Some(base + ucs.vec_to_wcs(vector))
     }
 
     pub(in crate::app) fn try_direct_distance_entry(
@@ -314,8 +528,7 @@ impl OpenCADStudio {
             return None;
         }
 
-        let dist = crate::entities::common::parse_length(text.trim())
-            .or_else(|| crate::app::expr_eval::eval_number(text.trim()))?;
+        let dist = crate::entities::common::parse_length(text.trim())?;
 
         // A tracking ray carries its own base, so it needs no anchor: that is
         // how OTRACK and Extension accepted a bare distance for the *first*
@@ -327,9 +540,10 @@ impl OpenCADStudio {
             let anchor = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .and_then(|c| c.resolved_anchor())
+                .and_then(|c| c.point_step_details().and_then(|cap| cap.resolved_anchor()))
                 .or(self.tabs[i].dyn_anchor)
-                .or(self.last_point)?;
+                .or(self.point_input.last_point)
+                .or_else(|| self.pending_anchor(i))?;
             let w = self.tabs[i].last_cursor_world;
             let xf = self.tabs[i].ucs_xform();
             let d_ucs = xf.vec_to_ucs(w - anchor);
@@ -363,10 +577,10 @@ impl OpenCADStudio {
             return Some(Task::none());
         }
 
-        self.last_point = Some(pt);
-        self.dyn_user_reshaped = false;
-        self.dyn_coord_absolute = self.dyn_pointer_absolute;
-        self.dyn_coord_wcs = false;
+        self.point_input.last_point = Some(pt);
+        self.dyn_ui.dyn_user_reshaped = false;
+        self.dyn_ui.dyn_coord_absolute = self.prefs.dyn_pointer_absolute;
+        self.dyn_ui.dyn_coord_wcs = false;
         self.sync_dyn_fields();
         self.reset_tracking_after_point();
         self.snapper.clear_override();
@@ -375,10 +589,40 @@ impl OpenCADStudio {
         }
         self.push_ucs_to_cmd(i);
 
-        let result = self.tabs[i].active_cmd.as_mut().map(|c| c.on_point(pt))?;
+        let dir = distance_ray.map(|(_, dir)| dir);
+        let dist = Some(dist);
+        let handled = self
+            .tabs[i]
+            .active_cmd
+            .as_mut()
+            .and_then(|c| c.on_typed_point(pt, dir, dist));
+        let result = handled.or_else(|| {
+            self.tabs[i]
+                .active_cmd
+                .as_mut()
+                .map(|c| c.on_point(pt))
+        })?;
+        self.sync_last_point_to_anchor(i);
         let task = self.apply_cmd_result(result);
         self.refresh_active_cmd_preview(i);
         Some(task)
+    }
+
+    /// The next point is drawn from the command's anchor when it keeps one
+    /// (COPY's base point, RAY's start): Ortho and Polar then constrain the
+    /// cursor about the same point a typed distance is measured from. With
+    /// the last copy as Ortho's base, a cursor beside it turned vertical
+    /// there, and a distance typed along it went off on a diagonal from the
+    /// base (#3519).
+    pub(in crate::app) fn sync_last_point_to_anchor(&mut self, i: usize) {
+        if let Some(anchor) = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .and_then(|c| c.point_step_details())
+            .and_then(|cap| cap.resolved_anchor())
+        {
+            self.point_input.last_point = Some(anchor);
+        }
     }
 
     /// Shared Enter commit for a hot custom grip. Typed Dynamic Input and the
@@ -391,15 +635,14 @@ impl OpenCADStudio {
             return Task::none();
         };
         let dyn_locked =
-            self.dyn_input && self.tabs[i].dyn_fields.iter().any(|field| field.locked());
+            self.prefs.dyn_input && self.tabs[i].dyn_fields.iter().any(|field| field.locked());
         let target = if dyn_locked {
             self.dyn_resolve_point()
         } else {
             // Mirror native grip Stretch's direct-distance entry, including
             // its tracking-ray behavior. No custom-grip scalar/radius mode is
             // introduced here: this is only a displacement from the origin.
-            let text = crate::app::expr_eval::eval_to_string(self.command_line.input.trim());
-            crate::app::expr_eval::eval_number(text.trim()).map(|dist| {
+            crate::entities::common::parse_length(self.command_line.input.trim()).map(|dist| {
                 if let Some((base, dir)) = self.active_distance_ray(i) {
                     base + dir * dist
                 } else {
@@ -436,6 +679,8 @@ impl OpenCADStudio {
             .active_cmd
             .as_ref()
             .is_some_and(|c| c.is_free_text_step())
+            // MODEMACRO's value, asked for after the bare variable name.
+            || self.pending.pending_setvar.as_deref() == Some("MODEMACRO")
     }
 
     /// What Space / Enter currently mean. Previously every key handler
@@ -453,8 +698,8 @@ impl OpenCADStudio {
     }
 
     pub(super) fn on_command_finalize(&mut self) -> Task<Message> {
-        if self.table_cell_editor.is_some() {
-            if self.field_dialog.is_some() && self.tabs[self.active_tab].active_cmd.is_some() {
+        if self.table_edit_ui.table_cell_editor.is_some() {
+            if self.field_dialogs.field_dialog.is_some() && self.tabs[self.active_tab].active_cmd.is_some() {
                 return self.feed_command(crate::command::StepInput::Enter);
             }
             return self.table_editor_step(1, 0, false);
@@ -468,9 +713,9 @@ impl OpenCADStudio {
             return Task::none();
         }
         // Grip popup open → Enter commits the highlighted item.
-        if self.grip_popup.is_some() {
-            let idx = self.grip_popup.as_ref().map(|p| p.selected).unwrap_or(0);
-            return Task::done(Message::GripMenuPick(idx));
+        if self.grip_edit.grip_popup.is_some() {
+            let idx = self.grip_edit.grip_popup.as_ref().map(|p| p.selected).unwrap_or(0);
+            return Task::done(Message::Grip(GripMsg::MenuPick(idx)));
         }
         // Any typed command-line text must be submitted rather than
         // finalising. The focused-input Enter routes through
@@ -481,7 +726,7 @@ impl OpenCADStudio {
         // an option keyword like "R") and pressing Enter works without
         // first clicking into the command line (issue #99).
         if !self.command_line.input.trim().is_empty() {
-            return self.update(Message::CommandSubmit);
+            return self.update(Message::CommandLine(CommandLineMsg::Submit));
         }
         if self.awaiting_fill_close_answer() {
             return self.on_graphic_fill_close_input("");
@@ -495,11 +740,11 @@ impl OpenCADStudio {
             return self.settle_plugin_grip_from_enter();
         }
         let grip_dyn_locked = self.tabs[i].active_grip.is_some()
-            && self.dyn_input
+            && self.prefs.dyn_input
             && self.tabs[i].dyn_fields.iter().any(|field| field.locked());
 
         if grip_dyn_locked {
-            return self.update(Message::CommandSubmit);
+            return self.update(Message::CommandLine(CommandLineMsg::Submit));
         }
         // Enter while a grip is hot places it where it is (or keeps
         // it hot when it has not moved) — it must not fall through to
@@ -530,11 +775,27 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn on_command_escape(&mut self) -> Task<Message> {
-        self.table_edit_command_line = false;
+        if !std::mem::take(&mut self.scripts.escape_keeps_rows) {
+            self.stop_user_commands();
+        }
+        // Escape asks a plugin command running beside the window to stop.
+        if self.plugin_running() {
+            self.cancel_plugin_run();
+            return Task::none();
+        }
+        // Escape closes a panel date field's open calendar, and only that.
+        let mut closed_calendar = false;
+        for panel in self.plugin_panels.values_mut() {
+            closed_calendar |= panel.open_calendar.take().is_some();
+        }
+        if closed_calendar || self.escape_closed_a_calendar() {
+            return Task::none();
+        }
+        self.table_edit_ui.table_edit_command_line = false;
         self.tabs[self.active_tab].multiple_cmd = None;
         self.tabs[self.active_tab].measurement.clear();
         // Escape also closes the overlapping-objects list.
-        if self.cycle_candidates.take().is_some() {
+        if self.selection_ui.cycle_candidates.take().is_some() {
             self.tabs[self.active_tab].scene.set_hover_highlight(None);
         }
         // Escape answers a pending client getpoint request first: no point.
@@ -548,27 +809,35 @@ impl OpenCADStudio {
             self.resolve_user_select(false);
             return Task::none();
         }
+        // Esc closes the Interface Settings popover (a list of it first).
+        if self.interface_settings_open() {
+            if self.interface_settings.open_list.take().is_none() {
+                self.ribbon.close_dropdown();
+            }
+            return Task::none();
+        }
         if self.ribbon.escape_search()
             || self.ribbon.close_menu()
             || self.ribbon.close_app_menu()
             || self.ribbon.escape_extension()
             || self.ribbon.close_popup()
+            || self.ribbon.escape_dropdown()
         {
             return Task::none();
         }
         if self.awaiting_fill_close_answer() {
-            self.graphic_attributes.pending_fill_close = None;
+            self.palettes.graphic_attributes.pending_fill_close = None;
             self.command_line.push_info(crate::t!("*Cancel*").as_ref());
             return Task::none();
         }
         // Esc drops an unconsumed one-shot snap override and closes
         // its menu (#337). Falls through — Esc keeps its usual effect.
-        self.snap_override_popup = None;
+        self.snap_ui.snap_override_popup = None;
         self.snapper.clear_override();
         // Clear the deferred snap dwell — the command is being cancelled.
-        self.snap_dwell = None;
-        if self.table_cell_editor.is_some()
-            && self.field_dialog.is_some()
+        self.snap_ui.snap_dwell = None;
+        if self.table_edit_ui.table_cell_editor.is_some()
+            && self.field_dialogs.field_dialog.is_some()
             && self.tabs[self.active_tab].active_cmd.is_some()
         {
             return self.feed_command(crate::command::StepInput::Escape);
@@ -591,28 +860,28 @@ impl OpenCADStudio {
             return self.post_editor_closed(false);
         }
         // Esc cancels an armed pane move.
-        if self.pane_move_from.take().is_some() {
+        if self.layout_ui.pane_move_from.take().is_some() {
             return Task::none();
         }
         // Esc cancels a pending system-variable value prompt.
-        if self.pending_setvar.take().is_some() {
+        if self.pending.pending_setvar.take().is_some() {
             self.command_line.push_info(crate::t!("*Cancel*").as_ref());
             return Task::none();
         }
         // UCS icon: Esc ends any grip drag and clears the selection
         // (only when no command owns Escape).
         if self.tabs[self.active_tab].active_cmd.is_none()
-            && (self.ucs_grip_drag.is_some() || self.ucs_icon_selected)
+            && (self.ucs_icon_ui.ucs_grip_drag.is_some() || self.ucs_icon_ui.ucs_icon_selected)
         {
             let i = self.active_tab;
             // A UCS grip drag is live-only until mouse release. Reload
             // the persisted pane UCS so Escape really cancels it.
-            if self.ucs_grip_drag.take().is_some() {
+            if self.ucs_icon_ui.ucs_grip_drag.take().is_some() {
                 self.tabs[i].refresh_active_ucs();
-                self.tabs[i].scene.camera_generation += 1;
+                self.tabs[i].scene.epochs.camera_generation += 1;
             }
-            self.ucs_icon_selected = false;
-            self.ucs_icon_hover = false;
+            self.ucs_icon_ui.ucs_icon_selected = false;
+            self.ucs_icon_ui.ucs_icon_hover = false;
             self.tabs[i].snap_result = None;
             return Task::none();
         }
@@ -646,25 +915,25 @@ impl OpenCADStudio {
         }
         // Grip popup intercepts Escape — dismisses the menu
         // without doing anything else.
-        if self.grip_popup.take().is_some() {
-            self.grip_hover = None;
+        if self.grip_edit.grip_popup.take().is_some() {
+            self.grip_edit.grip_hover = None;
             return Task::none();
         }
-        if self.table_popup.take().is_some() {
+        if self.table_edit_ui.table_popup.take().is_some() {
             return Task::none();
         }
-        if self.visibility_popup.take().is_some() {
-            self.table_popup = None;
+        if self.block_dialogs.visibility_popup.take().is_some() {
+            self.table_edit_ui.table_popup = None;
             return Task::none();
         }
         if self.tabs[self.active_tab].active_grip.is_some() {
-            self.grip_pending = None;
+            self.grip_edit.grip_pending = None;
             self.command_line.input.clear();
             if self.cancel_active_grip_edit() {
                 return Task::none();
             }
         }
-        if self.grip_pending.take().is_some() {
+        if self.grip_edit.grip_pending.take().is_some() {
             self.command_line.input.clear();
             return Task::none();
         }
@@ -676,14 +945,6 @@ impl OpenCADStudio {
         }
         // Cancel layout rename first, then fall through.
         let i_e = self.active_tab;
-        // Quick Select and FILTER close as their Cancel does: the preview
-        // goes and a parked 'QSELECT / 'FILTER command comes back.
-        if self.qselect.is_some() {
-            return self.update(Message::QSelectClose);
-        }
-        if self.filter_dialog.is_some() {
-            return self.on_filter_message(crate::app::filter_dialog::FilterMsg::Close);
-        }
         {
             let mut sel = self.tabs[i_e].scene.selection.borrow_mut();
             if sel.menu.open_at.is_some() {
@@ -691,7 +952,7 @@ impl OpenCADStudio {
                 return Task::none();
             }
         }
-        if self.layout_rename_state.take().is_some() {
+        if self.layout_ui.layout_rename_state.take().is_some() {
             return Task::none();
         }
         // A palette cell holding typed text reverts first: the value goes
@@ -711,7 +972,7 @@ impl OpenCADStudio {
         // (cancel command / exit viewport / deselect).
         if !self.command_line.input.is_empty() {
             self.command_line.input.clear();
-            self.command_line.autocomplete_cursor = None;
+            self.command_line.reset_autocomplete();
             self.command_line.close_history();
             return Task::none();
         }
@@ -729,11 +990,30 @@ impl OpenCADStudio {
                 }
                 return task;
             }
+        } else if self.palettes.geometry_cleanup.show
+            && self
+                .palettes.geometry_cleanup
+                .job
+                .as_ref()
+                .is_some_and(|job| job.tab == self.tabs[i].id)
+            && self.tabs[i]
+                .scene
+                .selection
+                .borrow()
+                .gesture
+                .box_anchor
+                .is_none()
+        {
+            // The palette's scan of this drawing stops, as its Cancel does;
+            // the selection stays, and the next Escape clears it. A scan the
+            // palette does not show (another drawing, the palette closed)
+            // goes on, and a selection window being drawn is dropped first.
+            self.geometry_cleanup_stop_scan();
         } else {
             // In a viewport's model space Esc deselects too and the viewport
             // stays active: PSPACE, or a double-click outside it, leaves it.
             self.tabs[i].selected_authoring = None;
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
             self.tabs[i].last_crossing_window = None;
             self.refresh_properties();
             self.tabs[i].scene.set_box_hover_highlights(&[]);
@@ -795,16 +1075,27 @@ fn layer_tree_key(scene: &Scene, ribbon_follows: bool) -> u64 {
     // The tree lists the distinct lowercased layers of the selected objects, so
     // the key folds that set: one more object on a layer already listed changes
     // nothing, while the set itself hashes in order like the rebuilt row does.
-    let mut selected: Vec<String> = scene
-        .selected
+    // This runs on every app message while the Layers panel is open, so it
+    // hashes each layer name's lowercased chars in place (one u64 per object,
+    // no per-object String allocation) and dedups the hashes.
+    let mut selected: Vec<u64> = scene
+        .session.selection_set.selected
         .iter()
-        .filter_map(|handle| scene.document.get_entity(*handle))
-        .map(|entity| entity.common().layer.to_lowercase())
+        .filter_map(|handle| scene.session.document.get_entity(*handle))
+        .map(|entity| {
+            let mut name_hasher = std::collections::hash_map::DefaultHasher::new();
+            for ch in entity.common().layer.chars() {
+                for lower in ch.to_lowercase() {
+                    lower.hash(&mut name_hasher);
+                }
+            }
+            name_hasher.finish()
+        })
         .collect();
-    selected.sort();
+    selected.sort_unstable();
     selected.dedup();
     selected.hash(&mut hasher);
-    for layer in scene.document.layers.iter() {
+    for layer in scene.session.document.layers.iter() {
         layer.name.hash(&mut hasher);
         layer.description.hash(&mut hasher);
         layer.color.index().hash(&mut hasher);
@@ -815,7 +1106,7 @@ fn layer_tree_key(scene: &Scene, ribbon_follows: bool) -> u64 {
         layer.is_plottable.hash(&mut hasher);
         layer.flags.xref_dependent.hash(&mut hasher);
     }
-    super::super::layer_filter_store::filter_table_fingerprint(&scene.document).hash(&mut hasher);
+    super::super::layer_filter_store::filter_table_fingerprint(&scene.session.document).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -827,12 +1118,41 @@ std::thread_local! {
     static TREE_EXPENSIVE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether `typed` (a field's text and the letter just typed) keeps the
+/// letter as part of a unit name: it spells the start of a unit name of the
+/// field's kind, and starts none of the step's option keywords (`2P`), since
+/// keywords come first.
+fn letter_continues_unit(
+    typed: &str,
+    kind: crate::entities::entry::EntryKind,
+    options: &[crate::command::CmdOption],
+) -> bool {
+    let upper = typed.to_uppercase();
+    let starts_keyword = options
+        .iter()
+        .any(|o| o.keyword.to_uppercase().starts_with(&upper));
+    // A unit follows a number: `.y` is a point filter, not the start of `yd`.
+    !starts_keyword
+        && typed.chars().any(|c| c.is_ascii_digit())
+        && crate::entities::entry::ends_in_unit_start(typed, kind)
+}
+
 #[cfg(test)]
 mod content_search_tests;
+#[cfg(test)]
+mod data_typed_units_tests;
+#[cfg(test)]
+mod drafting_typed_units_tests;
+#[cfg(test)]
+mod early_evaluation_tests;
+#[cfg(test)]
+mod entry_reader_tests;
 #[cfg(test)]
 mod grip_ctrl_cycle_tests;
 #[cfg(test)]
 mod grip_extend_vertex_tests;
+#[cfg(test)]
+mod grip_lengthen_start_tests;
 #[cfg(test)]
 mod layer_name_target_tests;
 #[cfg(test)]
@@ -842,6 +1162,10 @@ mod layer_rename_tests;
 #[cfg(test)]
 mod plot_style_ctb_guard_tests;
 #[cfg(test)]
+mod ribbon_typed_units_tests;
+#[cfg(test)]
+mod style_typed_units_tests;
+#[cfg(test)]
 mod tab_close_tests;
 #[cfg(test)]
 mod tablestyle_buffer_tests;
@@ -849,3 +1173,5 @@ mod tablestyle_buffer_tests;
 mod tablestyle_ribbon_tests;
 #[cfg(test)]
 mod transparency_property_tests;
+#[cfg(test)]
+mod typed_space_tests;

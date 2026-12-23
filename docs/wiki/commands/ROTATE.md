@@ -1,6 +1,6 @@
 ---
 summary: Rotates selected objects about a base point by an angle or by a reference angle.
-related: MOVE, SCALE, MIRROR, 3DROTATE
+related: MOVE, SCALE, MIRROR, 3DROTATE, MOCORO
 ribbon: Draw tab › Modify panel
 ---
 
@@ -18,3 +18,4 @@ ribbon: Draw tab › Modify panel
 ## Notes
 - Angles are measured in the current UCS.
 - The last angle you used is offered as the default the next time.
+- The default angle and the reference angle use the drawing's angle format ([`AUNITS`](AUNITS-System-Variable), [`AUPREC`](AUPREC-System-Variable)). The reference angle is counted from [`ANGBASE`](ANGBASE-System-Variable), as you type it.

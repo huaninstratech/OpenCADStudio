@@ -25,7 +25,7 @@ impl OpenCADStudio {
                 "The user is already interacting with a command or dialog",
             ));
         }
-        if self.main_window.is_none() {
+        if self.windows.main_window.is_none() {
             return Err(failure(
                 "gui_required",
                 "user_select needs the desktop GUI where a person can answer",
@@ -57,7 +57,7 @@ impl OpenCADStudio {
         // Selection-set semantics: the request starts a fresh pick unless the
         // caller asks to keep what is already selected.
         if req["clear"].as_bool().unwrap_or(true) {
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
         }
         let prompt = req["prompt"]
             .as_str()
@@ -152,7 +152,7 @@ impl OpenCADStudio {
         for handle in picked {
             let matches = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(handle)
                 .is_some_and(|entity| {
                     session
@@ -189,15 +189,15 @@ impl OpenCADStudio {
             .filter_map(|handle| {
                 self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(*handle)
                     .map(|entity| {
                         let mut json = entity_json(
-                            &self.tabs[i].scene.document,
+                            &self.tabs[i].scene.session.document,
                             entity,
                             &session.detail,
                             crate::plugin::entity_labels::custom_entity_class_label(
-                                &self.disabled_plugins,
+                                &self.plugin_ui.disabled_plugins,
                                 entity,
                             ),
                         );
@@ -264,7 +264,7 @@ impl OpenCADStudio {
                 "Another interactive request is already waiting for the user",
             ));
         }
-        if self.main_window.is_none() {
+        if self.windows.main_window.is_none() {
             return Err(failure(
                 "gui_required",
                 "getpoint needs the desktop GUI where a person can answer",
@@ -391,13 +391,13 @@ impl OpenCADStudio {
             .selected_handles_in_order()
             .iter()
             .filter_map(|handle| {
-                scene.document.get_entity(*handle).map(|entity| {
+                scene.session.document.get_entity(*handle).map(|entity| {
                     let full = entity_json(
-                        &scene.document,
+                        &scene.session.document,
                         entity,
                         "full",
                         crate::plugin::entity_labels::custom_entity_class_label(
-                            &self.disabled_plugins,
+                            &self.plugin_ui.disabled_plugins,
                             entity,
                         ),
                     );

@@ -55,17 +55,7 @@
               Name='OpenCADStudio.exe'
               DiskId='1'
               Source='$(var.Source)'
-              KeyPath='yes'>
-              <Shortcut
-                Id='StartMenuShortcut'
-                Directory='ProgramMenuDir'
-                Name='Open CAD Studio'
-                Description='!(loc.Launch)'
-                WorkingDirectory='APPLICATIONROOTDIRECTORY'
-                Icon='AppIcon.ico'
-                IconIndex='0'
-                Advertise='yes' />
-            </File>
+              KeyPath='yes' />
             <File Id='DwgIco' Name='dwg.ico' DiskId='1' Source='packaging\windows\dwg.ico' />
             <File Id='DxfIco' Name='dxf.ico' DiskId='1' Source='packaging\windows\dxf.ico' />
             <File
@@ -175,6 +165,20 @@
               Name='.dxf'
               Type='string'
               Value='' />
+            <!-- Offer the ProgId (with its icon) in "Open with" instead of the bare exe. -->
+            <RegistryValue
+              Root='HKLM'
+              Key='SOFTWARE\Classes\.dwg\OpenWithProgids'
+              Name='OpenCADStudio.DWG'
+              Type='string'
+              Value='' />
+            <!-- Offer the ProgId (with its icon) in "Open with" instead of the bare exe. -->
+            <RegistryValue
+              Root='HKLM'
+              Key='SOFTWARE\Classes\.dxf\OpenWithProgids'
+              Name='OpenCADStudio.DXF'
+              Type='string'
+              Value='' />
             <RegistryValue
               Root='HKLM'
               Key='Software\Open CAD Studio\Capabilities'
@@ -207,22 +211,79 @@
               Value='Software\Open CAD Studio\Capabilities' />
           </Component>
 
+          <?ifdef LispPluginDir ?>
+          <Directory Id='BundledPluginsDir' Name='plugins'>
+            <Directory Id='LispPluginInstallDir' Name='opencad.lisp_and_ide'>
+              <Component Id='LispPluginCore' Guid='7b9f4e21-8c3d-4a62-b5f0-1d4e9a2c8b73' Win64='yes'>
+                <File
+                  Id='LispPluginManifest'
+                  Name='plugin.toml'
+                  DiskId='1'
+                  Source='$(var.LispPluginDir)\plugin.toml'
+                  KeyPath='yes' />
+                <File
+                  Id='LispPluginDll'
+                  Name='opencad.lisp_and_ide.dll'
+                  DiskId='1'
+                  Source='$(var.LispPluginDir)\opencad.lisp_and_ide.dll' />
+                <File
+                  Id='LispIdeExe'
+                  Name='opencad_lisp_ide.exe'
+                  DiskId='1'
+                  Source='$(var.LispPluginDir)\opencad_lisp_ide.exe' />
+              </Component>
+              <Directory Id='LispTutorialsInstallDir' Name='tutorials'>
+                <Component Id='LispPluginTutorials' Guid='c4e82a19-5f1b-4d70-9a3e-6b2c8f4d1e95' Win64='yes'>
+                  <File
+                    Id='LispTutorialIndex'
+                    Name='index.html'
+                    DiskId='1'
+                    Source='$(var.LispPluginDir)\tutorials\index.html'
+                    KeyPath='yes' />
+                  <File
+                    Id='LispTutorialDialog'
+                    Name='dialog_tutorial.html'
+                    DiskId='1'
+                    Source='$(var.LispPluginDir)\tutorials\dialog_tutorial.html' />
+                  <File
+                    Id='LispTutorialPanel'
+                    Name='panel_tutorial.html'
+                    DiskId='1'
+                    Source='$(var.LispPluginDir)\tutorials\panel_tutorial.html' />
+                </Component>
+              </Directory>
+            </Directory>
+          </Directory>
+          <?endif ?>
+
         </Directory>
       </Directory>
 
+      <!-- The Start menu shortcut points straight at the executable instead
+           of being advertised: an advertised shortcut carries the product
+           code, so once an upgrade removed the old product, Start and
+           taskbar pins made from it no longer resolved and dropped out
+           (#3593). It sits in Programs itself rather than the old
+           "Open CAD Studio" folder, so removing the previous version's
+           advertised shortcut there cannot take this one along. -->
       <Directory Id='ProgramMenuFolder'>
-        <Directory Id='ProgramMenuDir' Name='Open CAD Studio'>
-          <Component Id='ProgramMenuDirComp' Guid='34a788ba-f9d4-4e73-b1ff-9eb8749b369e'>
-            <RemoveFolder Id='ProgramMenuDir' On='uninstall' />
-            <RegistryValue
-              Root='HKCU'
-              Key='Software\Open CAD Studio'
-              Name='installed'
-              Type='integer'
-              Value='1'
-              KeyPath='yes' />
-          </Component>
-        </Directory>
+        <Component Id='StartMenuShortcutComp' Guid='0d6a3f8e-5b27-4c91-a4e6-8f1b2c7d9e40'>
+          <Shortcut
+            Id='StartMenuShortcut'
+            Name='Open CAD Studio'
+            Description='!(loc.Launch)'
+            Target='[APPLICATIONROOTDIRECTORY]OpenCADStudio.exe'
+            WorkingDirectory='APPLICATIONROOTDIRECTORY'
+            Icon='AppIcon.ico'
+            IconIndex='0' />
+          <RegistryValue
+            Root='HKCU'
+            Key='Software\Open CAD Studio'
+            Name='start_menu_shortcut'
+            Type='integer'
+            Value='1'
+            KeyPath='yes' />
+        </Component>
       </Directory>
       <Directory Id='DesktopFolder' Name='!(loc.Desktop)'>
         <Component Id='DesktopShortcutComp' Guid='c5c7f1c4-3d8a-4efd-b049-4662d9143dcd'>
@@ -254,7 +315,11 @@
       <ComponentRef Id='MainExecutable' />
       <ComponentRef Id='ConvertToPdfVerbs' />
       <ComponentRef Id='DefaultPrograms' />
-      <ComponentRef Id='ProgramMenuDirComp' />
+      <ComponentRef Id='StartMenuShortcutComp' />
+      <?ifdef LispPluginDir ?>
+      <ComponentRef Id='LispPluginCore' />
+      <ComponentRef Id='LispPluginTutorials' />
+      <?endif ?>
       <Feature
         Id='DesktopShortcut'
         Title='!(loc.DesktopShortcut)'

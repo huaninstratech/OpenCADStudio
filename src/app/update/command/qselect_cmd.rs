@@ -5,7 +5,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn on_qselect_open(&mut self) -> Task<Message> {
         let i = self.active_tab;
         self.tabs[i].scene.selection.borrow_mut().menu.close();
-        let remembered = self.qselect_settings.clone();
+        let remembered = self.dialogs.qselect_settings.clone();
         let scope = remembered
             .as_ref()
             .map_or(crate::app::QSelectScope::CurrentSpace, |settings| {
@@ -21,10 +21,10 @@ impl OpenCADStudio {
         } else {
             self.tabs[i]
                 .scene
-                .selected
+                .session.selection_set.selected
                 .iter()
                 .next()
-                .and_then(|handle| self.tabs[i].scene.document.get_entity(*handle))
+                .and_then(|handle| self.tabs[i].scene.session.document.get_entity(*handle))
                 .map(crate::entities::traits::entity_type_name)
                 .map(str::to_string)
         };
@@ -67,7 +67,7 @@ impl OpenCADStudio {
         // Highlighting the matches starts off until it is turned on, then
         // stays as it was left (#2611).
         let show = remembered.as_ref().is_some_and(|settings| settings.show);
-        self.qselect = Some(crate::app::QSelectState {
+        self.dialogs.qselect = Some(crate::app::QSelectState {
             conditions: remembered
                 .as_ref()
                 .map_or_else(Vec::new, |settings| settings.conditions.clone()),
@@ -82,6 +82,8 @@ impl OpenCADStudio {
             value,
             mode,
             result,
+            target: Default::default(),
+            set_name: String::new(),
             error: None,
             live_count: 0,
             live_by_type: Vec::new(),

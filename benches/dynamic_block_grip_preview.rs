@@ -89,16 +89,15 @@ fn bench_flip(scene: &mut Scene, insert: document::types::Handle, flip_param: do
 }
 
 fn bench_alignment(scene: &Scene, insert: document::types::Handle) {
-    let mut cmd = scene
-        .bench_start_alignment_command(insert)
+    let mut cmd = OpenCADStudio::modules::block_editor::bench_start_alignment_command(scene, insert)
         .expect("alignment command");
     let mut samples = Vec::with_capacity(RUNS);
     let mut sink = 0usize;
     for i in 0..WARMUP {
         let cur = DVec3::new(120.0, (i as f64) * 2.0, 0.0);
         let mut wires = cmd.on_preview_wires(cur);
-        if !cmd.preview_wires_replace_entities() {
-            let entities = cmd.preview_entities(&scene.document, cur);
+        if !cmd.preview_extras().is_some_and(|c| c.preview_wires_replace_entities()) {
+            let entities = cmd.preview_extras_mut().map_or(Vec::new(), |c| c.preview_entities(&scene.session.document, cur));
             wires.extend(scene.wires_for_entities(&entities));
         }
         sink = sink.wrapping_add(wires.len());
@@ -108,8 +107,8 @@ fn bench_alignment(scene: &Scene, insert: document::types::Handle) {
         for i in 0..ITERATIONS {
             let cur = black_box(DVec3::new(120.0 + (i as f64) * 0.5, (i as f64) * 2.0, 0.0));
             let mut wires = cmd.on_preview_wires(cur);
-            if !cmd.preview_wires_replace_entities() {
-                let entities = cmd.preview_entities(&scene.document, cur);
+            if !cmd.preview_extras().is_some_and(|c| c.preview_wires_replace_entities()) {
+                let entities = cmd.preview_extras_mut().map_or(Vec::new(), |c| c.preview_entities(&scene.session.document, cur));
                 wires.extend(scene.wires_for_entities(&entities));
             }
             sink = sink.wrapping_add(wires.len());

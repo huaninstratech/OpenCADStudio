@@ -6,6 +6,7 @@ use crate::sys::clipboard_link::SourceLink;
 use document::entities::{Line, Ole2Frame, OlePresentation, RasterImage, Table};
 use document::types::Vector3;
 use document::EntityType;
+use crate::ui::messages::ClipboardMsg;
 
 /// Three rows of two cells, as a spreadsheet puts a copied range on the
 /// clipboard as text: cells apart by tabs, rows by line ends.
@@ -35,14 +36,14 @@ fn started_with(
             )));
         app.tabs[i].scene.select_entity(line, true);
         let _ = app.dispatch_command("COPYCLIP");
-        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.session.deselect_all();
     }
     let _ = app.dispatch_command("PASTESPEC");
-    let _ = app.update(Message::PasteSpecial(
+    let _ = app.update(Message::Clipboard(ClipboardMsg::PasteSpecial(
         text.map(str::to_string),
         picture,
         None,
-    ));
+    )));
     app
 }
 
@@ -61,7 +62,7 @@ fn picture() -> EmbeddedImage {
 fn embedded(app: &OpenCADStudio) -> Vec<Ole2Frame> {
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .model_space_entities()
         .filter_map(|entity| match entity {
             EntityType::Ole2Frame(frame) => Some((**frame).clone()),
@@ -74,7 +75,7 @@ fn embedded(app: &OpenCADStudio) -> Vec<Ole2Frame> {
 fn linked(app: &OpenCADStudio) -> Vec<RasterImage> {
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .model_space_entities()
         .filter_map(|entity| match entity {
             EntityType::RasterImage(image) => Some(image.clone()),
@@ -117,7 +118,7 @@ fn answer(app: &mut OpenCADStudio, words: &[&str]) {
 fn tables(app: &OpenCADStudio) -> Vec<Table> {
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .model_space_entities()
         .filter_map(|entity| match entity {
             EntityType::Table(table) => Some((**table).clone()),
@@ -131,7 +132,7 @@ fn tables(app: &OpenCADStudio) -> Vec<Table> {
 fn texts(app: &OpenCADStudio) -> Vec<String> {
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .model_space_entities()
         .filter_map(|entity| match entity {
             EntityType::MText(text) => Some(text.value.clone()),
@@ -199,7 +200,7 @@ fn the_rows_of_a_pasted_table_are_data_rows_in_the_current_table_style() {
     answer(&mut app, &["TA", "0,0"]);
     let placed = tables(&app);
     let table = placed.first().expect("the pasted table");
-    let document = &app.tabs[app.active_tab].scene.document;
+    let document = &app.tabs[app.active_tab].scene.session.document;
     let current = document
         .objects
         .iter()
@@ -421,7 +422,7 @@ fn with_nothing_to_paste_the_command_says_so_and_ends() {
     app.automation_op(r#"{"op":"new"}"#);
     let errors = app.command_line.error_revision;
     let _ = app.dispatch_command("PASTESPEC");
-    let _ = app.update(Message::PasteSpecial(None, None, None));
+    let _ = app.update(Message::Clipboard(ClipboardMsg::PasteSpecial(None, None, None)));
     let i = app.active_tab;
     assert!(app.tabs[i].active_cmd.is_none(), "no format, no command");
     assert!(
@@ -455,7 +456,7 @@ fn the_prompt_is_shown_once_when_the_clipboard_has_been_read() {
         Vec::<String>::new(),
         "there is nothing to ask while the clipboard is being read"
     );
-    let _ = app.update(Message::PasteSpecial(Some(RANGE.to_string()), None, None));
+    let _ = app.update(Message::Clipboard(ClipboardMsg::PasteSpecial(Some(RANGE.to_string()), None, None)));
     let shown = prompts_shown(&app);
     assert_eq!(shown.len(), 1, "one prompt, with every format: {shown:?}");
 }
@@ -481,7 +482,7 @@ fn copied_objects_can_be_asked_for_while_the_clipboard_is_read() {
         Vec::<String>::new(),
         "the prompt waits for the formats of the system clipboard"
     );
-    let _ = app.update(Message::PasteSpecial(Some(RANGE.to_string()), None, None));
+    let _ = app.update(Message::Clipboard(ClipboardMsg::PasteSpecial(Some(RANGE.to_string()), None, None)));
     assert_eq!(keywords(&app), ["O", "B", "T", "TA"]);
     let shown = prompts_shown(&app);
     assert_eq!(shown.len(), 1, "one prompt, with every format: {shown:?}");
@@ -509,11 +510,11 @@ fn started_with_a_link(text: &str, link: SourceLink) -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
     let _ = app.dispatch_command("PASTESPEC");
-    let _ = app.update(Message::PasteSpecial(
+    let _ = app.update(Message::Clipboard(ClipboardMsg::PasteSpecial(
         Some(text.to_string()),
         None,
         Some(link),
-    ));
+    )));
     app
 }
 
@@ -552,7 +553,7 @@ fn link_places_a_table_of_the_cells_linked_to_their_file() {
     assert_eq!(placed[0].insertion_point, Vector3::new(5.0, 5.0, 0.0));
     // The drawing holds the data link the table reads: named after the
     // file, to those cells of it.
-    let document = &app.tabs[i].scene.document;
+    let document = &app.tabs[i].scene.session.document;
     let links = crate::app::annotation_data::data_link_entries(document);
     assert_eq!(links.len(), 1, "one data link: {links:?}");
     assert_eq!(links[0].0, "bars");
@@ -606,7 +607,7 @@ fn a_link_to_a_file_that_is_gone_says_so_and_places_nothing() {
     );
     assert!(tables(&app).is_empty(), "no table without its cells");
     assert!(
-        crate::app::annotation_data::data_link_entries(&app.tabs[i].scene.document).is_empty(),
+        crate::app::annotation_data::data_link_entries(&app.tabs[i].scene.session.document).is_empty(),
         "and no data link"
     );
 }

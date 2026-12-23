@@ -14,6 +14,8 @@ related: LAYER, PROPERTIES, SETBYLAYER, PURGE
 
 The toolbar has **New**, **Copy**, **Delete**, **Import** (loads a `.lin` file), **Set Current** and **Apply**. Double-click a name to rename it, and use the Up and Down arrow keys to move through the list. Nothing changes in the drawing until **Apply**, and closing the window without it drops your changes.
 
+An element length is a length in the drawing unit: a unit name converts (`1cm`), and arithmetic works (`=1/4`). `LTSCALE` and `CELTSCALE` take arithmetic (`=1/2`), but not a unit name. A box whose text does not read shows a red edge; put the pointer on it to see the reason.
+
 `ByLayer`, `ByBlock`, `Continuous` and linetypes from an external reference are locked, but can be made current or copied. A linetype with text or shapes can be copied, renamed and deleted, but its pattern cannot be edited here yet.
 
 ## Typed options
@@ -63,5 +65,6 @@ A pattern is a comma-separated list of 2 to 12 lengths: a positive number is a d
 - Text in an exported linetype needs a text style of the same name in the drawing that loads it, or only the dashes load.
 - A definition past the limits some other programs apply (a description over 47 characters, a pattern line over 80 characters, more than 12 elements) is written in full, with a warning.
 - A drawing keeps the linetypes it already holds when a library changes.
+- The built-in catalog is metric. In a drawing whose MEASUREMENT is 0 (imperial), a catalog linetype loads at its size in inches, 1/25.4 of its metric size: `DASHED` is 0.5 and -0.25. Its shapes and text scale with it. The ISO linetypes (ISO02W100 to ISO15W100) keep their millimetre size, and a linetype from your own `.lin` file loads as the file defines it. A new drawing is metric (MEASUREMENT 1).
 - For a file path with spaces, use the one-line form with the path in double quotes. An answer at a prompt ends at the first space.
 - **Export**, **Save** and **Reload** are not available in the web version.

@@ -1,4 +1,6 @@
 
+use crate::ui::window::shortcuts::ShortcutMsg;
+
     use super::Message;
     use crate::app::OpenCADStudio;
     use crate::ui::window::shortcuts::command_input_id;
@@ -10,11 +12,11 @@
     #[test]
     fn picking_a_suggestion_puts_the_caret_after_the_name() {
         let mut app = OpenCADStudio::new_for_test();
-        app.shortcut_editor_rows = vec![
+        app.shortcut_editor.shortcut_editor_rows = vec![
             ("CTRL+L".to_owned(), "LIN".to_owned()),
             ("CTRL+D".to_owned(), "DI".to_owned()),
         ];
-        app.shortcut_suggest = Some((0, "LIN".to_owned()));
+        app.shortcut_editor.shortcut_suggest = Some((0, "LIN".to_owned()));
         // Row 0's box after typing "lin": caret after the third character,
         // focus lost to the list click. Row 1's box must stay untouched.
         let mut picked = iced::widget::text_input::State::<Paragraph>::new();
@@ -22,10 +24,10 @@
         let mut other = iced::widget::text_input::State::<Paragraph>::new();
         other.move_cursor_to(1);
 
-        let task = app.update(Message::ShortcutEditorSuggestionPick {
+        let task = app.update(Message::Shortcut(ShortcutMsg::EditorSuggestionPick {
             idx: 0,
             command: "LINE".to_owned(),
-        });
+        }));
         if let Some(mut stream) = iced_runtime::task::into_stream(task) {
             while let Some(action) = iced::futures::executor::block_on(stream.next()) {
                 if let iced_runtime::Action::Widget(mut operation) = action {
@@ -38,8 +40,8 @@
             }
         }
 
-        assert_eq!(app.shortcut_editor_rows[0].1, "LINE");
-        assert_eq!(app.shortcut_suggest, None);
+        assert_eq!(app.shortcut_editor.shortcut_editor_rows[0].1, "LINE");
+        assert_eq!(app.shortcut_editor.shortcut_suggest, None);
         assert_eq!(
             picked.cursor().state(&Value::new("LINE")),
             cursor::State::Index(4),

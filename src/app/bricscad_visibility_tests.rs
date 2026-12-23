@@ -6,6 +6,8 @@
 use super::*;
 use crate::scene::model::object::{BlockParameterComponent, BlockParameterKey, PropValue};
 use document::Handle;
+use crate::ui::properties::PropMsg;
+use crate::ui::messages::HistoryMsg;
 
 /// The BricsCAD drawing in `tests/fixtures/bricscad` (see its README), opened
 /// the way the application opens a file.
@@ -20,7 +22,7 @@ fn opened() -> OpenCADStudio {
     assert!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("ocs-bricscad-visibility-block")
             .is_some(),
@@ -31,7 +33,7 @@ fn opened() -> OpenCADStudio {
 
 fn select(app: &mut OpenCADStudio, references: &[u64]) {
     let i = app.active_tab;
-    app.tabs[i].scene.selected.clear();
+    app.tabs[i].scene.session.selection_set.selected.clear();
     for (index, &reference) in references.iter().enumerate() {
         app.tabs[i]
             .scene
@@ -102,7 +104,7 @@ fn pick(app: &mut OpenCADStudio, parameter: &str, state: &str) {
         .find(|(label, ..)| label == parameter)
         .unwrap_or_else(|| panic!("no {parameter} row"));
     let index = options.iter().position(|option| option == state).unwrap();
-    let _ = app.update(Message::PropBlockChoice { key, index });
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index }));
 }
 
 #[test]
@@ -134,25 +136,25 @@ fn a_reference_lists_the_states_it_was_set_to_and_names_its_block() {
 fn a_state_picked_in_properties_is_shown_and_undone_in_one_step() {
     let mut app = opened();
     let i = app.active_tab;
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     select(&mut app, &[0xEE]);
     pick(&mut app, "LABEL", "Hidden");
     assert_eq!(shown(&app), pairs(&[("LAMP", "On"), ("LABEL", "Hidden")]));
     assert!(app.tabs[i].dirty);
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     select(&mut app, &[0xEE]);
     assert_eq!(shown(&app), pairs(&[("LAMP", "On"), ("LABEL", "Shown")]));
     assert!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("*U4")
             .is_none(),
         "undo takes the new copy away"
     );
     assert_eq!(
-        app.tabs[i].scene.document.block_records.iter().count(),
+        app.tabs[i].scene.session.document.block_records.iter().count(),
         before.block_records.iter().count()
     );
 }

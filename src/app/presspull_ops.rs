@@ -29,7 +29,7 @@ fn extrusion_history(
     if let EntityType::Region(region) = entity {
         let mut base = SolidHistoryNodeBase::new(1);
         base.transform = glam::DMat4::IDENTITY.to_cols_array();
-        return Some(SolidHistoryOperation::Extrusion(SolidHistorySweep {
+        return Some(SolidHistoryOperation::Extrusion(Box::new(SolidHistorySweep {
             base,
             operation_major: 1,
             sweep_entity: Some(EmbeddedEntity::Region(region.clone())),
@@ -42,7 +42,7 @@ fn extrusion_history(
             // Group 295: the profile frame is given (see extrusion_history).
             flags_294_296: [false, true, false],
             ..SolidHistorySweep::default()
-        }));
+        })));
     }
     sweep_model::extrusion_history(entity, None, direction.to_array(), 0.0, anchor.to_array())
 }
@@ -51,7 +51,7 @@ impl super::OpenCADStudio {
     fn restore_presspull_bodies(&mut self) {
         let scene = &mut self.tabs[self.active_tab].scene;
         let handles = scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| {
                 matches!(entity, EntityType::Solid3D(_)).then_some(entity.common().handle)
@@ -68,7 +68,7 @@ impl super::OpenCADStudio {
             .selected_handles_in_order()
             .into_iter()
             .filter_map(|handle| {
-                let entity = tab.scene.document.get_entity(handle)?;
+                let entity = tab.scene.session.document.get_entity(handle)?;
                 let (profile_plane, loops, _) = presspull_model::profile_geometry(entity)?;
                 let first = loops.first()?.first()?.point_at(0.0);
                 let anchor = DVec3::from_array(profile_plane.point_at(first));
@@ -90,7 +90,7 @@ impl super::OpenCADStudio {
         match target {
             Ok(target) => {
                 if let Some(command) = self.tabs[i].active_cmd.as_mut() {
-                    command.on_presspull_target(target);
+                    if let Some(c) = command.presspull_mut() { c.on_presspull_target(target) }
                 }
                 self.tabs[i].scene.set_hover_highlight(None);
             }
@@ -127,7 +127,7 @@ impl super::OpenCADStudio {
                 } => {
                     if let Some(source) = source {
                         if scene.is_layer_locked(*source)
-                            || scene.document.get_entity(*source) != Some(entity)
+                            || scene.session.document.get_entity(*source) != Some(entity)
                         {
                             return Err(
                                 "PRESSPULL: a selected source changed. Select it again.".into()
@@ -145,7 +145,7 @@ impl super::OpenCADStudio {
                 owner.and_then(|handle| results.iter().position(|result| result.0 == Some(handle)));
             let current = previous
                 .map(|index| &results[index].2)
-                .or_else(|| owner.and_then(|handle| scene.solid_models.get(&handle)));
+                .or_else(|| owner.and_then(|handle| scene.models.solid_models.get(&handle)));
             let (body, history, mut entity) = match &target.kind {
                 PresspullTargetKind::Profile { entity, .. } => {
                     let (plane, loops, closed) = presspull_model::profile_geometry(entity)
@@ -169,7 +169,7 @@ impl super::OpenCADStudio {
                             body,
                             history,
                             scene
-                                .document
+                                .session.document
                                 .get_entity(owner.unwrap())
                                 .cloned()
                                 .ok_or("PRESSPULL: the original solid no longer exists.")?,
@@ -219,7 +219,7 @@ impl super::OpenCADStudio {
                         body,
                         history,
                         scene
-                            .document
+                            .session.document
                             .get_entity(owner.unwrap())
                             .cloned()
                             .ok_or("PRESSPULL: the original solid no longer exists.")?,
@@ -267,7 +267,7 @@ impl super::OpenCADStudio {
             Err(error) => {
                 self.command_line.push_error(&error);
                 if let Some(command) = self.tabs[i].active_cmd.as_mut() {
-                    command.on_presspull_applied(false);
+                    if let Some(c) = command.presspull_mut() { c.on_presspull_applied(false) }
                 }
                 self.refresh_presspull_prompt();
                 return;
@@ -292,7 +292,7 @@ impl super::OpenCADStudio {
             // PRESSPULL keeps editable construction parameters without enabling
             // recording of subsequent solid operations by default.
             if result.owner.is_none() {
-                let document = &mut self.tabs[i].scene.document;
+                let document = &mut self.tabs[i].scene.session.document;
                 if let Some(graph) = document.solid_history_graph(handle) {
                     if let Some(ObjectType::DynamicBlock(object)) =
                         document.objects.get_mut(&graph.root)
@@ -308,7 +308,7 @@ impl super::OpenCADStudio {
                 .register_prepared_solid_model(handle, result.body, result.display);
             handles.push(handle);
         }
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         for handle in &handles {
             self.tabs[i].scene.select_entity(*handle, false);
         }
@@ -319,7 +319,7 @@ impl super::OpenCADStudio {
         self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].snap_result = None;
         if let Some(command) = self.tabs[i].active_cmd.as_mut() {
-            command.on_presspull_applied(true);
+            if let Some(c) = command.presspull_mut() { c.on_presspull_applied(true) }
         }
         self.command_line.push_output(
             crate::tf!(

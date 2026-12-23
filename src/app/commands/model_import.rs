@@ -8,6 +8,9 @@ use std::collections::HashMap;
 
 use crate::io::model_import::{self, ModelFormat};
 use crate::io::picture_import::{self, PictureFormat, PictureRead};
+#[cfg(test)]
+use crate::ui::ribbon::RibbonMsg;
+use crate::ui::messages::FileImportMsg;
 
 impl OpenCADStudio {
     /// ACISIN and WMFIN; `None` defers to the other families.
@@ -37,6 +40,7 @@ impl OpenCADStudio {
                 Some(Task::none())
             }
             ("ACISIN" | "_ACISINFILE", false) => {
+                crate::servers::allow_chosen(std::path::Path::new(rest));
                 if crate::scene::model::pdf_raster::source_bytes(rest).is_none() {
                     let name = std::path::Path::new(rest)
                         .file_name()
@@ -131,8 +135,11 @@ impl OpenCADStudio {
     ) -> Task<Message> {
         let tab_id = self.tabs[i].id;
         let generation = self.tabs[i].document_generation;
+        // A drawing with INSUNITS 0 takes INSUNITSDEFTARGET for the import.
         let drawing_mm = crate::app::properties::insunits_to_mm(
-            self.tabs[i].scene.document.header.insertion_units,
+            crate::modules::insert::insert_block::target_units(
+                self.tabs[i].scene.session.document.header.insertion_units,
+            ),
         );
         let path = path.to_string();
         let worker_path = path.clone();
@@ -140,7 +147,7 @@ impl OpenCADStudio {
         crate::app::update::background_task(
             "IMPORT",
             move || model_import::load(format, &worker_path, drawing_mm),
-            move |result| Message::ModelImportFinished(tab_id, generation, path, format, result),
+            move |result| Message::FileImport(FileImportMsg::ModelImportFinished(tab_id, generation, path, format, result)),
         )
     }
 
@@ -214,7 +221,7 @@ impl OpenCADStudio {
                 .collect()
         }
         let mut taken: Vec<String> = scene
-            .document
+            .session.document
             .block_records
             .iter()
             .map(|b| b.name.clone())
@@ -321,7 +328,7 @@ impl OpenCADStudio {
             picture_command(path.is_none(), format, prompt),
             move || reader(format, source, fit),
             move |read| {
-                Message::PictureImportFinished(tab_id, generation, path, format, prompt, read)
+                Message::FileImport(FileImportMsg::PictureImportFinished(tab_id, generation, path, format, prompt, read))
             },
         )
     }
@@ -401,13 +408,13 @@ impl OpenCADStudio {
                 .count();
             // The face name comes from the file.
             let name = crate::scene::sanitized_table_name(&format!("WMF-{}{n}", face.name), "WMF");
-            if !scene.document.text_styles.contains(&name) {
+            if !scene.session.document.text_styles.contains(&name) {
                 let mut style = document::tables::TextStyle::new(name.as_str());
-                style.handle = scene.document.allocate_handle();
+                style.handle = scene.session.document.allocate_handle();
                 style.font_file =
                     crate::scene::text::sysfont::face_file(&face.name, face.bold, face.italic)
                         .unwrap_or_default();
-                let _ = scene.document.text_styles.add(style);
+                let _ = scene.session.document.text_styles.add(style);
             }
             styles.push(name);
         }
@@ -433,7 +440,7 @@ impl OpenCADStudio {
         let mut n = 0;
         let name = loop {
             let name = format!("{prefix}{n}");
-            if scene.document.block_records.get(&name).is_none() {
+            if scene.session.document.block_records.get(&name).is_none() {
                 break name;
             }
             n += 1;
@@ -481,7 +488,10 @@ enum PictureSource {
 /// as `format` and fitted to `fit`.
 fn read_picture_source(format: PictureFormat, source: PictureSource, fit: [f64; 2]) -> PictureRead {
     match source {
-        PictureSource::File(path) => picture_import::load(format, &path, fit),
+        PictureSource::File(path) => {
+            crate::servers::allow_chosen(std::path::Path::new(&path));
+            picture_import::load(format, &path, fit)
+        }
         PictureSource::Clipboard(text) => picture_import::read(format, text.as_bytes(), fit),
     }
 }
@@ -490,6 +500,7 @@ fn read_picture_source(format: PictureFormat, source: PictureSource, fit: [f64; 
 /// registered this session, else the disk) as a 3D Studio model; none when
 /// it is missing or no 3D Studio file.
 fn read_tds_file(path: &str) -> Option<crate::io::tds_import::TdsScene> {
+    crate::servers::allow_chosen(std::path::Path::new(path));
     crate::scene::model::pdf_raster::source_bytes(path)
         .and_then(|bytes| crate::io::tds_import::read(&bytes))
 }
@@ -539,9 +550,9 @@ impl OpenCADStudio {
         &mut self,
         kind: crate::app::ModalKind,
     ) -> crate::ui::window::import_dialogs::ReadTicket {
-        self.import_window_read += 1;
+        self.file_jobs.import_window_read += 1;
         crate::ui::window::import_dialogs::ReadTicket {
-            id: self.import_window_read,
+            id: self.file_jobs.import_window_read,
             from_window: self.dialog_open(kind),
         }
     }
@@ -555,7 +566,7 @@ impl OpenCADStudio {
         ticket: crate::ui::window::import_dialogs::ReadTicket,
         kind: crate::app::ModalKind,
     ) -> bool {
-        ticket.id == self.import_window_read && (!ticket.from_window || self.dialog_open(kind))
+        ticket.id == self.file_jobs.import_window_read && (!ticket.from_window || self.dialog_open(kind))
     }
 
     /// The 3D Studio Import window for a file read off the UI thread; an
@@ -606,8 +617,8 @@ impl OpenCADStudio {
         objects.insert(0, ("Global Settings".to_string(), "Global", 0));
         // The layer and material choices made last stay; nothing starts
         // checked.
-        let previous = self.import_dialogs.tds.take();
-        self.import_dialogs.tds = Some(crate::ui::window::import_dialogs::TdsImportState {
+        let previous = self.dialogs.import_dialogs.tds.take();
+        self.dialogs.import_dialogs.tds = Some(crate::ui::window::import_dialogs::TdsImportState {
             path: path.to_string(),
             checked: vec![false; objects.len()],
             objects,
@@ -689,7 +700,7 @@ impl OpenCADStudio {
             }
             None if !several.is_empty() => {
                 request.asked = true;
-                self.import_dialogs.tds_material =
+                self.dialogs.import_dialogs.tds_material =
                     Some(crate::ui::window::import_dialogs::TdsMaterialState {
                         tab: i,
                         request,
@@ -712,7 +723,7 @@ impl OpenCADStudio {
     /// rest); the import runs once no mesh is left to ask about.
     pub(in crate::app) fn answer_tds_material(&mut self) -> Task<Message> {
         use crate::io::tds_import::MultiMaterial;
-        let Some(mut state) = self.import_dialogs.tds_material.take() else {
+        let Some(mut state) = self.dialogs.import_dialogs.tds_material.take() else {
             return Task::none();
         };
         let choice = |state: &crate::ui::window::import_dialogs::TdsMaterialState,
@@ -747,7 +758,7 @@ impl OpenCADStudio {
         // The next mesh is offered the same choice, without a material.
         state.material = 0;
         state.list_open = false;
-        self.import_dialogs.tds_material = Some(state);
+        self.dialogs.import_dialogs.tds_material = Some(state);
         Task::none()
     }
 
@@ -796,7 +807,7 @@ impl OpenCADStudio {
             compact: request.compact,
             single_layer: self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .header
                 .current_layer_name
                 .clone(),
@@ -842,7 +853,7 @@ impl OpenCADStudio {
             1.0
         };
         self.push_undo_snapshot(i, "IMPORT");
-        let document = &mut self.tabs[i].scene.document;
+        let document = &mut self.tabs[i].scene.session.document;
         // Materials live in the material dictionary; a drawing without one
         // imports the meshes without materials.
         let dictionary = document.header.acad_material_dict_handle;
@@ -903,7 +914,7 @@ impl OpenCADStudio {
                     }
                     document
                         .objects
-                        .insert(handle, ObjectType::Material(material));
+                        .insert(handle, ObjectType::Material(Box::new(material)));
                     handle
                 }
             };
@@ -1044,7 +1055,7 @@ impl OpenCADStudio {
                     );
                     let record = scene.add_entity(document::EntityType::Insert(insert));
                     for (_, mesh) in waiting.iter().filter(|(m, _)| *m == name) {
-                        if let Some(entity) = scene.document.get_entity_mut(*mesh) {
+                        if let Some(entity) = scene.session.document.get_entity_mut(*mesh) {
                             let finish = crate::io::tds_legacy::finish_xdata(record);
                             let data = &mut entity.common_mut().extended_data;
                             let rest: Vec<_> = data.records().to_vec();
@@ -1100,8 +1111,8 @@ impl OpenCADStudio {
             self.command_line.push_output(line);
         }
         // Each missing texture map is also shown in a window of its own.
-        self.import_dialogs.tds_maps = import.missing_maps;
-        if !self.import_dialogs.tds_maps.is_empty() {
+        self.dialogs.import_dialogs.tds_maps = import.missing_maps;
+        if !self.dialogs.import_dialogs.tds_maps.is_empty() {
             self.active_modal = Some(crate::app::ModalKind::TdsMissingMap);
         }
         self.tabs[i].dirty = true;
@@ -1207,15 +1218,15 @@ impl OpenCADStudio {
             "AVE_FINISH",
             "AVE_ENTITY_MATERIAL",
         ] {
-            scene.ensure_app_id(app);
+            scene.session.ensure_app_id(app);
         }
         // The render layer is locked before the records go on it.
         scene.ensure_layer(LAYER);
-        if let Some(layer) = scene.document.layers.get_mut(LAYER) {
+        if let Some(layer) = scene.session.document.layers.get_mut(LAYER) {
             layer.flags.locked = true;
         }
-        scene.layer_table_dirty = true;
-        let document = &mut scene.document;
+        scene.session.layer_table_dirty = true;
+        let document = &mut scene.session.document;
         let lights = import
             .steps
             .iter()
@@ -1257,17 +1268,17 @@ impl OpenCADStudio {
             blocks.push(("sh_spot", crate::io::tds_legacy::spot_block(), "0"));
         }
         for (name, entities, layer) in blocks {
-            if scene.document.block_records.get(name).is_some() {
+            if scene.session.document.block_records.get(name).is_some() {
                 continue;
             }
             scene.define_block_raw(name, document::types::Vector3::ZERO, entities);
             let begin = scene
-                .document
+                .session.document
                 .block_records
                 .get(name)
                 .map(|b| b.block_entity_handle);
             if let Some(common) = begin
-                .and_then(|h| scene.document.get_entity_mut(h))
+                .and_then(|h| scene.session.document.get_entity_mut(h))
                 .map(|e| e.common_mut())
             {
                 common.layer = layer.into();
@@ -1290,7 +1301,7 @@ impl ModelImportBenchHarness {
     fn new_app() -> OpenCADStudio {
         let mut app = OpenCADStudio::new();
         app.apply_config(crate::app::config::AppConfig::default());
-        app.last_saved_config = Some(app.current_config());
+        app.lifecycle.last_saved_config = Some(app.current_config());
         app
     }
 
@@ -1305,7 +1316,7 @@ impl ModelImportBenchHarness {
         crate::app::properties::insunits_to_mm(
             self.app.tabs[self.app.active_tab]
                 .scene
-                .document
+                .session.document
                 .header
                 .insertion_units,
         )
@@ -1346,7 +1357,7 @@ impl ModelImportBenchHarness {
     /// block names, and each object's type, layer, colour and geometry.
     fn sink(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        let document = &self.app.tabs[self.app.active_tab].scene.document;
+        let document = &self.app.tabs[self.app.active_tab].scene.session.document;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         document.entity_count().hash(&mut hasher);
         let mut names: Vec<&str> = document
@@ -1408,14 +1419,14 @@ mod import_tests {
         let mut app = app_with_new_drawing();
         let i = app.active_tab;
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/step/box.step");
-        let blocks = app.tabs[i].scene.document.block_records.len();
+        let blocks = app.tabs[i].scene.session.document.block_records.len();
         let _task = app.import_model(i, path, ModelFormat::Step);
         assert_eq!(
-            app.tabs[i].scene.document.entity_count(),
+            app.tabs[i].scene.session.document.entity_count(),
             0,
             "the worker reads the file; nothing is placed until its result arrives"
         );
-        assert_eq!(app.tabs[i].scene.document.block_records.len(), blocks);
+        assert_eq!(app.tabs[i].scene.session.document.block_records.len(), blocks);
     }
 
     /// The message the reader sends is what places the import: driving the
@@ -1429,7 +1440,7 @@ mod import_tests {
         let task = app.import_model(i, path, ModelFormat::Step);
         app.drive_headless_task(task).expect("the import task");
         assert!(
-            app.tabs[i].scene.document.entity_count() > 0,
+            app.tabs[i].scene.session.document.entity_count() > 0,
             "the result the worker sends is placed by its message"
         );
         assert!(app.tabs[i].dirty);
@@ -1451,7 +1462,7 @@ mod import_tests {
     fn inserts(app: &OpenCADStudio, i: usize) -> Vec<String> {
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Insert(insert) => Some(insert.block_name.clone()),
@@ -1481,12 +1492,12 @@ mod import_tests {
         );
         assert!(app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("Part")
             .is_some());
         // The two objects, plus the block's own line.
-        assert_eq!(app.tabs[i].scene.document.entity_count(), 3);
+        assert_eq!(app.tabs[i].scene.session.document.entity_count(), 3);
         assert_eq!(inserts(&app, i), vec!["Part".to_string()]);
         assert!(app.tabs[i].dirty);
     }
@@ -1505,7 +1516,7 @@ mod import_tests {
             .expect("the existing block");
         let existing = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("Part")
             .map(|block| block.entity_handles.len());
@@ -1522,7 +1533,7 @@ mod import_tests {
         );
         assert!(app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("Part_1")
             .is_some());
@@ -1530,7 +1541,7 @@ mod import_tests {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .get("Part")
                 .map(|block| block.entity_handles.len()),
@@ -1555,7 +1566,7 @@ mod import_tests {
             app.command_line.last_error.as_deref(),
             Some("File missing.step does not exist.")
         );
-        assert_eq!(app.tabs[i].scene.document.entity_count(), 0);
+        assert_eq!(app.tabs[i].scene.session.document.entity_count(), 0);
         assert!(!app.tabs[i].dirty);
     }
 
@@ -1576,7 +1587,7 @@ mod import_tests {
             app.command_line.last_error.as_deref(),
             Some("Import failed: notes.step has no model the importer reads.")
         );
-        assert_eq!(app.tabs[i].scene.document.entity_count(), 0);
+        assert_eq!(app.tabs[i].scene.session.document.entity_count(), 0);
         assert!(!app.tabs[i].dirty);
     }
 
@@ -1589,7 +1600,7 @@ mod import_tests {
         };
         let _ = app.finish_model_import(u64::MAX, 0, "model.step", ModelFormat::Step, Ok(imported));
         assert_eq!(
-            app.tabs[app.active_tab].scene.document.entity_count(),
+            app.tabs[app.active_tab].scene.session.document.entity_count(),
             0,
             "the drawing is gone; nothing is added to another one"
         );
@@ -1649,7 +1660,7 @@ mod import_tests {
             Ok(imported),
         );
         assert_eq!(
-            app.tabs[i].scene.document.entity_count(),
+            app.tabs[i].scene.session.document.entity_count(),
             0,
             "the document the import was reading for is gone; nothing is added to its successor"
         );
@@ -1671,7 +1682,7 @@ mod import_tests {
         let i = app.active_tab;
         let tab_id = app.tabs[i].id;
         let generation = app.tabs[i].document_generation;
-        let _ = app.update(crate::app::Message::ClearScene);
+        let _ = app.update(crate::app::Message::DocumentFile(crate::ui::messages::DocumentFileMsg::ClearScene));
         let imported = model_import::Imported {
             blocks: Vec::new(),
             entities: vec![line(0.0)],
@@ -1684,7 +1695,7 @@ mod import_tests {
             Ok(imported),
         );
         assert_eq!(
-            app.tabs[i].scene.document.entity_count(),
+            app.tabs[i].scene.session.document.entity_count(),
             0,
             "the drawing the import was reading for was cleared; nothing is added"
         );
@@ -1698,10 +1709,10 @@ mod import_tests {
         let i = app.active_tab;
         let tab_id = app.tabs[i].id;
         let generation = app.tabs[i].document_generation;
-        let _ = app.update(crate::app::Message::RibbonToolClick {
+        let _ = app.update(crate::app::Message::Ribbon(RibbonMsg::ToolClick {
             tool_id: "CLEAR".to_string(),
             event: crate::modules::ModuleEvent::ClearModels,
-        });
+        }));
         let imported = model_import::Imported {
             blocks: Vec::new(),
             entities: vec![line(0.0)],
@@ -1714,7 +1725,7 @@ mod import_tests {
             Ok(imported),
         );
         assert_eq!(
-            app.tabs[i].scene.document.entity_count(),
+            app.tabs[i].scene.session.document.entity_count(),
             0,
             "the ribbon cleared the drawing the import was reading for; nothing is added"
         );
@@ -1845,7 +1856,7 @@ mod picture_import_tests {
     }
 
     fn has_block(app: &OpenCADStudio, i: usize, name: &str) -> bool {
-        app.tabs[i].scene.document.block_records.get(name).is_some()
+        app.tabs[i].scene.session.document.block_records.get(name).is_some()
     }
 
     fn undo_steps(app: &mut OpenCADStudio, i: usize) -> usize {
@@ -1952,7 +1963,7 @@ mod picture_import_tests {
         let mut app = app_with_new_drawing();
         let i = app.active_tab;
         let undo = undo_steps(&mut app, i);
-        let blocks = app.tabs[i].scene.document.block_records.len();
+        let blocks = app.tabs[i].scene.session.document.block_records.len();
         let task = app.read_picture_with(
             i,
             PictureFormat::Wmf,
@@ -1965,8 +1976,8 @@ mod picture_import_tests {
             app.command_line.last_error.as_deref(),
             Some("IMPORT failed: a reader bug")
         );
-        assert_eq!(app.tabs[i].scene.document.block_records.len(), blocks);
-        assert_eq!(app.tabs[i].scene.document.entity_count(), 0);
+        assert_eq!(app.tabs[i].scene.session.document.block_records.len(), blocks);
+        assert_eq!(app.tabs[i].scene.session.document.entity_count(), 0);
         assert_eq!(undo_steps(&mut app, i), undo);
         let task = app.import_wmf(i, &fixture("wmf/shapes.wmf"), false);
         app.drive_headless_task(task).expect("the next import task");
@@ -2063,12 +2074,12 @@ mod picture_import_tests {
     fn pasted_markup_that_is_not_svg_gives_the_clipboard_message() {
         let mut app = app_with_new_drawing();
         let i = app.active_tab;
-        let blocks = app.tabs[i].scene.document.block_records.len();
-        let task = app.update(Message::SystemClipboardPaste(
+        let blocks = app.tabs[i].scene.session.document.block_records.len();
+        let task = app.update(Message::Clipboard(crate::ui::messages::ClipboardMsg::SystemClipboardPaste(
             crate::app::SystemClipboardText::Text("<svg this is not markup".to_string()),
-        ));
+        )));
         app.drive_headless_task(task).expect("the paste task");
-        assert_eq!(app.tabs[i].scene.document.block_records.len(), blocks);
+        assert_eq!(app.tabs[i].scene.session.document.block_records.len(), blocks);
         assert_eq!(
             app.command_line.last_error.as_deref(),
             Some(crate::tr!("clipboard", "no-supported-content").as_str())
@@ -2121,11 +2132,11 @@ mod tds_worker_tests {
     }
 
     fn has_layer(app: &OpenCADStudio, i: usize, name: &str) -> bool {
-        app.tabs[i].scene.document.layers.contains(name)
+        app.tabs[i].scene.session.document.layers.contains(name)
     }
 
     fn row_names(app: &OpenCADStudio) -> Vec<String> {
-        app.import_dialogs
+        app.dialogs.import_dialogs
             .tds
             .as_ref()
             .map(|s| s.objects.iter().map(|(n, _, _)| n.clone()).collect())
@@ -2178,7 +2189,7 @@ mod tds_worker_tests {
             Some("IMPORT failed: a reader bug")
         );
         assert_eq!(app.active_modal, None);
-        assert!(app.import_dialogs.tds.is_none());
+        assert!(app.dialogs.import_dialogs.tds.is_none());
         open_window(&mut app, "box.3ds");
     }
 
@@ -2191,7 +2202,7 @@ mod tds_worker_tests {
         app.active_modal = Some(ModalKind::TdsMissingMap);
         app.drive_headless_task(task).expect("the read task");
         assert_eq!(app.active_modal, Some(ModalKind::TdsMissingMap));
-        assert!(app.import_dialogs.tds.is_none());
+        assert!(app.dialogs.import_dialogs.tds.is_none());
         assert_eq!(
             app.command_line.last_error.as_deref(),
             Some("3D Studio Import cancelled: a different window opened while the file was read.")
@@ -2226,7 +2237,7 @@ mod tds_worker_tests {
         assert_eq!(app.active_modal, Some(ModalKind::TdsImport));
         assert!(row_names(&app).contains(&"Camera".to_string()));
         assert!(!row_names(&app).contains(&"Alpha".to_string()));
-        assert_eq!(app.import_dialogs.tds.as_ref().map(|s| s.layers), Some(2));
+        assert_eq!(app.dialogs.import_dialogs.tds.as_ref().map(|s| s.layers), Some(2));
     }
 
     /// A window closed while its Change… read runs does not open again
@@ -2283,14 +2294,14 @@ mod tds_worker_tests {
     fn single_layer_puts_the_meshes_on_the_current_layer() {
         let mut app = app_with_new_drawing();
         let i = app.active_tab;
-        let current = app.tabs[i].scene.document.header.current_layer_name.clone();
+        let current = app.tabs[i].scene.session.document.header.current_layer_name.clone();
         open_window(&mut app, "objects.3ds");
         let _ = app.update(Message::ImportDialog(ImportDialogMsg::TdsLayers(3)));
         let task = press_ok(&mut app, &["Alpha"]);
         app.drive_headless_task(task).expect("the import task");
         let meshes: Vec<String> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| matches!(e, document::EntityType::PolyfaceMesh(_)))
             .map(|e| e.common().layer.clone())
@@ -2306,7 +2317,7 @@ mod tds_worker_tests {
         let mut app = app_with_new_drawing();
         let i = app.active_tab;
         open_window(&mut app, "objects.3ds");
-        let state = app.import_dialogs.tds.take().expect("the window's state");
+        let state = app.dialogs.import_dialogs.tds.take().expect("the window's state");
         app.close_active_modal();
         let request = TdsImportRequest {
             path: state.path.clone(),
@@ -2317,7 +2328,7 @@ mod tds_worker_tests {
             asked: false,
             stop_at: None,
         };
-        let layers = app.tabs[i].scene.document.layers.len();
+        let layers = app.tabs[i].scene.session.document.layers.len();
         let task =
             app.run_tds_import_with(i, request, state.scene, |_, _| panic!("a conversion bug"));
         app.drive_headless_task(task).expect("the import task");
@@ -2325,7 +2336,7 @@ mod tds_worker_tests {
             app.command_line.last_error.as_deref(),
             Some("IMPORT failed: a conversion bug")
         );
-        assert_eq!(app.tabs[i].scene.document.layers.len(), layers);
+        assert_eq!(app.tabs[i].scene.session.document.layers.len(), layers);
         assert_eq!(undo_steps(&mut app, i), 0);
         assert!(!app.tabs[i].dirty);
     }
@@ -2361,7 +2372,7 @@ mod tds_worker_tests {
         assert!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .get("AVE_RENDER")
                 .is_some(),
@@ -2380,10 +2391,10 @@ mod tds_worker_tests {
         app.drive_headless_task(task).expect("OK asks first");
         assert_eq!(app.active_modal, Some(ModalKind::TdsMaterial));
         app.close_active_modal();
-        assert!(app.import_dialogs.tds_material.is_none());
+        assert!(app.dialogs.import_dialogs.tds_material.is_none());
         assert!(app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("AVE_RENDER")
             .is_none());
@@ -2401,18 +2412,23 @@ mod svg_paste_tests {
         let line = app.tabs[i].scene.add_entity(document::EntityType::Line(
             document::entities::Line::from_coords(0.0, 0.0, 0.0, 40.0, 20.0, 0.0),
         ));
-        let svg = crate::io::svg_clipboard::selection_svg(&app.tabs[i].scene, &[line])
+        let svg = crate::output::svg_clipboard::selection_svg(&app.tabs[i].scene, &[line])
             .expect("the line draws");
-        let blocks = app.tabs[i].scene.document.block_records.len();
+        let blocks = app.tabs[i].scene.session.document.block_records.len();
         // The markup is read on a worker; its result places the block.
-        let task = app.update(crate::app::Message::SystemClipboardPaste(
+        let task = app.update(crate::app::Message::Clipboard(crate::ui::messages::ClipboardMsg::SystemClipboardPaste(
             crate::app::SystemClipboardText::Text(svg),
-        ));
+        )));
         app.drive_headless_task(task).expect("the paste task");
-        assert_eq!(app.tabs[i].scene.document.block_records.len(), blocks + 1);
+        assert_eq!(app.tabs[i].scene.session.document.block_records.len(), blocks + 1);
         assert!(
             app.tabs[i].active_cmd.is_some(),
             "placed by the insertion prompts"
         );
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 180,
+    dispatch: |app, cmd, i| app.dispatch_model_import(cmd, i),
+});

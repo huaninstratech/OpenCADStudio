@@ -6,7 +6,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 STRING = r'"(?:[^"\\]|\\.)*"'
-lookup_text = (ROOT / 'src/locale_catalog.rs').read_text(encoding='utf-8')
+lookup_text = (ROOT / 'crates/ocs_base/src/locale_catalog.rs').read_text(encoding='utf-8')
 lookup = {}
 for match in re.finditer(r'(' + STRING + r')\s*=>\s*Some\(\(\s*"([\w-]+)"\s*,\s*"([\w-]+)"\s*,?\s*\)\)', lookup_text):
     source = json.loads(match[1])
@@ -24,7 +24,8 @@ for line in (ROOT / 'locales/en-US/opencadstudio.ftl').read_text(encoding='utf-8
 assert not set(lookup.values()) - keys, f'Missing Fluent targets: {set(lookup.values()) - keys}'
 
 missing = []
-for path in sorted((ROOT / 'src').rglob('*.rs')):
+# src/ and the crates split out of it (crates/ocs_base, crates/ocs_model, ...).
+for path in sorted(p for top in ('src', 'crates') for p in (ROOT / top).rglob('*.rs') if 'target' not in p.parts):
     text = path.read_text(encoding='utf-8')
     for match in re.finditer(r'\b(?:(?:t|tf)!\(|HistoryLabel::Message\()\s*(' + STRING + ')', text, re.S):
         # Rust permits escaped line continuations and literal newlines.

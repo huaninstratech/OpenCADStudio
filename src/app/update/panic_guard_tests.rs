@@ -3,20 +3,22 @@
 
 use super::panic_guard::{TestPanicAt, CAUGHT_PANIC_LIMIT, TEST_PANIC};
 use crate::app::{Message, OpenCADStudio};
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::ScriptMsg;
 
 /// An app with one drawing that holds one circle, made by a command, so
 /// the undo stack has one record.
 fn app_with_a_circle() -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
     let _ = app.automation_op(r#"{"op":"new"}"#);
-    let _ = app.update_root(Message::ScriptLine("CIRCLE 0,0 5".to_string()));
+    let _ = app.update_root(Message::Script(ScriptMsg::Line("CIRCLE 0,0 5".to_string())));
     assert_eq!(entities(&app), 1, "the circle");
     assert_eq!(undo_depth(&app), 1, "one undo record");
     app
 }
 
 fn entities(app: &OpenCADStudio) -> usize {
-    app.tabs[app.active_tab].scene.document.entities().count()
+    app.tabs[app.active_tab].scene.session.document.entities().count()
 }
 
 fn undo_depth(app: &OpenCADStudio) -> usize {
@@ -31,7 +33,7 @@ fn redo_depth(app: &OpenCADStudio) -> usize {
 fn handles(app: &OpenCADStudio) -> Vec<u64> {
     let mut handles: Vec<u64> = app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .entities()
         .map(|entity| entity.common().handle.value())
         .collect();
@@ -56,7 +58,7 @@ fn line_with_a_panic(at: TestPanicAt) -> (OpenCADStudio, Vec<u64>) {
     let before = handles(&app);
     assert_eq!(before.len(), 1, "the circle's handle");
     TEST_PANIC.with(|point| point.set(Some(at)));
-    let _ = app.update_root(Message::ScriptLine("LINE 0,0 10,0 ".to_string()));
+    let _ = app.update_root(Message::Script(ScriptMsg::Line("LINE 0,0 10,0 ".to_string())));
     assert_eq!(
         TEST_PANIC.with(|point| point.get()),
         None,
@@ -76,7 +78,7 @@ fn a_panic_before_the_handler_changes_nothing_and_the_session_goes_on() {
     assert!(error.contains("was cancelled."), "{error}");
 
     // The next command works, and the earlier undo record is still good.
-    let _ = app.update_root(Message::ScriptLine("LINE 0,0 10,0 ".to_string()));
+    let _ = app.update_root(Message::Script(ScriptMsg::Line("LINE 0,0 10,0 ".to_string())));
     assert_eq!(entities(&app), 2);
     app.undo_steps(2);
     assert_eq!(entities(&app), 0);
@@ -111,12 +113,12 @@ fn a_panic_after_the_handler_takes_its_complete_record_back() {
 #[test]
 fn a_handler_with_no_panic_is_not_changed_by_the_guard() {
     let mut app = app_with_a_circle();
-    let _ = app.update_root(Message::ScriptLine("LINE 0,0 10,0 ".to_string()));
+    let _ = app.update_root(Message::Script(ScriptMsg::Line("LINE 0,0 10,0 ".to_string())));
     assert_eq!(entities(&app), 2);
     assert_eq!(handles(&app).len(), 2);
     assert_eq!(undo_depth(&app), 2);
     assert!(last_error(&app).is_empty());
-    assert_eq!(app.caught_panics, 0);
+    assert_eq!(app.lifecycle.caught_panics, 0);
 }
 
 /// The handler made a different drawing active before the panic: its undo
@@ -125,7 +127,7 @@ fn a_handler_with_no_panic_is_not_changed_by_the_guard() {
 fn a_panic_after_a_tab_switch_takes_nothing_back_in_the_other_drawing() {
     let mut app = app_with_a_circle();
     let circle_tab = app.tabs[app.active_tab].id;
-    let _ = app.update_root(Message::TabNew);
+    let _ = app.update_root(Message::Tab(TabMsg::New));
     assert_ne!(
         app.tabs[app.active_tab].id, circle_tab,
         "a second drawing is active"
@@ -138,7 +140,7 @@ fn a_panic_after_a_tab_switch_takes_nothing_back_in_the_other_drawing() {
         .expect("the first drawing");
 
     TEST_PANIC.with(|point| point.set(Some(TestPanicAt::AfterHandler)));
-    let _ = app.update_root(Message::TabSwitch(with_circle));
+    let _ = app.update_root(Message::Tab(TabMsg::Switch(with_circle)));
     assert_eq!(TEST_PANIC.with(|point| point.get()), None);
     assert_eq!(app.tabs[app.active_tab].id, circle_tab);
     assert_eq!(entities(&app), 1, "the circle stays");
@@ -152,7 +154,7 @@ fn after_the_limit_a_panic_is_not_caught() {
     for count in 1..=CAUGHT_PANIC_LIMIT {
         TEST_PANIC.with(|point| point.set(Some(TestPanicAt::BeforeHandler)));
         let _ = app.update_root(Message::Noop);
-        assert_eq!(app.caught_panics, count);
+        assert_eq!(app.lifecycle.caught_panics, count);
     }
     TEST_PANIC.with(|point| point.set(Some(TestPanicAt::BeforeHandler)));
     let escaped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -183,7 +185,7 @@ fn a_panic_in_the_middle_of_a_change_is_taken_back() {
     assert_eq!(wires(&app), 1, "the circle's wire");
     crate::scene::TEST_PANIC_AFTER_DOCUMENT_ADD.with(|point| point.set(true));
 
-    let _ = app.update_root(Message::ScriptLine("LINE 0,0 10,0 ".to_string()));
+    let _ = app.update_root(Message::Script(ScriptMsg::Line("LINE 0,0 10,0 ".to_string())));
 
     let error = last_error(&app);
     assert!(error.contains("test panic after the document add"));
@@ -197,13 +199,13 @@ fn a_panic_in_the_middle_of_a_change_is_taken_back() {
         "the failed command cannot be done again"
     );
     assert!(
-        !app.tabs[app.active_tab].scene.is_recording_undo(),
+        !app.tabs[app.active_tab].scene.session.is_recording_undo(),
         "no undo recording stays open"
     );
     assert_eq!(wires(&app), 1, "the display shows the circle only");
 
     // The session goes on: the next command has its own undo record.
-    let _ = app.update_root(Message::ScriptLine("LINE 0,0 10,0 ".to_string()));
+    let _ = app.update_root(Message::Script(ScriptMsg::Line("LINE 0,0 10,0 ".to_string())));
     assert_eq!(entities(&app), 2);
     assert_eq!(undo_depth(&app), 2);
     assert_eq!(wires(&app), 2);
@@ -224,12 +226,12 @@ fn a_change_with_no_undo_record_is_on_the_display_after_a_caught_panic() {
     let i = app.active_tab;
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(document::EntityType::Line(line))
         .expect("the line is added");
     TEST_PANIC.with(|point| point.set(Some(TestPanicAt::BeforeHandler)));
 
-    let _ = app.update_root(Message::ScriptLine("REGENAUTO ".to_string()));
+    let _ = app.update_root(Message::Script(ScriptMsg::Line("REGENAUTO ".to_string())));
 
     assert!(last_error(&app).contains("Internal error"));
     assert_eq!(entities(&app), 2, "the line stays in the document");
@@ -246,19 +248,19 @@ fn only_a_plain_delta_recording_is_closed_into_an_undo_record() {
     let circle = document::Handle::new(handles(&app)[0]);
     let scene = &mut app.tabs[i].scene;
     assert!(
-        !scene.open_undo_recording_is_a_plain_delta(),
+        !scene.session.open_undo_recording_is_a_plain_delta(),
         "no recording"
     );
 
     scene.begin_undo_recording();
-    assert!(!scene.open_undo_recording_is_a_plain_delta(), "empty");
+    assert!(!scene.session.open_undo_recording_is_a_plain_delta(), "empty");
 
     scene.record_undo_before(circle, None);
-    assert!(scene.open_undo_recording_is_a_plain_delta(), "one change");
+    assert!(scene.session.open_undo_recording_is_a_plain_delta(), "one change");
 
-    scene.poison_undo_recording();
-    assert!(!scene.open_undo_recording_is_a_plain_delta(), "poisoned");
-    let _ = scene.take_undo_recording();
+    scene.session.poison_undo_recording();
+    assert!(!scene.session.open_undo_recording_is_a_plain_delta(), "poisoned");
+    let _ = scene.session.take_undo_recording();
 
     // An empty recording and a poisoned one are dropped, with no undo record.
     for poisoned in [false, true] {
@@ -266,10 +268,10 @@ fn only_a_plain_delta_recording_is_closed_into_an_undo_record() {
         scene.begin_undo_recording();
         if poisoned {
             scene.record_undo_before(circle, None);
-            scene.poison_undo_recording();
+            scene.session.poison_undo_recording();
         }
         app.close_abandoned_undo_recording(i);
-        assert!(!app.tabs[i].scene.is_recording_undo());
+        assert!(!app.tabs[i].scene.session.is_recording_undo());
         assert_eq!(undo_depth(&app), 1, "no new undo record");
     }
 }

@@ -2,6 +2,7 @@ use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::app::{SaveContinuation, SavePurpose};
 use iced::Task;
+use crate::ui::messages::SaveWarningMsg;
 
 #[test]
 fn ifccad_format_label_prefers_ifccad_and_keeps_legacy_selection() {
@@ -12,7 +13,7 @@ fn ifccad_format_label_prefers_ifccad_and_keeps_legacy_selection() {
         assert_eq!(crate::io::parse_save_format(label).0, "ifccad");
         assert_eq!(crate::io::canonical_save_format(label), "IFCCAD");
     }
-    assert_eq!(document::Format::name(&document::Ifcx), "IFCX");
+    assert_eq!(document::Format::name(&document::Ifccad), "IFCCAD");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,7 +39,7 @@ fn ask_alpha(app: &mut OpenCADStudio, tab: usize, purpose: SavePurpose) -> Task<
     let task = save(app, tab, "ifccad", purpose);
     if app.active_modal == Some(crate::app::ModalKind::ConversionLoss) {
         // OCS's initial scene can contain separately diagnosed converter losses.
-        app.update(Message::ConversionLossProceed)
+        app.update(Message::SaveWarning(SaveWarningMsg::ConversionLossProceed))
     } else {
         task
     }
@@ -48,7 +49,7 @@ fn ask_alpha(app: &mut OpenCADStudio, tab: usize, purpose: SavePurpose) -> Task<
 #[cfg(not(target_arch = "wasm32"))]
 fn ifccad_first_interactive_save_waits_for_alpha_consent() {
     let mut app = OpenCADStudio::new_for_test();
-    app.main_window = Some(iced::window::Id::unique());
+    app.windows.main_window = Some(iced::window::Id::unique());
     let _ = ask_alpha(&mut app, 0, SavePurpose::Manual);
     assert!(
         app.active_modal.is_some(),
@@ -56,7 +57,7 @@ fn ifccad_first_interactive_save_waits_for_alpha_consent() {
     );
     assert!(app.modal_title().contains("IFCCAD"));
     assert!(
-        app.active_save_jobs.is_empty(),
+        app.file_jobs.active_save_jobs.is_empty(),
         "must not start writing before consent"
     );
 }
@@ -65,7 +66,7 @@ fn ifccad_first_interactive_save_waits_for_alpha_consent() {
 #[cfg(not(target_arch = "wasm32"))]
 fn ifccad_alpha_cancel_does_not_acknowledge_the_warning() {
     let mut app = OpenCADStudio::new_for_test();
-    app.main_window = Some(iced::window::Id::unique());
+    app.windows.main_window = Some(iced::window::Id::unique());
     let _ = ask_alpha(&mut app, 0, SavePurpose::SaveAs);
     let _ = app.update(Message::CloseModal);
     assert_eq!(app.active_modal, None);
@@ -74,7 +75,7 @@ fn ifccad_alpha_cancel_does_not_acknowledge_the_warning() {
         app.active_modal.is_some(),
         "cancel must ask again on the next save"
     );
-    assert!(app.active_save_jobs.is_empty());
+    assert!(app.file_jobs.active_save_jobs.is_empty());
 }
 
 #[test]
@@ -82,12 +83,12 @@ fn ifccad_alpha_cancel_does_not_acknowledge_the_warning() {
 fn ifccad_consent_belongs_to_the_saved_tab_and_includes_conversion_losses() {
     use crate::app::ModalKind;
     let mut app = OpenCADStudio::new_for_test();
-    app.main_window = Some(iced::window::Id::unique());
+    app.windows.main_window = Some(iced::window::Id::unique());
     let _ = ask_alpha(&mut app, 0, SavePurpose::Manual);
     assert_eq!(app.active_modal, Some(ModalKind::IfccadAlphaWarning));
     app.push_test_document();
     app.active_tab = 1;
-    let task = app.update(Message::IfccadAlphaProceed);
+    let task = app.update(Message::SaveWarning(SaveWarningMsg::IfccadAlphaProceed));
     use iced::futures::StreamExt;
     if let Some(mut stream) = iced_runtime::task::into_stream(task) {
         while let Some(action) = iced::futures::executor::block_on(stream.next()) {
@@ -105,10 +106,12 @@ fn ifccad_consent_belongs_to_the_saved_tab_and_includes_conversion_losses() {
     std::fs::remove_file(&path).unwrap();
     app.tabs[0]
         .scene
-        .document
-        .add_entity(document::EntityType::Ray(document::entities::Ray::new(
+        .session.document
+        .add_entity(document::EntityType::Face3D(document::entities::Face3D::new(
             document::types::Vector3::ZERO,
             document::types::Vector3::UNIT_X,
+            document::types::Vector3::UNIT_Y,
+            document::types::Vector3::ZERO,
         )))
         .unwrap();
     let _ = save(&mut app, 0, "ifcx", SavePurpose::Manual);
@@ -116,10 +119,10 @@ fn ifccad_consent_belongs_to_the_saved_tab_and_includes_conversion_losses() {
     assert!(!app.tabs[1].ifccad_alpha_acknowledged);
     assert_eq!(app.active_modal, Some(ModalKind::IfccadAlphaWarning));
     assert!(app
-        .conversion_losses
+        .save_warnings.conversion_losses
         .iter()
-        .any(|loss| loss.to_ascii_lowercase().contains("ray")));
-    assert!(!app.conversion_loss_allowed);
+        .any(|loss| loss.to_ascii_lowercase().contains("3dface")));
+    assert!(!app.save_warnings.conversion_loss_allowed);
     let _ = app.update(Message::CloseModal);
     let _ = ask_alpha(&mut app, 1, SavePurpose::Manual);
     assert_eq!(app.active_modal, Some(ModalKind::IfccadAlphaWarning));
@@ -135,14 +138,14 @@ fn ifccad_alpha_does_not_interrupt_headless_autosave_or_dwg() {
         Some(crate::app::ModalKind::IfccadAlphaWarning)
     );
     let mut app = OpenCADStudio::new_for_test();
-    app.main_window = Some(iced::window::Id::unique());
+    app.windows.main_window = Some(iced::window::Id::unique());
     let _ = save(&mut app, 0, "ifcx", SavePurpose::Autosave);
     assert_ne!(
         app.active_modal,
         Some(crate::app::ModalKind::IfccadAlphaWarning)
     );
     let mut app = OpenCADStudio::new_for_test();
-    app.main_window = Some(iced::window::Id::unique());
+    app.windows.main_window = Some(iced::window::Id::unique());
     let _ = save(&mut app, 0, "dwg", SavePurpose::Manual);
     assert_ne!(
         app.active_modal,
@@ -160,7 +163,7 @@ fn ifccad_alpha_buttons_are_visible_and_emit_separate_actions() {
                 let mut app = OpenCADStudio::new_for_test();
                 app.active_modal = Some(crate::app::ModalKind::IfccadAlphaWarning);
                 if with_losses {
-                    app.conversion_losses = vec!["One unsupported entity".into()];
+                    app.save_warnings.conversion_losses = vec!["One unsupported entity".into(); 4];
                 }
                 let title = app.modal_title();
                 let mut ui = iced_test::Simulator::with_size(
@@ -177,7 +180,7 @@ fn ifccad_alpha_buttons_are_visible_and_emit_separate_actions() {
                 );
                 if with_losses {
                     assert!(ui
-                        .find("• One unsupported entity")
+                        .find("• One unsupported entity (×4)")
                         .unwrap()
                         .visible_bounds()
                         .is_some());
@@ -189,7 +192,7 @@ fn ifccad_alpha_buttons_are_visible_and_emit_separate_actions() {
                 let messages: Vec<_> = ui.into_messages().collect();
                 assert!(messages
                     .iter()
-                    .any(|m| matches!(m, Message::IfccadAlphaProceed)));
+                    .any(|m| matches!(m, Message::SaveWarning(SaveWarningMsg::IfccadAlphaProceed))));
                 assert!(messages.iter().any(|m| matches!(m, Message::CloseModal)));
             }
         })

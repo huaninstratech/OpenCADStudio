@@ -5,7 +5,7 @@
 use crate::app::{Message, OpenCADStudio};
 use iced::Task;
 
-const NAMES: [&str; 8] = [
+pub(crate) const NAMES: [&str; 8] = [
     "CENTEREXE",
     "CENTERLAYER",
     "CENTERLTYPE",
@@ -15,10 +15,6 @@ const NAMES: [&str; 8] = [
     "CENTERCROSSGAP",
     "CENTERMARKEXE",
 ];
-
-pub(crate) fn is_center_variable(name: &str) -> bool {
-    NAMES.iter().any(|known| known.eq_ignore_ascii_case(name))
-}
 
 /// A cross size or gap as typed: a positive length, a positive factor of
 /// the diameter (`0.1x`) or ByLinetype. Returns the factor when relative.
@@ -41,8 +37,8 @@ impl OpenCADStudio {
         let settings = self.tabs[i].scene.centerline_settings();
         let quoted = |value: &str| format!("\"{value}\"");
         match name {
-            "CENTEREXE" => format!("{:.4}", settings.extension),
-            "CENTERLTSCALE" => format!("{:.4}", settings.linetype_scale),
+            "CENTEREXE" => crate::entities::prompt_values::length(settings.extension),
+            "CENTERLTSCALE" => crate::entities::prompt_values::decimal(settings.linetype_scale),
             "CENTERCROSSSIZE" => quoted(&settings.cross_size),
             "CENTERCROSSGAP" => quoted(&settings.cross_gap),
             "CENTERLTYPEFILE" => quoted(&settings.linetype_file),
@@ -76,13 +72,13 @@ impl OpenCADStudio {
             crate::tr!("center-cmd", "var-prompt", name = name, current = current)
         };
         self.command_line.push_output(&prompt);
-        self.pending_setvar = Some(name.to_string());
+        self.pending.pending_setvar = Some(name.to_string());
     }
 
     /// `CENTEREXE [value]` (etc.) and `SETVAR CENTEREXE value`: prompt for a
     /// value, or check and store the one given; a rejected value is reported
     /// and asked for again.
-    pub(super) fn center_setvar(
+    pub(crate) fn center_setvar(
         &mut self,
         name: &str,
         value: Option<&str>,
@@ -119,7 +115,7 @@ impl OpenCADStudio {
                 _ => vec![crate::tr!("center-cmd", "var-markexe")],
             },
             "CENTERLTYPE" => {
-                let document = &mut self.tabs[i].scene.document;
+                let document = &mut self.tabs[i].scene.session.document;
                 let known = value.is_empty()
                     || value == "."
                     || value.eq_ignore_ascii_case("ByLayer")
@@ -147,13 +143,13 @@ impl OpenCADStudio {
                 {
                     return Task::perform(
                         crate::io::pick_linetype_file_web(),
-                        Message::CenterlineLinetypeFilePicked,
+                        |v0| Message::FileImport(crate::ui::messages::FileImportMsg::CenterlineLinetypeFilePicked(v0)),
                     );
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Ok(source) = std::fs::read_to_string(&value) {
                     crate::io::linetypes::populate_document_from_source(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         &source,
                         std::path::Path::new(&value).parent(),
                     );

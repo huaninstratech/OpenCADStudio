@@ -32,12 +32,12 @@ fn run(app: &mut OpenCADStudio, line: &str) {
 }
 
 fn doc(app: &OpenCADStudio) -> &Document {
-    &app.tabs[app.active_tab].scene.document
+    &app.tabs[app.active_tab].scene.session.document
 }
 
 fn doc_mut(app: &mut OpenCADStudio) -> &mut Document {
     let i = app.active_tab;
-    &mut app.tabs[i].scene.document
+    &mut app.tabs[i].scene.session.document
 }
 
 fn output(app: &OpenCADStudio) -> String {
@@ -228,9 +228,10 @@ fn tessellate(
         None,
         None,
         &HashSet::default(),
+        Default::default(),
     )
     .into_iter()
-    .filter(|wire| !wire.snap_only && wire.pattern_length > 0.0)
+    .filter(|wire| !wire.snap_only && wire.pattern_length() > 0.0)
     .collect();
     assert_eq!(wires.len(), 1, "one dashed wire expected");
     wires.remove(0)
@@ -257,12 +258,12 @@ fn drawn_spans(wire: &crate::scene::model::wire_model::WireModel) -> Vec<[f32; 2
     let mut at = 0.0_f32;
     for segment in wire.points.windows(2) {
         let length = step(segment[0], segment[1]);
-        for range in crate::io::pdf_export::dash_ranges(
+        for range in crate::output::pdf_export::dash_ranges(
             at,
             at + length,
             total,
-            wire.pattern_length,
-            &wire.pattern,
+            wire.pattern_length(),
+            &wire.pattern(),
         ) {
             let span = [at + range[0] * length, at + range[1] * length];
             match spans.last_mut() {
@@ -301,8 +302,8 @@ fn a_created_linetype_lays_out_along_an_angled_line() {
     );
     line.common.linetype = "MY-FENCE".into();
     let wire = tessellate(&document, EntityType::Line(line));
-    assert_eq!(wire.pattern_length, 3.0);
-    assert_eq!(&wire.pattern[..4], &[1.5, -0.25, 0.5, -0.75]);
+    assert_eq!(wire.pattern_length(), 3.0);
+    assert_eq!(&wire.pattern()[..4], &[1.5, -0.25, 0.5, -0.75]);
     let (first, last) = (wire.points[0], *wire.points.last().unwrap());
     assert!(((last[1] - first[1]) / (last[0] - first[0]) - (sin / cos) as f32).abs() < 1e-4);
     assert_layout(&drawn_spans(&wire));
@@ -334,8 +335,8 @@ fn a_dot_reaches_the_renderer_in_its_slot() {
     let mut line = Line::from_points(Vector3::ZERO, Vector3::new(5.0, 3.0, 0.0));
     line.common.linetype = "MY-FENCE".into();
     let wire = tessellate(&document, EntityType::Line(line));
-    assert_eq!(wire.pattern_length, 2.5);
-    assert_eq!(&wire.pattern[..4], &[1.5, -0.25, 0.0, -0.75]);
+    assert_eq!(wire.pattern_length(), 2.5);
+    assert_eq!(&wire.pattern()[..4], &[1.5, -0.25, 0.0, -0.75]);
 }
 
 // ── Rename ───────────────────────────────────────────────────────────────
@@ -531,7 +532,7 @@ fn delete_refuses_each_kind_of_use() {
             style.line_type_handle = Some(fence_handle(app));
             doc_mut(app)
                 .objects
-                .insert(handle, ObjectType::MultiLeaderStyle(style));
+                .insert(handle, ObjectType::MultiLeaderStyle(Box::new(style)));
         }),
         ("table cell border", |app| {
             let mut table = Table::new(Vector3::ZERO, 2, 2);
@@ -647,15 +648,15 @@ fn delete_undoes_in_one_step() {
 /// Through the messages the command line sends when the user presses Enter.
 fn typed(app: &mut OpenCADStudio, line: &str) {
     let _ = app.update(Message::CommandInput(line.to_string()));
-    let _ = app.update(Message::CommandSubmit);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
 }
 
 fn drawn_after(app: &mut OpenCADStudio, known: usize) -> String {
     typed(app, "LINE");
     typed(app, "0,0");
     typed(app, "@20<30");
-    let _ = app.update(Message::CommandEscape);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     let entity = doc(app).entities().nth(known).expect("the line was drawn");
     entity.common().linetype.clone()
 }
@@ -691,7 +692,7 @@ fn renaming_the_current_linetype_keeps_new_lines_on_it() {
 // ── Scripts and the existing options ─────────────────────────────────────
 
 fn script(app: &mut OpenCADStudio, line: &str) {
-    let _ = app.update(Message::ScriptLine(line.into()));
+    let _ = app.update(Message::Script(ScriptMsg::Line(line.into())));
 }
 
 #[test]
@@ -773,6 +774,62 @@ fn list_set_and_load_keep_working() {
     );
 }
 
+/// A `.lin` file with two linetypes the bundled library does not have.
+fn lin_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("zz.lin");
+    std::fs::write(&path, "*ZIGA,Zig a\nA,2,-1\n*ZIGB,Zig b\nA,3,-1,0,-1\n").unwrap();
+    path
+}
+
+#[test]
+fn load_takes_names_and_a_file_without_a_dialog() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = lin_file(dir.path());
+    let mut app = fresh();
+    let depth = undo_depth(&app);
+    run(&mut app, &format!("-LINETYPE LOAD ZIGA \"{}\"", path.display()));
+    app.finish_pending_history(app.active_tab);
+    let lt = doc(&app).line_types.get("ZIGA").expect("ZIGA loaded");
+    assert_eq!(lt.description, "Zig a");
+    assert!(!doc(&app).line_types.contains("ZIGB"), "only the named one");
+    assert_eq!(undo_depth(&app), depth + 1, "one undo step");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none(), "no dialog waits");
+
+    // A wildcard, a name loaded already, a name the file lacks.
+    let before = output(&app).len();
+    run(&mut app, &format!("-LINETYPE LOAD ZIG*,NOPE \"{}\"", path.display()));
+    assert!(doc(&app).line_types.contains("ZIGB"), "{}", output(&app));
+    let said = output(&app)[before..].to_string();
+    assert!(said.contains("\"ZIGA\" is already loaded"), "{said}");
+    assert!(said.contains("\"NOPE\" not found"), "{said}");
+}
+
+#[test]
+fn load_reads_the_library_when_the_file_is_not_found() {
+    let mut app = fresh();
+    let name = crate::io::linetypes::source_entries(&crate::io::linetypes::catalog_source())
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .find(|name| !doc(&app).line_types.contains(name))
+        .expect("a library linetype the new drawing lacks");
+    run(&mut app, &format!("-LINETYPE LOAD {name} no-such-file.lin"));
+    assert!(doc(&app).line_types.contains(&name), "{}", output(&app));
+    assert!(output(&app).contains("not found; using the program's linetype library"));
+}
+
+#[test]
+fn stepped_load_asks_for_the_names_and_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = lin_file(dir.path());
+    let mut app = fresh();
+    run(&mut app, "-LINETYPE");
+    for answer in ["_L", "ZIGB", &path.display().to_string()] {
+        let _ = app.feed_command(crate::command::StepInput::Text(answer.into()));
+    }
+    assert!(doc(&app).line_types.contains("ZIGB"), "{}", output(&app));
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+}
+
 #[test]
 fn a_lowercase_command_line_works() {
     let mut app = fresh();
@@ -809,6 +866,8 @@ fn split_quoted_keeps_quoted_runs_together() {
 // ── Linetype files ───────────────────────────────────────────────────────
 
 use super::linetype_library_lock as library_lock;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::ScriptMsg;
 
 fn file_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -824,7 +883,7 @@ fn file_dir(tag: &str) -> std::path::PathBuf {
 fn loaded_from(path: &std::path::Path) -> Document {
     let mut document = Document::new();
     let text = std::fs::read_to_string(path).unwrap();
-    crate::io::linetypes::populate_document_from_source(&mut document, &text, None);
+    crate::catalog::linetypes::populate_document_from_source(&mut document, &text, None);
     document
 }
 
@@ -985,13 +1044,13 @@ fn the_export_prompts_ask_for_names_and_a_file() {
 #[test]
 fn a_saved_linetype_is_offered_at_once_and_a_reload_removes_it() {
     let _guard = library_lock();
-    let library = crate::io::linetypes::writer::library_path().unwrap();
+    let library = crate::catalog::linetypes::writer::library_path().unwrap();
     let _ = std::fs::remove_file(&library);
-    crate::io::linetypes::refresh_catalog();
+    crate::catalog::linetypes::refresh_catalog();
 
     let mut app = fresh();
     run(&mut app, "-LINETYPE CREATE ZZ-SAVED 7,-2,1,-3");
-    assert!(!crate::io::linetypes::catalog_has("ZZ-SAVED"));
+    assert!(!crate::catalog::linetypes::catalog_has("ZZ-SAVED"));
     run(&mut app, "-LINETYPE SAVE ZZ-SAVED");
     assert!(
         output(&app).contains("saved to your library"),
@@ -999,15 +1058,15 @@ fn a_saved_linetype_is_offered_at_once_and_a_reload_removes_it() {
         output(&app)
     );
     assert!(
-        crate::io::linetypes::catalog_has("ZZ-SAVED"),
+        crate::catalog::linetypes::catalog_has("ZZ-SAVED"),
         "no restart needed"
     );
 
     let mut other = Document::new();
-    assert!(crate::io::linetypes::catalog_missing_from(&other)
+    assert!(crate::catalog::linetypes::catalog_missing_from(&other)
         .iter()
         .any(|(name, _)| name == "ZZ-SAVED"));
-    assert!(crate::io::linetypes::ensure_catalog_linetype(
+    assert!(crate::catalog::linetypes::ensure_catalog_linetype(
         &mut other, "ZZ-SAVED"
     ));
     assert_eq!(
@@ -1019,14 +1078,14 @@ fn a_saved_linetype_is_offered_at_once_and_a_reload_removes_it() {
     std::fs::remove_file(&library).unwrap();
     run(&mut app, "-LINETYPE RELOAD");
     assert!(output(&app).contains("reloaded"), "{}", output(&app));
-    assert!(!crate::io::linetypes::catalog_has("ZZ-SAVED"));
+    assert!(!crate::catalog::linetypes::catalog_has("ZZ-SAVED"));
     assert_eq!(lengths(&app, "ZZ-SAVED"), vec![7.0, -2.0, 1.0, -3.0]);
 }
 
 #[test]
 fn a_reload_reads_new_files_and_the_bundled_definition_wins_a_clash() {
     let _guard = library_lock();
-    let library = crate::io::linetypes::writer::library_path().unwrap();
+    let library = crate::catalog::linetypes::writer::library_path().unwrap();
     let folder = library.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&folder).unwrap();
     let dropped = folder.join("zz-dropped.lin");
@@ -1039,13 +1098,13 @@ fn a_reload_reads_new_files_and_the_bundled_definition_wins_a_clash() {
     let mut app = fresh();
     let bundled = Document::new();
     let mut before = bundled.clone();
-    crate::io::linetypes::populate_document(&mut before);
+    crate::catalog::linetypes::populate_document(&mut before);
     let dashed = before.line_types.get("DASHED").unwrap().pattern_length;
 
     run(&mut app, "-LINETYPE RELOAD");
-    assert!(crate::io::linetypes::catalog_has("ZZ-DROPPED"));
+    assert!(crate::catalog::linetypes::catalog_has("ZZ-DROPPED"));
     let mut after = Document::new();
-    crate::io::linetypes::populate_document(&mut after);
+    crate::catalog::linetypes::populate_document(&mut after);
     assert_eq!(
         after.line_types.get("DASHED").unwrap().pattern_length,
         dashed
@@ -1059,14 +1118,14 @@ fn a_reload_reads_new_files_and_the_bundled_definition_wins_a_clash() {
     );
 
     std::fs::remove_file(&dropped).unwrap();
-    crate::io::linetypes::refresh_catalog();
-    assert!(!crate::io::linetypes::catalog_has("ZZ-DROPPED"));
+    crate::catalog::linetypes::refresh_catalog();
+    assert!(!crate::catalog::linetypes::catalog_has("ZZ-DROPPED"));
 }
 
 #[test]
 fn saving_refuses_a_catalog_name_and_reports_what_cannot_be_written() {
     let _guard = library_lock();
-    let library = crate::io::linetypes::writer::library_path().unwrap();
+    let library = crate::catalog::linetypes::writer::library_path().unwrap();
     let _ = std::fs::remove_file(&library);
     let mut app = fresh();
     doc_mut(&mut app)
@@ -1081,3 +1140,83 @@ fn saving_refuses_a_catalog_name_and_reports_what_cannot_be_written() {
     assert!(output(&app).contains("does not exist"), "{}", output(&app));
     assert!(!library.exists());
 }
+
+#[test]
+fn deferred_catalog_linetype_loads_and_undoes_cleanly_for_ribbon_and_layer() {
+    struct CatalogTempFile(std::path::PathBuf);
+    impl Drop for CatalogTempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            crate::catalog::linetypes::refresh_catalog();
+        }
+    }
+
+    let _guard = library_lock();
+    let mut app = fresh();
+    let i = app.active_tab;
+    let library = crate::catalog::linetypes::writer::library_path().unwrap();
+    let folder = library.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&folder).unwrap();
+    let dropped = folder.join("zz-undo-cat.lin");
+    let _cleanup = CatalogTempFile(dropped.clone());
+    std::fs::write(&dropped, "*ZZ-UNDO-CAT,Undo test\nA,4,-1\n").unwrap();
+    crate::catalog::linetypes::refresh_catalog();
+    assert!(crate::catalog::linetypes::catalog_has("ZZ-UNDO-CAT"));
+    assert!(doc(&app).line_types.get("ZZ-UNDO-CAT").is_none());
+    let prev_celtype = doc(&app).header.current_linetype_name.clone();
+    let prev_celtype_handle = doc(&app).header.current_linetype_handle;
+
+    let _ = app.update(crate::app::Message::Ribbon(crate::ui::ribbon::RibbonMsg::LinetypeChanged(
+        "ZZ-UNDO-CAT".to_string(),
+    )));
+    assert!(
+        doc(&app).line_types.get("ZZ-UNDO-CAT").is_some(),
+        "ribbon pick must load catalog linetype into the document"
+    );
+    assert_eq!(doc(&app).header.current_linetype_name, "ZZ-UNDO-CAT");
+
+    app.undo_active_tab();
+    assert!(
+        doc(&app).line_types.get("ZZ-UNDO-CAT").is_none(),
+        "UNDO after RibbonLinetypeChanged must remove the auto-loaded catalog linetype"
+    );
+    assert_eq!(doc(&app).header.current_linetype_name, prev_celtype);
+    assert_eq!(
+        doc(&app).header.current_linetype_handle,
+        prev_celtype_handle
+    );
+
+    app.sync_layer_panel(i);
+    let idx = app.tabs[i]
+        .layers
+        .layers
+        .iter()
+        .position(|l| l.name == "0")
+        .expect("layer 0 exists");
+    app.tabs[i].layers.selected = Some(idx);
+    app.tabs[i].layers.selected_multi.clear();
+    let prev_layer_lt = doc(&app).layers.get("0").unwrap().line_type.clone();
+
+    let prev_layerp_len = app.tabs[i].layer_previous.len();
+    let _ = app.update(crate::app::Message::Layer(crate::ui::window::layers::LayerMsg::LinetypeSet(
+        "ZZ-UNDO-CAT".to_string(),
+    )));
+    assert!(
+        doc(&app).line_types.get("ZZ-UNDO-CAT").is_some(),
+        "layer linetype pick must load catalog linetype into the document"
+    );
+    assert_eq!(doc(&app).layers.get("0").unwrap().line_type, "ZZ-UNDO-CAT");
+    assert_eq!(
+        app.tabs[i].layer_previous.len(),
+        prev_layerp_len + 1,
+        "catalog LayerLinetypeSet must also record a LAYERP snapshot"
+    );
+
+    app.undo_active_tab();
+    assert!(
+        doc(&app).line_types.get("ZZ-UNDO-CAT").is_none(),
+        "UNDO after LayerLinetypeSet must remove the auto-loaded catalog linetype"
+    );
+    assert_eq!(doc(&app).layers.get("0").unwrap().line_type, prev_layer_lt);
+}
+

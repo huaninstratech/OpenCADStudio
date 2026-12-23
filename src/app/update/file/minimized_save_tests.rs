@@ -4,6 +4,8 @@ use crate::app::{Message, OpenCADStudio, SaveContinuation, SavePurpose};
 use iced::futures::StreamExt;
 use iced_runtime::window::Action as WindowAction;
 use iced_runtime::Action;
+use crate::ui::messages::SaveMsg;
+use crate::ui::messages::ThumbnailCaptureMsg;
 
 /// A save driven with the window minimized (the MCP bridge saving while
 /// the window sits in the taskbar) skipped the thumbnail check and read
@@ -25,7 +27,7 @@ fn a_minimized_window_saves_without_reading_the_screen_back() {
     app.tabs
         .push(crate::app::tab_document::DocumentTab::new_drawing(1));
     app.active_tab = app.tabs.len() - 1;
-    app.main_window = Some(iced::window::Id::unique());
+    app.windows.main_window = Some(iced::window::Id::unique());
     // A drawn viewport from before the window was minimized.
     crate::ui::wrap_bar::set_drawn_bounds(
         crate::app::view::VIEWPORT_CAPTURE_BOUNDS_ID,
@@ -65,9 +67,9 @@ fn a_minimized_window_saves_without_reading_the_screen_back() {
     );
     assert!(outputs
         .iter()
-        .any(|message| matches!(message, Message::ThumbnailCaptureFinished)));
+        .any(|message| matches!(message, Message::ThumbnailCapture(ThumbnailCaptureMsg::Finished))));
     let saved = outputs.into_iter().find_map(|message| match message {
-        Message::SaveFinished(outcome) => Some(outcome),
+        Message::Save(SaveMsg::Finished(outcome)) => Some(outcome),
         _ => None,
     });
     let saved = saved.expect("the save still runs");

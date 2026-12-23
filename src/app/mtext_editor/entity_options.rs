@@ -61,12 +61,7 @@ impl MTextEditorState {
         if draft.scale == super::raw_span::number(self.stored_mask_scale()) {
             return Some(self.stored_mask_scale());
         }
-        draft
-            .scale
-            .trim()
-            .replace(',', ".")
-            .parse::<f64>()
-            .ok()
+        crate::ui::window::mtext_dialogs::typed::factor(&draft.scale)
             .filter(|v| (1.0..=5.0).contains(v))
     }
 
@@ -115,7 +110,7 @@ impl OpenCADStudio {
         let Some(ed) = self.mtext_editor.as_mut() else {
             return;
         };
-        if !ed.entity_options_supported() || self.command_mtext_input {
+        if !ed.entity_options_supported() || self.command_line_ui.command_mtext_input {
             return;
         }
         change(ed);

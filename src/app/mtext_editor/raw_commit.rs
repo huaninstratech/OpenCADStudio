@@ -61,14 +61,10 @@ impl MTextEditorState {
 
     /// Why the draft cannot be saved yet: a field that is not a valid number.
     pub(in crate::app) fn draft_error(&self) -> Option<&'static str> {
-        let positive = |s: &str| {
-            s.trim()
-                .replace(',', ".")
-                .parse::<f64>()
-                .is_ok_and(|v| v.is_finite() && v > 0.0)
-        };
-        let valid = positive(&self.height)
-            && positive(&self.width)
+        use crate::ui::window::mtext_dialogs::typed;
+        let positive = |value: Option<f64>| value.is_some_and(|v| v > 0.0);
+        let valid = positive(typed::length(&self.height))
+            && positive(typed::factor(&self.width))
             && self.rotation_input_value().is_some();
         if !valid {
             return Some("MTEXT: enter a valid height, width factor and rotation before saving.");
@@ -84,7 +80,7 @@ impl MTextEditorState {
     pub(in crate::app) fn rect_width_field(&self) -> String {
         self.rect_width_draft
             .clone()
-            .unwrap_or_else(|| super::raw_span::number(self.rect_width))
+            .unwrap_or_else(|| crate::entities::common::format_length(self.rect_width))
     }
 
     /// Characters in the text (a fraction counts its glyphs), not counting
@@ -94,6 +90,99 @@ impl MTextEditorState {
             .iter()
             .filter(|c| !matches!(c, Cell::Break(..)))
             .count()
+    }
+
+    /// The laid-out boxes of what prints: characters other than spaces, and
+    /// stacked text. An empty line's caret slot and a space carry the height
+    /// of their group but show nothing, so they do not size the frame. All
+    /// boxes while nothing prints yet.
+    fn inked_boxes(&self) -> Vec<&crate::entities::text_support::GlyphBox> {
+        let cells = doc_to_cells(&self.doc);
+        let inked: Vec<&crate::entities::text_support::GlyphBox> = self
+            .glyph_boxes
+            .iter()
+            .filter(|b| b.xmax - b.xmin > 1e-6)
+            .filter(|b| match cells.get(b.vis) {
+                Some(Cell::Char(c, _)) => !c.is_whitespace(),
+                Some(Cell::Break(..)) | None => false,
+                Some(_) => true,
+            })
+            .collect();
+        if inked.is_empty() {
+            self.glyph_boxes.iter().collect()
+        } else {
+            inked
+        }
+    }
+
+    /// The editor frame's width: the defined box width, widened to the laid-out
+    /// text when an unbreakable word runs past it. A multileader's label
+    /// without a width is not wrapped: its frame hugs the text, with room for
+    /// the caret.
+    pub(in crate::app) fn frame_width(&self) -> f64 {
+        let (lo, hi) = self
+            .inked_boxes()
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), b| {
+                (lo.min(b.local[0]), hi.max(b.local[2]))
+            });
+        let measured = if hi >= lo { f64::from(hi - lo) } else { 0.0 };
+        if self.hug_text && !self.keep_width {
+            measured + self.text_height() * 0.5
+        } else {
+            self.rect_width.max(measured)
+        }
+    }
+
+    /// The text height the editor frame is sized by: the tallest laid-out
+    /// character (an inline `\H` sizes the text, not the object's height),
+    /// the object's height while nothing is laid out.
+    pub(in crate::app) fn text_height(&self) -> f64 {
+        let tallest = self
+            .inked_boxes()
+            .iter()
+            .filter(|b| b.xmax - b.xmin > 1e-6)
+            .map(|b| f64::from(b.ymax - b.ymin))
+            .filter(|h| h.is_finite())
+            .fold(0.0, f64::max);
+        if tallest > 1e-9 {
+            tallest
+        } else {
+            self.height_value()
+        }
+    }
+
+    /// The editor frame's top and bottom edges in the layout frame (y up from
+    /// the text location): the text that prints with half a text height round
+    /// it, down to the last line (an empty one included), and at least 1.8
+    /// text heights deep so a short text has room to grow.
+    pub(in crate::app) fn frame_extent(&self) -> (f32, f32) {
+        let height = self.text_height() as f32;
+        let padding = height * 0.5;
+        let top = self
+            .inked_boxes()
+            .iter()
+            .map(|b| b.ymax)
+            .fold(0.0_f32, f32::max)
+            + padding;
+        let bottom = self
+            .glyph_boxes
+            .iter()
+            .map(|b| b.ymin)
+            .fold(-height * 1.8, f32::min)
+            - padding;
+        let fixed_height = self
+            .rect_height
+            .trim()
+            .parse::<f32>()
+            .unwrap_or(0.0)
+            .max(0.0);
+        let bottom = if fixed_height > 0.0 {
+            bottom.min(top - fixed_height)
+        } else {
+            bottom
+        };
+        (top, bottom)
     }
 
     /// Which way the box grows from its attachment point: 1 rightwards,
@@ -115,18 +204,13 @@ impl crate::app::OpenCADStudio {
         let Some(ed) = self.mtext_editor.as_mut() else {
             return;
         };
-        match value
-            .trim()
-            .replace(',', ".")
-            .parse::<f64>()
-            .ok()
-            .filter(|w| w.is_finite() && *w > 0.0)
-        {
+        match crate::ui::window::mtext_dialogs::typed::length(&value).filter(|w| *w > 0.0) {
             Some(width) => {
                 ed.record_undo();
                 ed.rect_width = width;
                 ed.keep_width = true;
-                ed.rect_width_draft = (super::raw_span::number(width) != value).then_some(value);
+                ed.rect_width_draft = (crate::entities::common::format_length(width) != value)
+                    .then_some(value);
             }
             None => ed.rect_width_draft = Some(value),
         }
@@ -159,11 +243,7 @@ impl crate::app::OpenCADStudio {
         let Some(ed) = self.mtext_editor.as_mut() else {
             return;
         };
-        match value
-            .trim()
-            .replace(',', ".")
-            .parse::<f64>()
-            .ok()
+        match crate::ui::window::mtext_dialogs::typed::factor(&value)
             .filter(|f| (0.25..=4.0).contains(f))
         {
             Some(factor) => {
@@ -219,8 +299,8 @@ impl crate::app::OpenCADStudio {
     /// stays on the saved entity. Returns whether the draft was saved; when
     /// it was not, the editor and its draft stay as they were, except that
     /// closing an empty new text discards it.
-    pub(super) fn commit_mtext_draft(&mut self, keep_open: bool) -> bool {
-        if self.table_cell_editor.is_some() {
+    pub(in crate::app) fn commit_mtext_draft(&mut self, keep_open: bool) -> bool {
+        if self.table_edit_ui.table_cell_editor.is_some() {
             return self.commit_table_cell_editor();
         }
         let i = self.active_tab;
@@ -231,18 +311,19 @@ impl crate::app::OpenCADStudio {
             self.mtext_commit_error(error);
             return false;
         }
-        if self.command_mtext_input {
+        if self.command_line_ui.command_mtext_input {
             if keep_open {
                 self.rebuild_mtext_preview();
             } else {
-                self.pending_command_editor_text = Some(ed.build_mtext().value);
-                self.command_mtext_input = false;
+                self.pending.pending_command_editor_text = Some(ed.build_mtext().value);
+                self.command_line_ui.command_mtext_input = false;
                 self.close_mtext_editor();
                 self.refresh_properties();
             }
             return true;
         }
         let editing = ed.editing;
+        let joins_run = ed.joins_run;
         let keep_width = ed.keep_width;
         let field_host = ed.field_host.clone();
         // A FIELD host's template is made from its edited text; a value
@@ -251,9 +332,32 @@ impl crate::app::OpenCADStudio {
             self.mtext_commit_error(&super::raw_adapter::EditError::FieldText.to_string());
             return false;
         }
-        let empty = ed.content.text().trim().is_empty();
+        // Empty is what the text shows: formatting codes alone (`{\H0.7x;}`)
+        // leave nothing to see.
+        let empty = super::raw_edit::editor_document(&ed.content.text())
+            .to_plain_text()
+            .trim()
+            .is_empty();
         let mut mt = ed.build_mtext();
         if empty {
+            let emptied_mtext = editing.filter(|h| {
+                matches!(
+                    self.tabs[i].scene.session.document.get_entity(*h),
+                    Some(EntityType::MText(_))
+                )
+            });
+            if let Some(h) = emptied_mtext.filter(|_| !keep_open) {
+                // Save & Close on an emptied MTEXT erases it, one undo step.
+                if self.tabs[i].scene.is_layer_locked(h) {
+                    self.mtext_commit_error(
+                        "MTEXT: the target layer is locked; the draft was not saved.",
+                    );
+                    return false;
+                }
+                self.close_mtext_editor();
+                self.erase_selected_handles(i, &[h]);
+                return true;
+            }
             if editing.is_some() {
                 self.mtext_commit_error(
                     "MTEXT: an existing entity cannot be emptied here; use the drawing's delete command.",
@@ -267,7 +371,7 @@ impl crate::app::OpenCADStudio {
         let annotative = mt.is_annotative
             || editing.is_none()
                 && crate::scene::annotative::text_style_is_annotative(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     &mt.style,
                 );
         mt.is_annotative = annotative;
@@ -278,7 +382,7 @@ impl crate::app::OpenCADStudio {
                 );
                 return false;
             }
-            let (unchanged, annotation_changed) = match self.tabs[i].scene.document.get_entity(h) {
+            let (unchanged, annotation_changed) = match self.tabs[i].scene.session.document.get_entity(h) {
                 Some(EntityType::MText(t)) => (
                     t.value == mt.value
                         && t.height == mt.height
@@ -319,7 +423,7 @@ impl crate::app::OpenCADStudio {
             if !unchanged {
                 let mut pending_fields = None;
                 self.push_undo_snapshot(i, "MTEXT");
-                match self.tabs[i].scene.document.get_entity_mut(h) {
+                match self.tabs[i].scene.session.document.get_entity_mut(h) {
                     Some(EntityType::MText(t)) => {
                         if let Some(host) = &field_host {
                             // The fields' container gets the new template and
@@ -355,19 +459,19 @@ impl crate::app::OpenCADStudio {
                     _ => unreachable!("target checked before the change"),
                 }
                 if let Some((host, value)) = pending_fields {
-                    host.save(&mut self.tabs[i].scene.document, h, &value);
+                    host.save(&mut self.tabs[i].scene.session.document, h, &value);
                 }
                 // The annotation scales change only with the annotative flag.
                 if annotation_changed {
                     crate::scene::annotative::set_entity_annotative(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         h,
                         annotative,
                     );
                     if annotative {
                         if let Some(scale) = self.tabs[i].scene.creation_annotation_scale_handle() {
                             crate::scene::annotative::create_annotation_context(
-                                &mut self.tabs[i].scene.document,
+                                &mut self.tabs[i].scene.session.document,
                                 h,
                                 scale,
                             );
@@ -379,6 +483,12 @@ impl crate::app::OpenCADStudio {
                     .scene
                     .bump_entities(&[(h, crate::scene::ChangeKind::Modified)]);
                 self.tabs[i].dirty = true;
+                if let Some(run) = joins_run {
+                    // Push the change now, so it can join the run of the
+                    // command that made the entity.
+                    self.finish_pending_history(i);
+                    self.tabs[i].history.join_run(run);
+                }
             }
             h
         } else {
@@ -387,7 +497,7 @@ impl crate::app::OpenCADStudio {
                 .unwrap_or_else(|| self.tabs[i].active_layer.clone());
             if self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .layers
                 .get(&layer)
                 .is_some_and(|l| l.is_locked())
@@ -410,22 +520,27 @@ impl crate::app::OpenCADStudio {
             mt.insertion_point = Vector3::new(position.x, position.y, position.z);
             self.push_undo_snapshot(i, "MTEXT");
             let style_name = mt.style.clone();
+            let value = mt.value.clone();
             let Some(h) = self.commit_new_text(plane.place_entity(EntityType::MText(Box::new(mt))))
             else {
                 self.mtext_commit_error("MTEXT: creation failed; the draft was retained.");
                 return false;
             };
+            // Fields inserted while the text was new belong to it now.
+            if let Some(host) = &field_host {
+                host.save(&mut self.tabs[i].scene.session.document, h, &value);
+            }
             if annotative {
                 if let Some(scale) = self.tabs[i].scene.creation_annotation_scale_handle() {
                     crate::scene::annotative::create_annotation_context(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         h,
                         scale,
                     );
                 }
                 // A style that matches orientation to the layout passes it on.
                 crate::scene::annotative::apply_style_orientation(
-                    &mut self.tabs[i].scene.document,
+                    &mut self.tabs[i].scene.session.document,
                     h,
                     &style_name,
                 );
@@ -436,7 +551,7 @@ impl crate::app::OpenCADStudio {
         if keep_open {
             // The editor now edits what was saved: the next Apply compares
             // against it, and undo starts over from it.
-            let original = match self.tabs[i].scene.document.get_entity(handle) {
+            let original = match self.tabs[i].scene.session.document.get_entity(handle) {
                 Some(EntityType::MText(t)) => Some((**t).clone()),
                 _ => None,
             };
@@ -459,11 +574,12 @@ impl crate::app::OpenCADStudio {
             ed.undo.clear();
             ed.redo.clear();
             self.rebuild_mtext_preview();
-            if matches!(self.tabs[i].scene.document.get_entity(handle), Some(EntityType::MText(_))) {
+            if matches!(self.tabs[i].scene.session.document.get_entity(handle), Some(EntityType::MText(_))) {
                 self.tabs[i].scene.set_mtext_editor_hidden(Some(handle));
                 if let Some(ed) = self.mtext_editor.as_mut() {
                     ed.hidden_source_tab = Some(self.tabs[i].id);
                 }
+                self.refresh_selected_grips();
             }
         } else {
             self.close_mtext_editor();
@@ -476,6 +592,7 @@ impl crate::app::OpenCADStudio {
 #[cfg(test)]
 mod tests {
     use crate::app::{Message, OpenCADStudio};
+    use crate::ui::messages::MTextMsg;
     use document::{EntityType, Handle, MText};
     use glam::DVec3;
 
@@ -493,14 +610,14 @@ mod tests {
         mt.height = 2.5;
         let h = app.tabs[1]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::MText(Box::new(mt)))
             .unwrap();
         app.open_mtext_editor(DVec3::ZERO, Some(h), raw, 2.5, None);
         (app, h)
     }
     fn mt_of(app: &OpenCADStudio, h: Handle) -> &MText {
-        let Some(EntityType::MText(mt)) = app.tabs[1].scene.document.get_entity(h) else {
+        let Some(EntityType::MText(mt)) = app.tabs[1].scene.session.document.get_entity(h) else {
             panic!()
         };
         mt
@@ -508,7 +625,7 @@ mod tests {
     fn mtexts(app: &OpenCADStudio) -> usize {
         app.tabs[1]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| matches!(e, EntityType::MText(_)))
             .count()
@@ -532,7 +649,7 @@ mod tests {
         mt.line_spacing_factor = 1.1;
         let h = app.tabs[1]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::MText(Box::new(mt)))
             .unwrap();
         app.open_mtext_editor(DVec3::ZERO, Some(h), "ab", 2.123456789, None);
@@ -544,12 +661,12 @@ mod tests {
         assert!(!app.tabs[1].dirty);
         assert_eq!(mt_of(&app, h), &before);
         // A typed height is saved as typed, and is then the exact one.
-        let _ = app.update(Message::MTextHeight("3".into()));
+        let _ = app.update(Message::MText(MTextMsg::Height("3".into())));
         app.mtext_apply();
         assert_eq!(mt_of(&app, h).height, 3.0);
         assert_eq!(mt_of(&app, h).line_spacing_factor, 1.1);
         // Undo of the typing goes back to the exact opened height.
-        let _ = app.update(Message::MTextHeight("4".into()));
+        let _ = app.update(Message::MText(MTextMsg::Height("4".into())));
         app.mtext_undo();
         assert_eq!(app.mtext_editor.as_ref().unwrap().height_value(), 3.0);
     }
@@ -559,28 +676,29 @@ mod tests {
         let (mut app, h) = with_text("ab");
         let before = mt_of(&app, h).clone();
         app.mtext_type("c");
-        let _ = app.update(Message::MTextHeight("x".into()));
-        let _ = app.update(Message::MTextOk);
+        let _ = app.update(Message::MText(MTextMsg::Height("x".into())));
+        let _ = app.update(Message::MText(MTextMsg::Ok));
         assert!(app.mtext_editor.is_some());
         assert_eq!(mt_of(&app, h), &before);
         assert_eq!(app.mtext_editor.as_ref().unwrap().content.text(), "abc");
         // Corrected, it saves and closes.
-        let _ = app.update(Message::MTextHeight("3".into()));
-        let _ = app.update(Message::MTextOk);
+        let _ = app.update(Message::MText(MTextMsg::Height("3".into())));
+        let _ = app.update(Message::MText(MTextMsg::Ok));
         assert!(app.mtext_editor.is_none());
         assert_eq!(mt_of(&app, h).value, "abc");
         assert_eq!(mt_of(&app, h).height, 3.0);
     }
 
     #[test]
-    fn an_existing_text_is_not_emptied_and_a_new_empty_one_is_dropped() {
+    fn save_and_close_erases_an_emptied_text_and_a_new_empty_one_is_dropped() {
         let (mut app, h) = with_text("ab");
         let ed = app.mtext_editor.as_mut().unwrap();
         ed.sel = Some((0, 2));
         app.mtext_delete();
-        assert!(!app.mtext_commit());
-        assert!(app.mtext_editor.is_some());
-        assert_eq!(mt_of(&app, h).value, "ab");
+        assert!(app.mtext_commit());
+        assert!(app.mtext_editor.is_none());
+        let i = app.active_tab;
+        assert!(app.tabs[i].scene.session.document.get_entity(h).is_none());
         let mut app = self::app();
         app.open_mtext_editor(DVec3::ZERO, None, "", 2.5, None);
         assert!(!app.mtext_commit());
@@ -592,10 +710,10 @@ mod tests {
     fn a_new_text_takes_typing_after_its_height_is_changed() {
         let mut app = app();
         app.open_mtext_editor(DVec3::ZERO, None, "", 2.5, None);
-        let _ = app.update(Message::MTextHeight("5".into()));
-        let _ = app.update(Message::MTextHeight("50".into()));
+        let _ = app.update(Message::MText(MTextMsg::Height("5".into())));
+        let _ = app.update(Message::MText(MTextMsg::Height("50".into())));
         // A click right of an empty text's phantom glyph.
-        let _ = app.update(Message::MTextSelStart(1));
+        let _ = app.update(Message::MText(MTextMsg::SelStart(1)));
         app.mtext_type("a");
         app.mtext_type("b");
         let ed = app.mtext_editor.as_ref().unwrap();
@@ -618,7 +736,7 @@ mod tests {
     #[test]
     fn whole_text_colour_is_the_entity_colour_and_the_text_is_not_rewritten() {
         let (mut app, h) = with_text(r"\pxqc,t4;a{\C1;b}");
-        let _ = app.update(Message::MTextColorChanged(document::types::Color::Index(3)));
+        let _ = app.update(Message::MText(MTextMsg::ColorChanged(document::types::Color::Index(3))));
         assert_eq!(
             app.mtext_editor.as_ref().unwrap().whole_text_color(),
             document::types::Color::Index(3)
@@ -634,8 +752,8 @@ mod tests {
     #[test]
     fn one_undo_brings_back_every_value_of_the_step() {
         let (mut app, h) = with_text("ab");
-        let _ = app.update(Message::MTextRotation("45".into()));
-        let _ = app.update(Message::MTextColorChanged(document::types::Color::Index(3)));
+        let _ = app.update(Message::MText(MTextMsg::Rotation("45".into())));
+        let _ = app.update(Message::MText(MTextMsg::ColorChanged(document::types::Color::Index(3))));
         app.mtext_type("c");
         app.mtext_undo();
         assert_eq!(app.mtext_editor.as_ref().unwrap().content.text(), "ab");
@@ -661,7 +779,7 @@ mod tests {
         let layer = mt_of(&app, h).common.layer.clone();
         app.tabs[1]
             .scene
-            .document
+            .session.document
             .layers
             .get_mut(&layer)
             .unwrap()

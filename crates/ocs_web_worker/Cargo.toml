@@ -2,13 +2,17 @@
 name = "ocs_web_worker"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 publish = false
+
+[lints]
+workspace = true
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "1db213a7babde93b64a4887fd6ba441f0177b00d", features = ["serde"] }
+document = { package = "opencaddocument", git = "https://github.com/HakanSeven12/opencaddocument.git", rev = "fda16b964354c4dd3e06e1f313ada22efc2762e0", features = ["serde"] }
 bincode = "1.3"
 serde = { version = "1", features = ["derive"] }
 console_error_panic_hook = "0.1"
@@ -19,3 +23,6 @@ js-sys = "0.3"
 ocs_save = { path = "../ocs_save" }
 sha2 = "0.11"
 wasm-bindgen = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+ocs_ifc = { path = "../ocs_ifc" }

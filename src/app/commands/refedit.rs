@@ -23,74 +23,13 @@ fn already_checked_out(name: &str) -> String {
 }
 
 impl OpenCADStudio {
-    pub(super) fn dispatch_refedit(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
-        match cmd {
-            "REFEDIT" | "-REFEDIT" => Some(self.start_refedit(i, cmd == "-REFEDIT")),
-            "REFSET" | "REFSET_ADD" | "REFSET_REMOVE" => {
-                if self.tabs[i].refedit_session.is_none() {
-                    self.command_line
-                        .push_error(crate::t!(NOT_CHECKED_OUT).as_ref());
-                    return Some(Task::none());
-                }
-                self.command_line.push_info(
-                    crate::t!(
-                        "Transfer objects between the RefEdit working set and host drawing..."
-                    )
-                    .as_ref(),
-                );
-                // The side toolbar's Add / Remove go straight to the selection.
-                let command = match cmd {
-                    "REFSET_ADD" => RefSetCommand::selecting(true),
-                    "REFSET_REMOVE" => RefSetCommand::selecting(false),
-                    _ => RefSetCommand::new(),
-                };
-                use crate::command::CadCommand;
-                self.command_line.push_info(&command.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(command));
-                Some(Task::none())
-            }
-            "REFCLOSE" => {
-                if self.tabs[i].refedit_session.is_none() {
-                    self.command_line
-                        .push_error(crate::t!(NOT_CHECKED_OUT).as_ref());
-                    return Some(Task::none());
-                }
-                let command = RefCloseCommand::new();
-                use crate::command::CadCommand;
-                self.command_line.push_info(&command.prompt());
-                self.tabs[i].active_cmd = Some(Box::new(command));
-                Some(Task::none())
-            }
-            "REFCLOSE_SAVE" => {
-                self.close_refedit(i, true);
-                Some(Task::none())
-            }
-            "REFCLOSE_DISCARD" => {
-                self.close_refedit(i, false);
-                Some(Task::none())
-            }
-            _ if cmd.starts_with("REFEDIT_PICKED:") => {
-                self.refedit_picked(i, &cmd["REFEDIT_PICKED:".len()..]);
-                Some(Task::none())
-            }
-            _ if cmd.starts_with("REFEDIT_BEGIN:") => {
-                self.begin_refedit(i, &cmd["REFEDIT_BEGIN:".len()..]);
-                Some(Task::none())
-            }
-            _ if cmd.starts_with("REFSET_APPLY:") => {
-                self.apply_refset(i, cmd.ends_with("ADD"));
-                Some(Task::none())
-            }
-            _ => None,
-        }
-    }
 
     /// Block references and xrefs of the current space.
     fn refedit_references(&self, i: usize) -> HashSet<Handle> {
         let space = self.tabs[i].scene.current_layout_block_handle_pub();
         self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| matches!(e, EntityType::Insert(_)) && e.common().owner_handle == space)
             .map(|e| e.common().handle)
@@ -113,7 +52,7 @@ impl OpenCADStudio {
             .collect();
         if let [handle] = selected[..] {
             if references.contains(&handle) {
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 self.refedit_picked(i, &format!("{}:{}", command_line as u8, handle.value()));
                 return Task::none();
             }
@@ -145,8 +84,8 @@ impl OpenCADStudio {
                 ))
             })
             .flatten();
-        self.tabs[i].scene.deselect_all();
-        let chain = nesting_chain(&self.tabs[i].scene.document, top, point);
+        self.tabs[i].scene.session.deselect_all();
+        let chain = nesting_chain(&self.tabs[i].scene.session.document, top, point);
         if chain.is_empty() {
             self.command_line
                 .push_error(crate::t!("Object is not a valid reference").as_ref());
@@ -155,14 +94,14 @@ impl OpenCADStudio {
         if command_line {
             let hits = chain
                 .iter()
-                .map(|level| level_hits(&self.tabs[i].scene.document, level))
+                .map(|level| level_hits(&self.tabs[i].scene.session.document, level))
                 .collect();
             let command = RefEditOptionsCommand::new(
                 top,
                 chain,
                 hits,
-                self.refedit_options.lock,
-                self.refedit_options.unique_names,
+                self.prefs.refedit.lock,
+                self.prefs.refedit.unique_names,
             );
             use crate::command::CadCommand;
             self.command_line.push_info(&command.prompt());
@@ -176,7 +115,7 @@ impl OpenCADStudio {
     /// chosen, the remembered settings.
     fn open_refedit_dialog(&mut self, i: usize, top: Handle, chain: Vec<ChainLevel>) {
         let scene = &self.tabs[i].scene;
-        let document = &scene.document;
+        let document = &scene.session.document;
         let levels = chain
             .iter()
             .map(|level| {
@@ -200,8 +139,8 @@ impl OpenCADStudio {
                 }
             })
             .collect::<Vec<_>>();
-        let options = &self.refedit_options;
-        self.refedit_dialog = Some(RefEditDialogState {
+        let options = &self.prefs.refedit;
+        self.dialogs.refedit_dialog = Some(RefEditDialogState {
             top,
             level: levels.len().saturating_sub(1),
             levels,
@@ -218,7 +157,7 @@ impl OpenCADStudio {
         &mut self,
         message: RefEditDialogMsg,
     ) -> Task<Message> {
-        let Some(state) = self.refedit_dialog.as_mut() else {
+        let Some(state) = self.dialogs.refedit_dialog.as_mut() else {
             return Task::none();
         };
         match message {
@@ -234,12 +173,12 @@ impl OpenCADStudio {
                     .push_info(&crate::tr!("ref-edit", "dialog-help"));
             }
             RefEditDialogMsg::Ok => {
-                let Some(state) = self.refedit_dialog.take() else {
+                let Some(state) = self.dialogs.refedit_dialog.take() else {
                     return Task::none();
                 };
                 self.close_active_modal();
                 let attributes = state.attributes && state.attributes_enabled();
-                self.refedit_options = crate::app::settings::RefEditOptions {
+                self.prefs.refedit = crate::app::settings::RefEditOptions {
                     unique_names: state.unique,
                     attributes: state.attributes,
                     lock: state.lock,
@@ -250,7 +189,7 @@ impl OpenCADStudio {
                     let hits = state
                         .chain
                         .iter()
-                        .map(|level| level_hits(&self.tabs[i].scene.document, level))
+                        .map(|level| level_hits(&self.tabs[i].scene.session.document, level))
                         .collect();
                     let command = RefEditOptionsCommand::nested_pick(
                         state.top,
@@ -304,16 +243,16 @@ impl OpenCADStudio {
         let path = handles(parts.next());
         let attributes = parts.next() == Some("1");
         let nested = handles(parts.next());
-        let lock = parts.next().map_or(self.refedit_options.lock, |v| v == "1");
+        let lock = parts.next().map_or(self.prefs.refedit.lock, |v| v == "1");
         let unique = parts
             .next()
-            .map_or(self.refedit_options.unique_names, |v| v == "1");
+            .map_or(self.prefs.refedit.unique_names, |v| v == "1");
         // Opened from the Reference Edit dialog (REFEDIT, not -REFEDIT).
         let from_dialog = parts.next() == Some("1");
         if self.tabs[i].refedit_session.is_some() || self.reject_locked_edit(i, top) {
             return;
         }
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let mut chain = nesting_chain(document, top, None);
         if chain.is_empty() {
             self.command_line
@@ -379,6 +318,7 @@ impl OpenCADStudio {
             handle_watermark: document.next_handle().max(document.header.handle_seed),
             xref_path,
             lock,
+            hidden_insert: (chain.len() == 1).then(|| chain[0].insert),
             names: RefEditNames::default(),
         };
         let copies: Vec<EntityType> = extracted
@@ -404,7 +344,8 @@ impl OpenCADStudio {
             temp_handles.push(self.tabs[i].scene.add_entity(entity));
         }
         session.temp_handles = temp_handles.clone();
-        self.tabs[i].refedit_session = Some(session);
+        self.tabs[i].scene.set_refedit_hidden(session.hidden_insert);
+        self.tabs[i].refedit_session = Some(Box::new(session));
         self.tabs[i].refedit_closed.clear();
         // Fade everything outside the working set by XFADECTL. (#136)
         self.tabs[i].scene.set_refedit_keep(Some(
@@ -413,8 +354,8 @@ impl OpenCADStudio {
                 .copied()
                 .collect::<rustc_hash::FxHashSet<_>>(),
         ));
-        self.tabs[i].scene.refedit_lock = lock;
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.visibility.refedit_lock = lock;
+        self.tabs[i].scene.session.deselect_all();
         self.tabs[i].dirty = true;
         if from_dialog {
             match nested.len() {
@@ -468,14 +409,14 @@ impl OpenCADStudio {
         }
         let keep: rustc_hash::FxHashSet<Handle> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .map(|e| e.common().handle)
             .filter(|h| session.in_working_set(*h))
             .collect();
         self.tabs[i].refedit_session = Some(session);
         self.tabs[i].scene.set_refedit_keep(Some(keep));
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         self.command_line.push_output(&if add {
             crate::tf!("{} Added to working set", moved).into_owned()
         } else {
@@ -491,6 +432,10 @@ impl OpenCADStudio {
             return;
         };
         self.push_undo_snapshot(i, "REFCLOSE");
+        // The working set is erased below, whatever the lock thinks of it: an
+        // object a command made without joining the kept set must still leave
+        // the host space (#5389).
+        self.tabs[i].scene.session.visibility.refedit_lock = false;
         self.command_line
             .push_output(crate::t!("Regenerating model.").as_ref());
         let space = self.tabs[i].scene.current_layout_block_handle_pub();
@@ -499,7 +444,7 @@ impl OpenCADStudio {
         // REFSET — less what REFSET removed.
         let created: Vec<Handle> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| {
                 let c = e.common();
@@ -525,7 +470,7 @@ impl OpenCADStudio {
                 .filter(|h| !session.added.contains(h))
                 .collect();
             self.tabs[i].scene.erase_entities(&drop);
-            self.finish_refedit_close(i, session);
+            self.finish_refedit_close(i, *session);
             return;
         }
 
@@ -534,10 +479,21 @@ impl OpenCADStudio {
         let added_count = working.iter().filter(|h| !originals.contains(h)).count();
         let removed_count =
             session.extracted.len() - working.iter().filter(|h| originals.contains(h)).count();
-        let edited: Vec<EntityType> = working
+        // Objects drawn in the session, or added with REFSET, keep their
+        // annotation-scale representations in world space; the checked-out
+        // copies share their originals', already in the definition's own
+        // space. The first must come into it with the object, or an
+        // annotative dimension drawn in place draws its scale's copy far
+        // from the block (#5414).
+        // ponytail: a COPY of a checked-out copy carries shared local
+        // representations moved by the copy; clone them at REFEDIT to cover it.
+        let edited: Vec<(EntityType, bool)> = working
             .iter()
-            .filter_map(|h| self.tabs[i].scene.document.get_entity(*h).cloned())
-            .map(|mut entity| {
+            .filter_map(|h| {
+                let entity = self.tabs[i].scene.session.document.get_entity(*h).cloned()?;
+                Some((entity, !originals.contains(h)))
+            })
+            .map(|(mut entity, world_contexts)| {
                 // Back to the reference's own dependent names.
                 rename_symbols(&mut entity, &|kind, name| {
                     session.names.original(kind, name).map(str::to_string)
@@ -546,33 +502,41 @@ impl OpenCADStudio {
                 let mut entity = normalize_entity_for_block(entity);
                 entity.common_mut().handle = Handle::NULL;
                 entity.common_mut().owner_handle = session.br_handle;
-                entity
+                (entity, world_contexts)
             })
             .collect();
         self.tabs[i].scene.erase_entities(&working);
         // The extracted definition objects are replaced; the rest stay.
         for h in &session.extracted {
-            self.tabs[i].scene.document.remove_entity(*h);
+            self.tabs[i].scene.session.document.remove_entity(*h);
         }
         if let Some(br) = self.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get_mut(&session.block_name)
         {
             let extracted: HashSet<Handle> = session.extracted.iter().copied().collect();
             br.entity_handles.retain(|h| !extracted.contains(h));
         }
-        for entity in edited {
-            let _ = self.tabs[i].scene.document.add_entity(entity);
+        let to_local = crate::command::EntityTransform::Affine(session.inverse.clone());
+        for (entity, world_contexts) in edited {
+            let document = &mut self.tabs[i].scene.session.document;
+            if let Ok(handle) = document.add_entity(entity) {
+                if world_contexts {
+                    crate::scene::annotative::transform_annotation_contexts(
+                        document, handle, &to_local,
+                    );
+                }
+            }
         }
         crate::scene::Scene::sync_attribute_flag(
-            &mut self.tabs[i].scene.document,
+            &mut self.tabs[i].scene.session.document,
             &session.block_name,
         );
         let instances = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| {
                 matches!(e, EntityType::Insert(ins)
@@ -630,7 +594,7 @@ impl OpenCADStudio {
         } else {
             crate::tf!("{} redefined.", name).into_owned()
         });
-        self.finish_refedit_close(i, session);
+        self.finish_refedit_close(i, *session);
         // Rebuild hatch/image/mesh caches since block content changed.
         self.tabs[i].scene.rebuild_derived_caches();
     }
@@ -638,9 +602,10 @@ impl OpenCADStudio {
     fn finish_refedit_close(&mut self, i: usize, session: RefEditSession) {
         self.drop_refedit_names(i, &session.names);
         self.tabs[i].refedit_closed.push(session);
-        self.tabs[i].scene.refedit_lock = false;
+        self.tabs[i].scene.session.visibility.refedit_lock = false;
         self.tabs[i].scene.set_refedit_keep(None);
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.set_refedit_hidden(None);
+        self.tabs[i].scene.session.deselect_all();
         self.tabs[i].dirty = true;
     }
 
@@ -653,7 +618,7 @@ impl OpenCADStudio {
     ) -> Result<(), String> {
         let edited: Vec<EntityType> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|entity| entity.common().owner_handle == session.br_handle)
             .cloned()
@@ -683,7 +648,7 @@ impl OpenCADStudio {
         };
         // Dependencies come from the host (where they carry the xref prefix)
         // and go back under their own names.
-        let mut deps = crate::app::ClipboardDeps::capture(&self.tabs[i].scene.document, &edited);
+        let mut deps = crate::app::ClipboardDeps::capture(&self.tabs[i].scene.session.document, &edited);
         {
             use document::TableEntry;
             for layer in &mut deps.layers {
@@ -734,7 +699,7 @@ impl OpenCADStudio {
             None,
             crate::app::command_driver::clipboard::PasteSpace::Model,
         );
-        if self.backup_on_save {
+        if self.prefs.backup_on_save {
             crate::io::write_backup(&path);
         }
         crate::io::save(&source, &path)?;
@@ -745,7 +710,7 @@ impl OpenCADStudio {
             .remove(&session.br_handle.value());
         let xref_session = self.tabs[i].ifccad_session.clone();
         let _ = crate::io::xref::resolve_xrefs_for_keys_in_session(
-            &mut self.tabs[i].scene.document,
+            &mut self.tabs[i].scene.session.document,
             &base_dir,
             &keys,
             xref_session.as_ref(),
@@ -766,25 +731,27 @@ impl OpenCADStudio {
                 if let Some(session) = reopened {
                     let keep: rustc_hash::FxHashSet<Handle> = self.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .entities()
                         .map(|e| e.common().handle)
                         .filter(|h| session.in_working_set(*h))
                         .collect();
-                    self.tabs[i].scene.refedit_lock = session.lock;
-                    self.tabs[i].refedit_session = Some(session);
+                    self.tabs[i].scene.session.visibility.refedit_lock = session.lock;
+                    self.tabs[i].scene.set_refedit_hidden(session.hidden_insert);
+                    self.tabs[i].refedit_session = Some(Box::new(session));
                     self.tabs[i].scene.set_refedit_keep(Some(keep));
                 }
             }
             ("REFCLOSE", false) | ("REFEDIT", true) => {
                 if let Some(session) = self.tabs[i].refedit_session.take() {
                     if undo {
-                        self.tabs[i].refedit_reopen.push(session);
+                        self.tabs[i].refedit_reopen.push(*session);
                     } else {
-                        self.tabs[i].refedit_closed.push(session);
+                        self.tabs[i].refedit_closed.push(*session);
                     }
-                    self.tabs[i].scene.refedit_lock = false;
+                    self.tabs[i].scene.session.visibility.refedit_lock = false;
                     self.tabs[i].scene.set_refedit_keep(None);
+                    self.tabs[i].scene.set_refedit_hidden(None);
                 }
             }
             _ => {}
@@ -802,7 +769,7 @@ impl OpenCADStudio {
         prefix: &str,
         unique: bool,
     ) -> (Vec<EntityType>, RefEditNames) {
-        let document = &mut self.tabs[i].scene.document;
+        let document = &mut self.tabs[i].scene.session.document;
         let deps = crate::app::ClipboardDeps::capture(document, &copies);
         let strip = |name: &str| -> Option<String> {
             (name.len() > prefix.len()
@@ -954,7 +921,7 @@ impl OpenCADStudio {
     fn drop_refedit_names(&mut self, i: usize, names: &RefEditNames) {
         for (kind, name) in names.created.iter().rev() {
             let scene = &mut self.tabs[i].scene;
-            let in_use = scene.document.entities().any(|entity| {
+            let in_use = scene.session.document.entities().any(|entity| {
                 let common = entity.common();
                 match kind {
                     SymbolKind::Layer => common.layer.eq_ignore_ascii_case(name),
@@ -977,7 +944,7 @@ impl OpenCADStudio {
             let in_use = in_use
                 || (*kind == SymbolKind::Linetype
                     && scene
-                        .document
+                        .session.document
                         .layers
                         .iter()
                         .any(|layer| layer.line_type.eq_ignore_ascii_case(name)));
@@ -986,13 +953,13 @@ impl OpenCADStudio {
             }
             match kind {
                 SymbolKind::Layer => {
-                    scene.document.layers.remove(name);
+                    scene.session.document.layers.remove(name);
                 }
                 SymbolKind::Linetype => {
-                    scene.document.line_types.remove(name);
+                    scene.session.document.line_types.remove(name);
                 }
                 SymbolKind::TextStyle => {
-                    scene.document.text_styles.remove(name);
+                    scene.session.document.text_styles.remove(name);
                 }
                 SymbolKind::Block => {
                     let _ = crate::scene::block_service::erase(scene, name);
@@ -1001,3 +968,118 @@ impl OpenCADStudio {
         }
     }
 }
+
+fn start_refedit_picked_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    app.refedit_picked(i, &cmd["REFEDIT_PICKED:".len()..]);
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "REFEDIT_PICKED:",
+    start: start_refedit_picked_args,
+});
+
+fn start_refedit_begin_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    app.begin_refedit(i, &cmd["REFEDIT_BEGIN:".len()..]);
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "REFEDIT_BEGIN:",
+    start: start_refedit_begin_args,
+});
+
+fn start_refset_apply_args(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    app.apply_refset(i, cmd.ends_with("ADD"));
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandPrefix {
+    prefix: "REFSET_APPLY:",
+    start: start_refset_apply_args,
+});
+
+fn start_refclose(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    if app.tabs[i].refedit_session.is_none() {
+        app.command_line
+            .push_error(crate::t!(NOT_CHECKED_OUT).as_ref());
+        return Some(Task::none());
+    }
+    let command = RefCloseCommand::new();
+    use crate::command::CadCommand;
+    app.command_line.push_info(&command.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(command));
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REFCLOSE"],
+    start_refclose
+));
+
+fn start_refclose_save(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.close_refedit(i, true);
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["REFCLOSE_SAVE"],
+    start_refclose_save
+));
+
+fn start_refclose_discard(app: &mut OpenCADStudio, _command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.close_refedit(i, false);
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["REFCLOSE_DISCARD"],
+    start_refclose_discard
+));
+
+fn start_refset(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    if app.tabs[i].refedit_session.is_none() {
+        app.command_line
+            .push_error(crate::t!(NOT_CHECKED_OUT).as_ref());
+        return Some(Task::none());
+    }
+    app.command_line.push_info(
+        crate::t!(
+            "Transfer objects between the RefEdit working set and host drawing..."
+        )
+        .as_ref(),
+    );
+    // The side toolbar's Add / Remove go straight to the selection.
+    let command = match cmd {
+        "REFSET_ADD" => RefSetCommand::selecting(true),
+        "REFSET_REMOVE" => RefSetCommand::selecting(false),
+        _ => RefSetCommand::new(),
+    };
+    use crate::command::CadCommand;
+    app.command_line.push_info(&command.prompt());
+    app.tabs[i].active_cmd = Some(Box::new(command));
+    Some(Task::none())
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REFSET"],
+    start_refset
+));
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &["REFSET_ADD", "REFSET_REMOVE"],
+    start_refset
+));
+
+fn start_refedit_2(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    let cmd = command_text;
+    Some(app.start_refedit(i, cmd == "-REFEDIT"))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["REFEDIT", "-REFEDIT"],
+    start_refedit_2
+));

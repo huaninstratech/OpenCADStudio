@@ -13,7 +13,7 @@ pub(super) struct DependencyCache {
 
 impl OpenCADStudio {
     fn dynamic_grip_summary(&self, handle: Handle, id: usize) -> Option<String> {
-        if !self.block_editor_preferences.grip_tips {
+        if !self.prefs.block_editor.grip_tips {
             return None;
         }
         if id == super::visibility::VIS_GRIP_ID {
@@ -41,6 +41,16 @@ impl OpenCADStudio {
                 None => crate::tr!("block-grip", "table-label"),
             });
         }
+        if id == super::visibility::LOOKUP_GRIP_ID {
+            // The property's own name, and the value it holds now.
+            let tab = self.active_tab;
+            self.tabs[tab].lookup_grip.as_ref().filter(|grip| grip.insert_handle == handle)?;
+            let (label, options, current) = self.lookup_choice(tab, handle)?;
+            return Some(match current.and_then(|row| options.get(row)) {
+                Some(value) => format!("{label}: {value}"),
+                None => label,
+            });
+        }
         if let Some(alignment) = self.tabs[self.active_tab]
             .scene
             .alignment_grips(handle)
@@ -66,7 +76,7 @@ impl OpenCADStudio {
                     .block_test
                     .as_ref()
                     .filter(|test| test.insert == handle)
-                    .map_or(&self.tabs[self.active_tab].scene.document, |test| {
+                    .map_or(&self.tabs[self.active_tab].scene.session.document, |test| {
                         test.baseline.as_ref()
                     });
                 crate::scene::block_parameter_properties::flip_state_label(
@@ -103,9 +113,9 @@ impl OpenCADStudio {
             let p = actions::all_parameters(&test.baseline, test.definition)
                 .into_iter()
                 .find(|p| p.id == node)?;
-            let value = actions::instance::test_value(&tab.scene.document, handle, &p).ok()?;
+            let value = actions::instance::test_value(&tab.scene.session.document, handle, &p).ok()?;
             let p =
-                actions::instance::grip_parameter(&tab.scene.document, handle, &p, true).ok()?;
+                actions::instance::grip_parameter(&tab.scene.session.document, handle, &p, true).ok()?;
             if !crate::scene::block_grips::runtime::action_grips(
                 &test.baseline,
                 test.definition,
@@ -119,15 +129,15 @@ impl OpenCADStudio {
             }
             Some((p, value))
         } else {
-            let definition = actions::instance::definition(&tab.scene.document, handle)?;
-            let p = actions::all_parameters(&tab.scene.document, definition)
+            let definition = actions::instance::definition(&tab.scene.session.document, handle)?;
+            let p = actions::all_parameters(&tab.scene.session.document, definition)
                 .into_iter()
                 .find(|p| p.id == node)?;
-            let value = actions::instance::value(&tab.scene.document, handle, &p).ok()?;
+            let value = actions::instance::value(&tab.scene.session.document, handle, &p).ok()?;
             let p =
-                actions::instance::grip_parameter(&tab.scene.document, handle, &p, false).ok()?;
+                actions::instance::grip_parameter(&tab.scene.session.document, handle, &p, false).ok()?;
             if !crate::scene::block_grips::runtime::action_grips(
-                &tab.scene.document,
+                &tab.scene.session.document,
                 definition,
                 &p,
                 value,
@@ -151,8 +161,8 @@ impl OpenCADStudio {
         let camera = edit_frame
             .as_ref()
             .map(|(camera, _)| camera.clone())
-            .unwrap_or_else(|| tab.scene.camera.borrow().clone());
-        let paper = tab.scene.current_layout != "Model" && edit_frame.is_none();
+            .unwrap_or_else(|| tab.scene.view_state.camera.borrow().clone());
+        let paper = tab.scene.session.current_layout != "Model" && edit_frame.is_none();
         let clip = edit_frame
             .as_ref()
             .map(|(_, rect)| *rect)
@@ -186,15 +196,15 @@ impl OpenCADStudio {
             };
             (p.x.is_finite() && p.y.is_finite()).then_some(Point::new(clip.x + p.x, clip.y + p.y))
         };
-        if self.block_editor_preferences.dependency_highlight {
+        if self.prefs.block_editor.dependency_highlight {
             if let Some((session, selected)) =
                 tab.active_block_edit_session().zip(tab.selected_authoring)
             {
-                let key = (tab.id, tab.scene.geometry_epoch, selected);
-                let mut cache = self.block_dependency_cache.borrow_mut();
+                let key = (tab.id, tab.scene.epochs.geometry_epoch, selected);
+                let mut cache = self.block_dialogs.block_dependency_cache.borrow_mut();
                 if cache.as_ref().is_none_or(|entry| entry.key != key) {
                     let handles =
-                        feedback::dependencies(&tab.scene.document, session.br_handle, selected);
+                        feedback::dependencies(&tab.scene.session.document, session.br_handle, selected);
                     let mut segments = vec![];
                     for wire in tab.scene.wire_models_for(&handles) {
                         let mut previous = None;
@@ -229,11 +239,11 @@ impl OpenCADStudio {
                 }
             }
         }
-        if self.block_editor_preferences.value_markers {
+        if self.prefs.block_editor.value_markers {
             // Markers describe the hovered/active parameter; they never enter
             // the grip collection or the drawing's snapping candidates.
             let hovered = self
-                .grip_hover
+                .grip_edit.grip_hover
                 .as_ref()
                 .map(|hover| (hover.handle, hover.grip_id));
             let hot = tab
@@ -244,7 +254,7 @@ impl OpenCADStudio {
             let active = tab
                 .active_cmd
                 .as_ref()
-                .and_then(|command| command.block_parameter_target())
+                .and_then(|command| command.block_parameter_test().and_then(|c| c.block_parameter_target()))
                 .and_then(|(insert, parameter)| {
                     let handle =
                         insert.or_else(|| tab.block_test.as_ref().map(|test| test.insert))?;
@@ -253,20 +263,20 @@ impl OpenCADStudio {
                             (&test.baseline, test.definition)
                         } else {
                             (
-                                &tab.scene.document,
-                                actions::instance::definition(&tab.scene.document, handle)?,
+                                &tab.scene.session.document,
+                                actions::instance::definition(&tab.scene.session.document, handle)?,
                             )
                         };
                     let p = actions::all_parameters(source, definition)
                         .into_iter()
                         .find(|p| p.handle == parameter)?;
                     let value = if tab.block_test.is_some() {
-                        actions::instance::test_value(&tab.scene.document, handle, &p).ok()?
+                        actions::instance::test_value(&tab.scene.session.document, handle, &p).ok()?
                     } else {
-                        actions::instance::value(&tab.scene.document, handle, &p).ok()?
+                        actions::instance::value(&tab.scene.session.document, handle, &p).ok()?
                     };
                     let p = actions::instance::grip_parameter(
-                        &tab.scene.document,
+                        &tab.scene.session.document,
                         handle,
                         &p,
                         tab.block_test.is_some(),
@@ -275,7 +285,7 @@ impl OpenCADStudio {
                     let active_id = tab
                         .active_cmd
                         .as_ref()
-                        .and_then(|command| command.block_parameter_grip_id());
+                        .and_then(|command| command.block_parameter_test().and_then(|c| c.block_parameter_grip_id()));
                     let grip = crate::scene::block_grips::runtime::action_grips(
                         source, definition, &p, value,
                     )
@@ -286,21 +296,21 @@ impl OpenCADStudio {
             if let Some((handle, id)) = active.or(hot).or(hovered) {
                 if let Some((parameter, value)) = self.dynamic_grip_value(handle, id) {
                     if let Some(EntityType::Insert(reference)) =
-                        tab.scene.document.get_entity(handle)
+                        tab.scene.session.document.get_entity(handle)
                     {
                         let source = tab
                             .block_test
                             .as_ref()
-                            .map_or(&tab.scene.document, |test| &test.baseline);
+                            .map_or(&tab.scene.session.document, |test| &test.baseline);
                         let transform = crate::scene::render_graph::insert_transform(
-                            &tab.scene.document,
+                            &tab.scene.session.document,
                             reference,
                         );
                         let definition = tab
                             .block_test
                             .as_ref()
                             .map(|test| test.definition)
-                            .or_else(|| actions::instance::definition(&tab.scene.document, handle));
+                            .or_else(|| actions::instance::definition(&tab.scene.session.document, handle));
                         result.markers = definition
                             .map(|definition| {
                                 crate::scene::block_grips::runtime::markers(
@@ -345,7 +355,7 @@ mod tests {
         );
         let insert = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(Insert::new("FEEDBACK", Vector3::ZERO)))
             .unwrap();
         let _ = app.dispatch_command(&format!("BEDIT_BEGIN:{}", insert.value()));
@@ -353,14 +363,14 @@ mod tests {
         let definition = app.tabs[i].active_block_edit_session().unwrap().br_handle;
         let target = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("FEEDBACK")
             .unwrap()
             .entity_handles[0];
-        let parameter = actions::all_parameters(&app.tabs[i].scene.document, definition)[0].handle;
+        let parameter = actions::all_parameters(&app.tabs[i].scene.session.document, definition)[0].handle;
         let action = actions::create(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             definition,
             actions::Kind::Move,
             parameter,
@@ -369,7 +379,7 @@ mod tests {
         )
         .unwrap();
         let Some(ObjectType::DynamicBlock(object)) =
-            app.tabs[i].scene.document.objects.get_mut(&parameter)
+            app.tabs[i].scene.session.document.objects.get_mut(&parameter)
         else {
             panic!()
         };
@@ -390,11 +400,11 @@ mod tests {
             height: 600.0,
         };
         app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
-        let before = app.tabs[i].scene.document.clone();
+        let before = app.tabs[i].scene.session.document.clone();
         let depth = app.tabs[i].history.undo_stack.len();
         assert!(!app.block_feedback(clip).dependencies.is_empty());
         let cached = app
-            .block_dependency_cache
+            .block_dialogs.block_dependency_cache
             .borrow()
             .as_ref()
             .unwrap()
@@ -403,7 +413,7 @@ mod tests {
         assert!(!app.block_feedback(clip).dependencies.is_empty());
         assert!(Arc::ptr_eq(
             &cached,
-            &app.block_dependency_cache
+            &app.block_dialogs.block_dependency_cache
                 .borrow()
                 .as_ref()
                 .unwrap()
@@ -413,11 +423,11 @@ mod tests {
         assert!(!app.block_feedback(clip).dependencies.is_empty());
         let _ = app.dispatch_command("BDEPENDENCYHIGHLIGHT 0");
         assert!(app.block_feedback(clip).dependencies.is_empty());
-        assert_eq!(app.tabs[i].scene.document, before);
+        assert_eq!(app.tabs[i].scene.session.document, before);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
         let _ = app.dispatch_command("BSAVE");
         let _ = app.dispatch_command("BCLOSE");
-        let Some(EntityType::Insert(reference)) = app.tabs[i].scene.document.get_entity_mut(insert)
+        let Some(EntityType::Insert(reference)) = app.tabs[i].scene.session.document.get_entity_mut(insert)
         else {
             panic!()
         };
@@ -429,7 +439,7 @@ mod tests {
         app.tabs[i].scene.select_entity(insert, true);
         app.tabs[i].selected_handle = Some(insert);
         let grip_id = crate::scene::block_grips::runtime::id(
-            actions::all_parameters(&app.tabs[i].scene.document, definition)
+            actions::all_parameters(&app.tabs[i].scene.session.document, definition)
                 .into_iter()
                 .find(|p| p.handle == parameter)
                 .unwrap()
@@ -437,17 +447,17 @@ mod tests {
             1,
         )
         .unwrap();
-        app.grip_hover = Some(super::super::GripHover {
+        app.grip_edit.grip_hover = Some(super::super::GripHover {
             document: app.tabs[i].id,
             handle: insert,
             grip_id: grip_id,
             screen: Point::ORIGIN,
             started: iced::time::Instant::now(),
         });
-        let before = app.tabs[i].scene.document.clone();
+        let before = app.tabs[i].scene.session.document.clone();
         let markers = app.block_feedback(clip).markers;
         assert_eq!(markers.len(), 3);
-        let camera = app.tabs[i].scene.camera.borrow();
+        let camera = app.tabs[i].scene.view_state.camera.borrow();
         for (marker, distance) in markers.iter().zip([5.0, 10.0, 15.0]) {
             let expected = camera
                 .project(DVec3::new(20.0, 30.0 + 2.0 * distance, 0.0), clip)
@@ -464,9 +474,9 @@ mod tests {
         assert!(app.dynamic_grip_tip(insert, grip_id).is_none());
         let _ = app.dispatch_command("BTMARKDISPLAY 0");
         assert!(app.block_feedback(clip).markers.is_empty());
-        assert_eq!(app.tabs[i].scene.document, before);
+        assert_eq!(app.tabs[i].scene.session.document, before);
         let _ = app.dispatch_command("BTMARKDISPLAY 1");
-        app.grip_hover = None;
+        app.grip_edit.grip_hover = None;
         app.tabs[i].active_cmd = Some(Box::new(
             crate::modules::block_editor::action::TestParameterCommand {
                 grip_input: None,
@@ -475,6 +485,7 @@ mod tests {
                 document: app.tabs[i].id,
                 definition,
                 parameter,
+                rotation: false,
             },
         ));
         assert_eq!(app.block_feedback(clip).markers.len(), 3);

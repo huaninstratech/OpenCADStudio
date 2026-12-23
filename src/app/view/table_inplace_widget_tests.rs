@@ -110,7 +110,7 @@ fn table_pick_releases_command_input_and_routes_real_keys_into_the_cell() {
     )));
     focus(&app, &mut renderer, &mut cache, task);
     assert_eq!(
-        app.table_cell_editor.as_ref().map(|c| c.handle),
+        app.table_edit_ui.table_cell_editor.as_ref().map(|c| c.handle),
         Some(handle)
     );
     key(
@@ -166,5 +166,5 @@ fn table_pick_releases_command_input_and_routes_real_keys_into_the_cell() {
         None,
         accel,
     );
-    assert!(app.field_dialog.is_some());
+    assert!(app.field_dialogs.field_dialog.is_some());
 }

@@ -11,6 +11,11 @@ use crate::scene::hyperlink::{self, Link};
 use crate::ui::window::hyperlink_dialog::{HyperlinkMsg, HyperlinkOptions};
 use document::Handle;
 use iced::Task;
+use crate::ui::messages::ClipboardMsg;
+
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["HYPERLINKBASE"]));
 
 /// The layer -HYPERLINK Area draws its rectangle on (red).
 const AREA_LAYER: &str = "URLLAYER";
@@ -21,63 +26,51 @@ fn parse_handles(text: &str) -> Vec<Handle> {
         .collect()
 }
 
-/// HYPERLINKOPTIONS: show the hyperlink cursor, tooltip and shortcut menu.
-static OPTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-pub(crate) fn hyperlink_options() -> bool {
-    OPTIONS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub(crate) fn set_hyperlink_options(on: bool) {
-    OPTIONS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
 impl OpenCADStudio {
     pub(super) fn dispatch_hyperlink(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
         let (verb, rest) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
         let rest = rest.trim();
         match verb.trim_start_matches('.').to_ascii_uppercase().as_str() {
-            "HYPERLINK" if rest.is_empty() => {
-                let preselected = self.tabs[i].scene.selected_handles_in_order();
-                if !preselected.is_empty() {
-                    self.open_hyperlink_dialog(i, preselected);
-                    return Some(Task::none());
-                }
-                Some(self.start_hyperlink_command(i, Box::new(HyperlinkSelectCommand)))
-            }
-            // HYPERLINK <url>: the address of the selected objects' links;
-            // their text and named location stay.
             "HYPERLINK" => {
-                let handles: Vec<Handle> = self.tabs[i]
-                    .scene
-                    .selected_handles_in_order()
-                    .into_iter()
-                    .filter(|handle| !self.tabs[i].scene.is_layer_locked(*handle))
-                    .collect();
-                if handles.is_empty() {
+                if rest.is_empty() {
+                    let preselected = self.tabs[i].scene.selected_handles_in_order();
+                    if !preselected.is_empty() {
+                        self.open_hyperlink_dialog(i, preselected);
+                        return Some(Task::none());
+                    }
+                    Some(self.start_hyperlink_command(i, Box::new(HyperlinkSelectCommand)))
+                } else {
+                    let handles: Vec<Handle> = self.tabs[i]
+                        .scene
+                        .selected_handles_in_order()
+                        .into_iter()
+                        .filter(|handle| !self.tabs[i].scene.is_layer_locked(*handle))
+                        .collect();
+                    if handles.is_empty() {
+                        self.command_line
+                            .push_error(crate::t!("HYPERLINK: select objects first.").as_ref());
+                        return Some(Task::none());
+                    }
+                    let url = rest.to_string();
+                    self.apply_property_op(i, "HYPERLINK", &handles, |app, handle| {
+                        hyperlink::set_url(&mut app.tabs[i].scene.session.document, handle, &url);
+                    });
+                    let n = handles.len();
                     self.command_line
-                        .push_error(crate::t!("HYPERLINK: select objects first.").as_ref());
-                    return Some(Task::none());
+                        .push_output(crate::tf!("HYPERLINK: attached to {n} object(s).").as_ref());
+                    Some(Task::none())
                 }
-                let url = rest.to_string();
-                self.apply_property_op(i, "HYPERLINK", &handles, |app, handle| {
-                    hyperlink::set_url(&mut app.tabs[i].scene.document, handle, &url);
-                });
-                let n = handles.len();
-                self.command_line
-                    .push_output(crate::tf!("HYPERLINK: attached to {n} object(s).").as_ref());
-                Some(Task::none())
             }
             // PASTEASHYPERLINK: the system clipboard's text becomes the
             // hyperlink of the selected objects, once it has been read
-            // (Message::PasteAsHyperlink).
+            // (|v0| Message::Clipboard(ClipboardMsg::PasteAsHyperlink(v0))).
             "PASTEASHYPERLINK" => {
                 #[cfg(target_arch = "wasm32")]
                 let read =
-                    Task::perform(crate::sys::read_clipboard_text(), Message::PasteAsHyperlink);
+                    Task::perform(crate::sys::read_clipboard_text(), |v0| Message::Clipboard(ClipboardMsg::PasteAsHyperlink(v0)));
                 #[cfg(not(target_arch = "wasm32"))]
                 let read = iced::clipboard::read_text().map(|result| {
-                    Message::PasteAsHyperlink(result.ok().map(|text| (*text).clone()))
+                    Message::Clipboard(ClipboardMsg::PasteAsHyperlink(result.ok().map(|text| (*text).clone())))
                 });
                 Some(read)
             }
@@ -91,7 +84,7 @@ impl OpenCADStudio {
             }
             "_HYPERLINKDIALOG" => {
                 let handles = parse_handles(rest);
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 self.open_hyperlink_dialog(i, handles);
                 Some(Task::none())
             }
@@ -105,13 +98,13 @@ impl OpenCADStudio {
                     .filter_map(|handle| {
                         let link = self.tabs[i]
                             .scene
-                            .document
+                            .session.document
                             .get_entity(handle)
                             .and_then(Link::of)?;
                         Some((handle, link))
                     })
                     .collect();
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 // Objects without hyperlinks end the command without a word.
                 if entries.is_empty() {
                     return Some(Task::none());
@@ -130,7 +123,7 @@ impl OpenCADStudio {
             "_HYPERLINKREMOVE" => {
                 let handles = parse_handles(rest);
                 self.apply_property_op(i, "-HYPERLINK", &handles, |app, handle| {
-                    hyperlink::set(&mut app.tabs[i].scene.document, handle, None);
+                    hyperlink::set(&mut app.tabs[i].scene.session.document, handle, None);
                 });
                 let message = if handles.len() == 1 {
                     crate::tr!("hyperlink-cmd", "deleted-one")
@@ -146,10 +139,10 @@ impl OpenCADStudio {
             }
             "HYPERLINKOPTIONS" if rest.is_empty() => Some(self.start_hyperlink_command(
                 i,
-                Box::new(HyperlinkOptionsCommand::new(hyperlink_options())),
+                Box::new(HyperlinkOptionsCommand::new(self.prefs.hyperlink_options)),
             )),
             "HYPERLINKOPTIONS" | "_HYPERLINKOPTIONSSET" => {
-                let mut command = HyperlinkOptionsCommand::new(hyperlink_options());
+                let mut command = HyperlinkOptionsCommand::new(self.prefs.hyperlink_options);
                 let value = if verb.eq_ignore_ascii_case("_HYPERLINKOPTIONSSET") {
                     Some(rest == "1")
                 } else {
@@ -160,8 +153,8 @@ impl OpenCADStudio {
                 };
                 match value {
                     Some(on) => {
-                        if on != hyperlink_options() {
-                            set_hyperlink_options(on);
+                        if on != self.prefs.hyperlink_options {
+                            self.prefs.hyperlink_options = on;
                             self.save_config();
                         }
                     }
@@ -173,13 +166,13 @@ impl OpenCADStudio {
                 Some(Task::none())
             }
             "HYPERLINKBASE" => {
-                let current = self.tabs[i].scene.document.header.hyperlink_base.clone();
+                let current = self.tabs[i].scene.session.document.header.hyperlink_base.clone();
                 if rest.is_empty() {
                     self.command_line.push_output(&format!(
                         "{} <\"{current}\">:",
                         crate::tr!("hyperlink-cmd", "base-prompt")
                     ));
-                    self.pending_setvar = Some("HYPERLINKBASE".into());
+                    self.pending.pending_setvar = Some("HYPERLINKBASE".into());
                     return Some(Task::none());
                 }
                 let value = if rest == "." {
@@ -189,7 +182,7 @@ impl OpenCADStudio {
                 };
                 if value != current {
                     self.push_undo_snapshot(i, "HYPERLINKBASE");
-                    let document = &mut self.tabs[i].scene.document;
+                    let document = &mut self.tabs[i].scene.session.document;
                     document.header.hyperlink_base = value.clone();
                     document.summary_info.hyperlink_base = value;
                     self.tabs[i].dirty = true;
@@ -249,7 +242,7 @@ impl OpenCADStudio {
             return;
         }
         self.apply_property_op(i, "PASTEASHYPERLINK", &handles, |app, handle| {
-            hyperlink::set_url(&mut app.tabs[i].scene.document, handle, url);
+            hyperlink::set_url(&mut app.tabs[i].scene.session.document, handle, url);
         });
         let n = handles.len();
         self.command_line
@@ -259,7 +252,7 @@ impl OpenCADStudio {
     /// The folder a relative address resolves against: HYPERLINKBASE, else
     /// the drawing's own folder (none while it is unsaved).
     fn hyperlink_base(&self, i: usize) -> String {
-        let base = self.tabs[i].scene.document.header.hyperlink_base.trim();
+        let base = self.tabs[i].scene.session.document.header.hyperlink_base.trim();
         if !base.is_empty() {
             return base.to_string();
         }
@@ -276,7 +269,7 @@ impl OpenCADStudio {
     fn hyperlink_views(&self, i: usize) -> Vec<String> {
         let scene = &self.tabs[i].scene;
         let mut views = scene.layout_names();
-        views.extend(scene.document.views.iter().map(|view| view.name.clone()));
+        views.extend(scene.session.document.views.iter().map(|view| view.name.clone()));
         views
     }
 
@@ -286,7 +279,7 @@ impl OpenCADStudio {
         if handles.is_empty() {
             return;
         }
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let links: Vec<Option<Link>> = handles
             .iter()
             .map(|handle| document.get_entity(*handle).and_then(Link::of))
@@ -300,17 +293,17 @@ impl OpenCADStudio {
         };
         let view_target = link.url.is_empty() && !link.location.is_empty();
         let base = self.hyperlink_base(i);
-        self.hyperlink_editor_block = None;
-        self.hyperlink_editor_handles = handles;
-        self.hyperlink_editor_url = if view_target {
+        self.hyperlink_dialog.hyperlink_editor_block = None;
+        self.hyperlink_dialog.hyperlink_editor_handles = handles;
+        self.hyperlink_dialog.hyperlink_editor_url = if view_target {
             String::new()
         } else {
             link.address()
         };
-        self.hyperlink_editor_description = link.text.clone();
-        self.hyperlink_editor_mixed = mixed;
-        self.hyperlink_editor_dirty = false;
-        self.hyperlink_options = HyperlinkOptions {
+        self.hyperlink_dialog.hyperlink_editor_description = link.text.clone();
+        self.hyperlink_dialog.hyperlink_editor_mixed = mixed;
+        self.hyperlink_dialog.hyperlink_editor_dirty = false;
+        self.hyperlink_dialog.hyperlink_options = HyperlinkOptions {
             view_target,
             view: if view_target {
                 link.location.clone()
@@ -330,7 +323,7 @@ impl OpenCADStudio {
                 link.flags & hyperlink::CONVERT_TO_DWF != 0
             },
             edit: with_links > 0,
-            selected: self.hyperlink_editor_handles.len(),
+            selected: self.hyperlink_dialog.hyperlink_editor_handles.len(),
             with_links,
             address_only: false,
         };
@@ -339,8 +332,8 @@ impl OpenCADStudio {
 
     /// The link the window describes, for the target objects.
     pub(in crate::app) fn hyperlink_from_dialog(&self) -> Link {
-        let options = &self.hyperlink_options;
-        let text = self.hyperlink_editor_description.trim().to_string();
+        let options = &self.hyperlink_dialog.hyperlink_options;
+        let text = self.hyperlink_dialog.hyperlink_editor_description.trim().to_string();
         if options.view_target {
             return Link {
                 url: String::new(),
@@ -349,7 +342,7 @@ impl OpenCADStudio {
                 flags: 0,
             };
         }
-        let (mut url, location) = Link::split_address(&self.hyperlink_editor_url);
+        let (mut url, location) = Link::split_address(&self.hyperlink_dialog.hyperlink_editor_url);
         if options.relative && options.relative_enabled {
             url = relative_address(&url, &options.base);
         }
@@ -369,8 +362,98 @@ impl OpenCADStudio {
         &mut self,
         message: HyperlinkMsg,
     ) -> Task<Message> {
-        let options = &mut self.hyperlink_options;
+        let options = &mut self.hyperlink_dialog.hyperlink_options;
         match message {
+            HyperlinkMsg::UrlChanged(value) => {
+                return {
+                    self.hyperlink_dialog.hyperlink_editor_url = value;
+                    self.hyperlink_dialog.hyperlink_editor_dirty = true;
+                    Task::none()
+                };
+            }
+            HyperlinkMsg::DescriptionChanged(value) => {
+                return {
+                    self.hyperlink_dialog.hyperlink_editor_description = value;
+                    self.hyperlink_dialog.hyperlink_editor_dirty = true;
+                    Task::none()
+                };
+            }
+            HyperlinkMsg::Apply => {
+                return {
+                    if !self.hyperlink_dialog.hyperlink_editor_dirty {
+                        self.close_active_modal();
+                        return Task::none();
+                    }
+                    let url = self.hyperlink_dialog.hyperlink_editor_url.trim().to_owned();
+                    if self.hyperlink_dialog.hyperlink_editor_mixed
+                        && url.is_empty()
+                        && !self.hyperlink_dialog.hyperlink_options.view_target
+                    {
+                        self.command_line.push_info(
+                            crate::t!("Enter a URL, or use Remove to clear all hyperlinks.").as_ref(),
+                        );
+                        return Task::none();
+                    }
+                    let description = self.hyperlink_dialog.hyperlink_editor_description.trim().to_owned();
+                    if self.hyperlink_dialog.hyperlink_editor_block.is_some() {
+                        return self.apply_block_property_hyperlink(&url, &description);
+                    }
+                    if let Some(block_def) = self.block_dialogs.block_definition.as_mut() {
+                        block_def.hyperlink_url = url;
+                        block_def.hyperlink_desc = description;
+                        self.active_modal = Some(crate::app::ModalKind::BlockDefinition);
+                        return Task::none();
+                    }
+                    let link = self.hyperlink_from_dialog();
+                    let i = self.active_tab;
+                    let handles = self.hyperlink_dialog.hyperlink_editor_handles.clone();
+                    self.apply_property_op(i, "HYPERLINK", &handles, |app, handle| {
+                        let document = &mut app.tabs[i].scene.session.document;
+                        if link.is_empty() {
+                            crate::scene::hyperlink::set(document, handle, None);
+                        } else {
+                            crate::scene::hyperlink::set(document, handle, Some(&link));
+                        }
+                    });
+                    self.close_active_modal();
+                    Task::none()
+                };
+            }
+            HyperlinkMsg::Remove => {
+                return {
+                    if self.hyperlink_dialog.hyperlink_editor_block.is_some() {
+                        return self.apply_block_property_hyperlink("", "");
+                    }
+                    if let Some(block_def) = self.block_dialogs.block_definition.as_mut() {
+                        block_def.hyperlink_url.clear();
+                        block_def.hyperlink_desc.clear();
+                        self.active_modal = Some(crate::app::ModalKind::BlockDefinition);
+                        return Task::none();
+                    }
+                    let i = self.active_tab;
+                    let handles = self.hyperlink_dialog.hyperlink_editor_handles.clone();
+                    self.apply_property_op(i, "HYPERLINK", &handles, |app, handle| {
+                        crate::scene::view::dispatch::set_entity_xdata(
+                            &mut app.tabs[i].scene.session.document,
+                            handle,
+                            "PE_URL",
+                            None,
+                        );
+                    });
+                    self.close_active_modal();
+                    Task::none()
+                };
+            }
+            HyperlinkMsg::Cancel => {
+                return {
+                    if self.block_dialogs.block_definition.is_some() {
+                        self.active_modal = Some(crate::app::ModalKind::BlockDefinition);
+                        return Task::none();
+                    }
+                    self.close_active_modal();
+                    Task::none()
+                };
+            }
             HyperlinkMsg::ViewTarget(on) => {
                 options.view_target = on;
                 if on && options.view.is_empty() {
@@ -388,7 +471,7 @@ impl OpenCADStudio {
             HyperlinkMsg::Browse => {
                 return Task::perform(
                     async {
-                        rfd::AsyncFileDialog::new()
+                        crate::sys::FileDialog::new()
                             .set_title(crate::t!("Select a file to link").as_ref())
                             .pick_file()
                             .await
@@ -396,14 +479,14 @@ impl OpenCADStudio {
                     },
                     |path| match path {
                         Some(path) => {
-                            Message::HyperlinkUrlChanged(path.to_string_lossy().into_owned())
+                            Message::HyperlinkDialog(HyperlinkMsg::UrlChanged(path.to_string_lossy().into_owned()))
                         }
                         None => Message::Noop,
                     },
                 );
             }
         }
-        self.hyperlink_editor_dirty = true;
+        self.hyperlink_dialog.hyperlink_editor_dirty = true;
         Task::none()
     }
 
@@ -427,9 +510,9 @@ impl OpenCADStudio {
         if let [a, b] = corners[..] {
             let scene = &mut self.tabs[i].scene;
             // Created red the first time; an existing one keeps its settings.
-            if !scene.document.layers.contains(AREA_LAYER) {
+            if !scene.session.document.layers.contains(AREA_LAYER) {
                 scene.ensure_layer(AREA_LAYER);
-                if let Some(layer) = scene.document.layers.get_mut(AREA_LAYER) {
+                if let Some(layer) = scene.session.document.layers.get_mut(AREA_LAYER) {
                     layer.color = document::types::Color::from_index(1);
                 }
             }
@@ -449,14 +532,14 @@ impl OpenCADStudio {
             }
         }
         for handle in &handles {
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             if link.is_empty() {
                 hyperlink::set(document, *handle, None);
             } else {
                 hyperlink::set(document, *handle, Some(&link));
             }
         }
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         self.invalidate_property_targets(i, &handles);
         self.tabs[i].dirty = true;
         self.refresh_properties();
@@ -499,7 +582,7 @@ mod paste_as_hyperlink_tests {
     }
 
     fn url_of(app: &OpenCADStudio, handle: Handle) -> Option<String> {
-        let entity = app.tabs[app.active_tab].scene.document.get_entity(handle)?;
+        let entity = app.tabs[app.active_tab].scene.session.document.get_entity(handle)?;
         Link::of(entity).map(|link| link.url)
     }
 
@@ -562,7 +645,7 @@ mod paste_as_hyperlink_tests {
     fn objects_on_a_locked_layer_keep_their_link() {
         let (mut app, line) = app_with_line();
         let i = app.active_tab;
-        let doc = &mut app.tabs[i].scene.document;
+        let doc = &mut app.tabs[i].scene.session.document;
         let mut layer = document::tables::Layer::new("LOCKED");
         layer.handle = doc.allocate_handle();
         layer.flags.locked = true;
@@ -575,3 +658,8 @@ mod paste_as_hyperlink_tests {
         assert_eq!(url_of(&app, line), None);
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 320,
+    dispatch: |app, cmd, i| app.dispatch_hyperlink(cmd, i),
+});

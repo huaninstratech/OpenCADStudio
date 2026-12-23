@@ -1,4 +1,7 @@
 use super::*;
+use crate::ui::window::shortcuts::ShortcutMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::ClipboardMsg;
 
 // The free-form text prompts (table cell content, TEXT / MTEXT bodies)
 // change what Space / Enter / typing mean at the command line. These
@@ -19,7 +22,7 @@ use super::*;
         table.cell_mut(0, 0).unwrap().set_text(cell_text);
         let handle = app.tabs[0]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Table(Box::new(table.clone())))
             .unwrap();
         app.set_active_command(0, Box::new(TableCellEditCommand::new(handle, &table, 0, 0)));
@@ -31,7 +34,7 @@ use super::*;
         // entity under a new one, so look the (single) table up by type.
         app.tabs[0]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|e| match e {
                 EntityType::Table(table) => Some(table.cell_text(0, 0).unwrap_or("").to_string()),
@@ -58,10 +61,10 @@ use super::*;
         // A column copied from a spreadsheet, then X/Y in two columns.
         let _ = app.update(Message::CommandInput("1,4\r\n2,6\r\n3,1\r\n".into()));
         let _ = app.update(Message::CommandInput("4\t4\r\n".into()));
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
         let points: Vec<(f64, f64)> = app.tabs[0]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::LwPolyline(p) => Some(
@@ -84,10 +87,10 @@ use super::*;
         assert_eq!(app.command_line.input, "Foo Bar");
         assert!(app.tabs[0].active_cmd.is_some(), "Space must not submit");
         // The Space key binding inserts a literal space too.
-        let _ = app.update(Message::CommandSpace);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Space));
         assert_eq!(app.command_line.input, "Foo Bar ");
         // Enter finishes the edit and commits the content, case intact.
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
         assert_eq!(cell_text(&app, handle), "Foo Bar");
     }
 
@@ -95,7 +98,7 @@ use super::*;
     fn cell_edit_slash_n_inserts_line_break() {
         let (mut app, handle) = app_with_cell_command("");
         let _ = app.update(Message::CommandInput("Foo/nBar".into()));
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
         assert_eq!(cell_text(&app, handle), "Foo\\PBar");
     }
 
@@ -105,9 +108,9 @@ use super::*;
         // focused) must not uppercase free-form text either.
         let (mut app, handle) = app_with_cell_command("");
         for ch in ["F", "o", "o"] {
-            let _ = app.update(Message::CommandAppendChar(ch.into()));
+            let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar(ch.into())));
         }
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
         assert_eq!(cell_text(&app, handle), "Foo");
     }
 
@@ -115,7 +118,7 @@ use super::*;
     fn cell_edit_skips_expression_evaluation() {
         let (mut app, handle) = app_with_cell_command("");
         let _ = app.update(Message::CommandInput("5*2".into()));
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
         assert_eq!(cell_text(&app, handle), "5*2");
     }
 
@@ -125,7 +128,7 @@ use super::*;
         // text it is content and must not be stripped on submit.
         let (mut app, handle) = app_with_cell_command("");
         let _ = app.update(Message::CommandInput(">Note".into()));
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
         assert_eq!(cell_text(&app, handle), ">Note");
     }
 
@@ -133,10 +136,10 @@ use super::*;
     fn cell_edit_empty_enter_ends_edit_without_wiping() {
         let (mut app, handle) = app_with_cell_command("Keep me");
         // Enter moves the editor to the cell below; on the last row it ends.
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
         assert_eq!(cell_text(&app, handle), "Keep me");
         assert!(app.tabs[0].active_cmd.is_some(), "Enter moves down a row");
-        let _ = app.update(Message::CommandSubmit);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
         assert!(
             app.tabs[0].active_cmd.is_none(),
             "Enter on the last row ends the edit"
@@ -163,7 +166,7 @@ use super::*;
     fn typed_command_characters_preserve_case() {
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
-        let _ = app.update(Message::CommandAppendChar("MyPath".into()));
+        let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("MyPath".into())));
         assert_eq!(app.command_line.input, "MyPath");
     }
 
@@ -180,14 +183,14 @@ use super::*;
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
         app.command_line.input = "EXISTING".into();
-        app.clipboard = vec![document::EntityType::Line(
+        app.copied.clipboard = vec![document::EntityType::Line(
             document::entities::Line::default(),
         )];
 
         // A dialog field pasted natively: no command-line text, no PASTECLIP.
-        let _ = app.update(Message::PasteShortcutResolved(
+        let _ = app.update(Message::Clipboard(ClipboardMsg::PasteShortcutResolved(
             crate::app::PasteFocus::Field,
-        ));
+        )));
         assert_eq!(app.command_line.input, "EXISTING");
         assert!(app.tabs[0].active_cmd.is_none());
     }
@@ -199,15 +202,15 @@ use super::*;
         app.automation_op(r#"{"op":"new"}"#);
 
         // Text only: the command line already pasted it natively.
-        let _ = app.update(Message::PasteShortcutResolved(PasteFocus::CommandLine));
+        let _ = app.update(Message::Clipboard(ClipboardMsg::PasteShortcutResolved(PasteFocus::CommandLine)));
         assert!(app.command_line.input.is_empty());
         assert!(app.tabs[0].active_cmd.is_none());
 
         // Copied objects paste even though the command line holds focus.
-        app.clipboard = vec![document::EntityType::Line(
+        app.copied.clipboard = vec![document::EntityType::Line(
             document::entities::Line::default(),
         )];
-        let _ = app.update(Message::PasteShortcutResolved(PasteFocus::CommandLine));
+        let _ = app.update(Message::Clipboard(ClipboardMsg::PasteShortcutResolved(PasteFocus::CommandLine)));
         assert!(app.tabs[0]
             .active_cmd
             .as_ref()
@@ -225,14 +228,116 @@ use super::*;
         assert_eq!(app.text_entry_mode(), TextEntryMode::FreeText);
 
         // Bind SPACE to FINALIZE (the CUI assignment from the issue).
-        app.shortcut_bindings
+        app.shortcut_editor.shortcut_bindings
             .insert("SPACE".to_string(), "FINALIZE".to_string());
 
         // Pressing SPACE runs FINALIZE, which finishes the edit instead of
         // inserting a space.
-        let _ = app.update(Message::ShortcutPressed("SPACE".to_string()));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("SPACE".to_string())));
         assert!(
             app.tabs[0].active_cmd.is_none(),
             "SPACE bound to FINALIZE must finalize, not insert a space"
         );
+    }
+
+    #[test]
+    fn leading_paren_allows_literal_spaces_and_preserves_paren_and_case() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+
+        // Focused command-line input starting with `(` keeps spaces instead of auto-submitting.
+        let _ = app.update(Message::CommandInput("(+ 1 2".into()));
+        assert_eq!(app.command_line.input, "(+ 1 2");
+        assert!(app.command_line.allows_literal_spaces());
+
+        // Pressing Space appends `' '` rather than submitting the partial expression.
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Space));
+        assert_eq!(app.command_line.input, "(+ 1 2 ");
+
+        // Submitting at idle keeps the leading `(` intact (unlike `>` which is stripped).
+        let _ = app.update(Message::CommandInput("(+ 1 2)".into()));
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
+        assert!(app.command_line.input.is_empty());
+        assert!(
+            app.command_line
+                .history
+                .iter()
+                .any(|entry| entry.text.contains("(+ 1 2)")),
+            "Leading `(` must be preserved on submit, history: {:?}",
+            app.command_line.history.iter().map(|e| &e.text).collect::<Vec<_>>()
+        );
+
+        // Unfocused typing starting with `(` keeps literal spaces and preserves case
+        // even when a command prompt is active.
+        let _ = app.run_command_line("LINE");
+        assert!(app.tabs[0].active_cmd.is_some());
+        for ch in ["(", "s", "e", "t", "q"] {
+            let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar(ch.into())));
+        }
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Space));
+        for ch in ["a", " ", "1", ")"] {
+            if ch == " " {
+                let _ = app.update(Message::CommandLine(CommandLineMsg::Space));
+            } else {
+                let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar(ch.into())));
+            }
+        }
+        assert_eq!(app.command_line.input, "(setq a 1)");
+        assert!(app.tabs[0].active_cmd.is_some());
+    }
+
+    #[test]
+    fn pasted_indented_multiline_lisp_preserves_spaces_tabs_and_case() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+
+        // Leading indentation and tab indentation must stay literal spaces (not
+        // be turned into X/Y commas or auto-submit), with string case intact.
+        let _ = app.update(Message::CommandInput(
+            "  (defun c:hi ()\r\n\t(princ \"MixedCase\"))".into(),
+        ));
+        assert_eq!(
+            app.command_line.input,
+            "  (defun c:hi ()  (princ \"MixedCase\"))"
+        );
+        assert!(app.command_line.allows_literal_spaces());
+    }
+
+    #[test]
+    fn dynamic_input_keeps_space_inside_unclosed_paren_and_promotes_lisp_symbol() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        app.prefs.dyn_input = true;
+        let _ = app.run_command_line("LINE");
+        app.tabs[0].last_cursor_world = glam::DVec3::new(30.0, 40.0, 0.0);
+        app.sync_dyn_fields();
+        assert!(!app.tabs[0].dyn_fields.is_empty());
+
+        // Typing `(10 + 5)` in a dynamic field keeps spaces while the paren is open,
+        // then evaluates and commits once balanced.
+        for token in ["(", "1", "0", " ", "+", " ", "5", ")"] {
+            if token == " " {
+                let _ = app.update(Message::CommandLine(CommandLineMsg::Space));
+            } else {
+                let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar(token.into())));
+            }
+        }
+        assert_eq!(app.tabs[0].dyn_fields[0].buffer.as_deref(), Some("(10 + 5)"));
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Space));
+        assert!(
+            app.point_input.last_point.is_some_and(|p| (p.x - 15.0).abs() < 1e-9),
+            "Balanced `(10 + 5)` + Space should commit X = 15, got {:?}",
+            app.point_input.last_point
+        );
+
+        // Typing `(+ a 1)` must keep the space after `(+` instead of finalizing early,
+        // so typing `a` promotes `(+ ` to the command line as `(+ a 1)`.
+        for token in ["(", "+", " ", "a", " ", "1", ")"] {
+            if token == " " {
+                let _ = app.update(Message::CommandLine(CommandLineMsg::Space));
+            } else {
+                let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar(token.into())));
+            }
+        }
+        assert_eq!(app.command_line.input, "(+ a 1)");
     }

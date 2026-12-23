@@ -2,6 +2,20 @@ use super::{Message, OpenCADStudio};
 use crate::command::{CadCommand, CmdResult};
 use crate::modules::block_editor::construction::{ConstructionCommand, Operation};
 use iced::Task;
+use crate::command::result::DocumentEdit;
+
+// Answered before a running command ends: BCONSTRUCTION leaves it running.
+// `BCONSTRUCTION Convert` (or `Revert`, `Show`, `Hide`) has its option on the
+// line.
+inventory::submit!(crate::app::commands::AppTransparentFamily {
+    dispatch: |app, cmd, _| {
+        let option = cmd
+            .trim_start_matches(['_', '.'])
+            .strip_prefix("BCONSTRUCTION")?;
+        (option.is_empty() || option.starts_with(' '))
+            .then(|| app.start_block_construction(option.trim()))
+    },
+});
 
 impl OpenCADStudio {
     pub(in crate::app) fn start_block_construction(&mut self, args: &str) -> Task<Message> {
@@ -40,12 +54,12 @@ impl OpenCADStudio {
         if let Some(operation) = operation {
             if matches!(operation, Operation::Show | Operation::Hide) || !command.handles.is_empty()
             {
-                return self.set_block_construction(CmdResult::SetBlockConstruction {
+                return self.set_block_construction(CmdResult::Edit(DocumentEdit::SetBlockConstruction {
                     document: command.document,
                     definition,
                     handles: command.handles,
                     operation,
-                });
+                }));
             }
         }
         self.command_line.push_info(&command.prompt());
@@ -55,12 +69,12 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn set_block_construction(&mut self, result: CmdResult) -> Task<Message> {
-        let CmdResult::SetBlockConstruction {
+        let CmdResult::Edit(DocumentEdit::SetBlockConstruction {
             document,
             definition,
             handles,
             operation,
-        } = result
+        }) = result
         else {
             return Task::none();
         };
@@ -88,7 +102,7 @@ impl OpenCADStudio {
             self.refresh_properties();
             return Task::none();
         }
-        let mut staged = self.tabs[i].scene.document.clone();
+        let mut staged = self.tabs[i].scene.session.document.clone();
         match crate::scene::block_construction::set(
             &mut staged,
             definition,
@@ -106,7 +120,7 @@ impl OpenCADStudio {
                     let parameter = parameter.handle;
                     let state = self.tabs[i]
                         .scene
-                        .visibility_states
+                        .session.visibility.visibility_states
                         .get(&definition)
                         .copied()
                         .unwrap_or(0);

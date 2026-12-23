@@ -145,7 +145,7 @@ impl OpenCADStudio {
     /// POINTCLOUDCOLORMAP after the prompt: the dialog for `cloud`, or for
     /// the drawing's default schemes.
     pub(in crate::app) fn open_point_cloud_color_map(&mut self, i: usize, cloud: Option<Handle>) {
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let ramps: Vec<MapRamp> = crate::scene::model::point_cloud::schemes(document)
             .into_iter()
             .map(|(id, name, colors)| MapRamp { id, name, colors })
@@ -223,7 +223,7 @@ impl OpenCADStudio {
             naming: None,
         };
         refresh_interval(&mut state);
-        self.point_cloud_color_map = Some(state);
+        self.point_ui.point_cloud_color_map = Some(state);
         self.active_modal = Some(crate::app::ModalKind::PointCloudColorMap);
     }
 
@@ -232,7 +232,7 @@ impl OpenCADStudio {
         message: PdfDialogMsg,
     ) -> Task<Message> {
         let i = self.active_tab;
-        let Some(state) = self.point_cloud_color_map.as_mut() else {
+        let Some(state) = self.point_ui.point_cloud_color_map.as_mut() else {
             return Task::none();
         };
         match message {
@@ -303,7 +303,7 @@ impl OpenCADStudio {
                     self.command_line.push_error(
                         crate::t!("A color scheme with this name already exists.").as_ref(),
                     );
-                    self.point_cloud_color_map
+                    self.point_ui.point_cloud_color_map
                         .as_mut()
                         .map(|s| s.naming = Some((new, name)));
                     return Task::none();
@@ -350,8 +350,16 @@ impl OpenCADStudio {
             PdfDialogMsg::MapInterval(value) => {
                 let count = state.ramp().map_or(1, |r| r.colors.len()) as f64;
                 if let (Ok(step), Ok(min)) = (
-                    value.trim().parse::<f64>(),
-                    state.elevation.min.trim().parse::<f64>(),
+                    crate::entities::common::parse_prop(
+                        &value,
+                        crate::entities::common::PropKind::Length,
+                    )
+                    .ok_or(()),
+                    crate::entities::common::parse_prop(
+                        &state.elevation.min,
+                        crate::entities::common::PropKind::Length,
+                    )
+                    .ok_or(()),
                 ) {
                     state.elevation.max = short(min + step * count);
                 }
@@ -372,7 +380,7 @@ impl OpenCADStudio {
             }
             PdfDialogMsg::MapOk => {
                 if self.apply_point_cloud_color_map(i) {
-                    self.point_cloud_color_map = None;
+                    self.point_ui.point_cloud_color_map = None;
                     self.active_modal = None;
                 }
             }
@@ -384,16 +392,21 @@ impl OpenCADStudio {
     /// Writes the dialog's schemes and the cloud's colouring as one undo
     /// step; `false` (with a message) when a range value is not a number.
     fn apply_point_cloud_color_map(&mut self, i: usize) -> bool {
-        let Some(state) = self.point_cloud_color_map.as_ref() else {
+        let Some(state) = self.point_ui.point_cloud_color_map.as_ref() else {
             return false;
         };
-        let intensity = (
-            state.intensity.min.trim().parse::<i32>(),
-            state.intensity.max.trim().parse::<i32>(),
-        );
+        let intensity = (whole(&state.intensity.min), whole(&state.intensity.max));
         let elevation = (
-            state.elevation.min.trim().parse::<f64>(),
-            state.elevation.max.trim().parse::<f64>(),
+            crate::entities::common::parse_prop(
+                &state.elevation.min,
+                crate::entities::common::PropKind::Length,
+            )
+            .ok_or(()),
+            crate::entities::common::parse_prop(
+                &state.elevation.max,
+                crate::entities::common::PropKind::Length,
+            )
+            .ok_or(()),
         );
         let cloud = state.cloud;
         if cloud.is_some() {
@@ -410,7 +423,7 @@ impl OpenCADStudio {
         let (extents, make_current, elevation_tab) =
             (state.extents, state.make_current, state.elevation_tab);
         self.push_undo_snapshot(i, "POINTCLOUDCOLORMAP");
-        let document = &mut self.tabs[i].scene.document;
+        let document = &mut self.tabs[i].scene.session.document;
         if let Some(handle) = ensure_color_map(document) {
             if let Some(ObjectType::ClassObject(object)) = document.objects.get_mut(&handle) {
                 if let ClassObjectData::PointCloudColorMap(map) = &mut object.data {
@@ -448,7 +461,7 @@ impl OpenCADStudio {
         // Every cloud colours from the schemes: redraw them all.
         let changes: Vec<_> = self.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|entity| crate::scene::is_point_cloud(entity))
             .map(|entity| (entity.common().handle, crate::scene::ChangeKind::Modified))
@@ -482,10 +495,33 @@ fn clean(value: f64) -> f64 {
 
 fn refresh_interval(state: &mut PointCloudColorMapState) {
     let count = state.ramp().map_or(1, |r| r.colors.len()).max(1) as f64;
-    let lo = state.elevation.min.trim().parse::<f64>();
-    let hi = state.elevation.max.trim().parse::<f64>();
+    let lo = crate::entities::common::parse_prop(
+        &state.elevation.min,
+        crate::entities::common::PropKind::Length,
+    )
+    .ok_or(());
+    let hi = crate::entities::common::parse_prop(
+        &state.elevation.max,
+        crate::entities::common::PropKind::Length,
+    )
+    .ok_or(());
     state.interval = match (lo, hi) {
         (Ok(lo), Ok(hi)) => short((hi - lo) / count),
         _ => String::new(),
     };
+}
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 230,
+    dispatch: |app, cmd, i| app.dispatch_pc_colormap(cmd, i),
+});
+
+/// A whole number typed in the map (an intensity from 0 to 100): arithmetic
+/// works, a fraction does not.
+fn whole(text: &str) -> Result<i32, ()> {
+    crate::entities::entry::parse_entry(text, crate::entities::entry::EntryKind::Count)
+        .ok()
+        .filter(|n| n.abs() <= f64::from(i32::MAX))
+        .map(|n| n as i32)
+        .ok_or(())
 }

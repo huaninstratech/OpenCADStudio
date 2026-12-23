@@ -54,6 +54,22 @@ pub enum TextStyle {
     Danger,
 }
 
+/// Look of a [`DialogControl::StyledButton`] (API v36).
+///
+/// The host draws each style the way it draws its own buttons, so plugins
+/// state intent, not colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ButtonStyle {
+    /// An ordinary button, as [`DialogControl::Button`].
+    #[default]
+    Normal,
+    /// The emphasised button, in the theme's primary colour, as the host
+    /// draws a dialog's confirm button: the default action of a form, or the
+    /// selected one of a row of buttons (a tab strip).
+    Primary,
+}
+
 /// Maximum nesting depth accepted when decoding dialog/panel UI data. Real
 /// dialogs nest a handful of rows/fields deep; a hostile frame that nests
 /// `Row`/`Fields` controls tens of thousands deep previously overflowed the
@@ -242,6 +258,13 @@ pub enum DialogControl {
         collapsed: bool,
     },
     /// Interactive tabular data grid with column headers and editable cells.
+    ///
+    /// A press on a row, outside a cell that takes the press itself (an
+    /// editable text cell or a dropdown), reports `"select"`, and a second
+    /// press on the same row within the double-click time `"activate"`, as
+    /// a host-paged table reports its rows (API v58). The value is a
+    /// [`DialogValue::Choice`]: the row's index in the rows the plugin sent
+    /// and its first cell.
     Table {
         id: String,
         label: Option<String>,
@@ -311,10 +334,661 @@ pub enum DialogControl {
         #[serde(default)]
         height: Option<f32>,
     },
+    /// Folder picker (API v32): a path entry with a Browse button that opens
+    /// the system's folder dialog. Its value is a [`DialogValue::FilePath`];
+    /// it reports `"change"` for typed text and `"pick"` for a picked folder,
+    /// as [`DialogControl::FilePicker`] does. Appended for the same wire
+    /// reason as [`DialogControl::StyledText`]: a v31 host cannot decode it,
+    /// so a plugin that sends it declares v32.
+    FolderPicker {
+        id: String,
+        label: String,
+        default_path: String,
+    },
+    /// Date field (API v33): a text field with a calendar button beside it.
+    /// The button opens a month calendar under the field; a click on a day
+    /// writes the date into the field as `format` lays it out (`DD` day,
+    /// `MM` month, `YYYY` year, anything else as written; empty: `YYYY-MM-DD`).
+    /// The value is the field's text, a [`DialogValue::Text`]; typing reports
+    /// `"change"` and a day picked in the calendar `"pick"`. Appended for the
+    /// same wire reason as [`DialogControl::StyledText`]: a v32 host cannot
+    /// decode it, so a plugin that sends it declares v33.
+    Date {
+        id: String,
+        label: String,
+        default: String,
+        #[serde(default)]
+        format: String,
+    },
+    /// Action button with a [`ButtonStyle`] (API v36): the same as
+    /// [`DialogControl::Button`] – it reports `"click"` with its `action` –
+    /// drawn in the given style, e.g. the selected tab of a row of buttons
+    /// as [`ButtonStyle::Primary`]. Appended for the same wire reason as
+    /// [`DialogControl::StyledText`]: a v35 host cannot decode it, so a
+    /// plugin that sends it declares v36.
+    StyledButton {
+        id: String,
+        label: String,
+        #[serde(default)]
+        style: ButtonStyle,
+        #[serde(default)]
+        action: Option<String>,
+        #[serde(default)]
+        align_h: Option<HorizontalAlign>,
+        #[serde(default)]
+        width: Option<f32>,
+    },
+    /// Bounded numeric slider with live value readout (API v37).
+    /// Its value is a [`DialogValue::Number`]; dragging reports `"change"`.
+    /// Appended at the wire tail (tag 18); requires API v37.
+    Slider {
+        id: String,
+        label: String,
+        default: f64,
+        min: f64,
+        max: f64,
+        #[serde(default)]
+        step: Option<f64>,
+    },
+    /// Mutually exclusive radio button group, laid out vertically or
+    /// horizontally (API v37). Its value is a [`DialogValue::Choice`];
+    /// selection reports `"change"`. Appended at the wire tail (tag 19).
+    RadioGroup {
+        id: String,
+        label: String,
+        options: Vec<String>,
+        default_index: usize,
+        #[serde(default)]
+        horizontal: bool,
+    },
+    /// Scrollable selectable list supporting single- or multi-selection and
+    /// double-click activation (API v37). When `multi_select` is false its
+    /// value is [`DialogValue::Choice`]; when true its value is
+    /// [`DialogValue::MultiChoice`]. Clicking reports `"change"` and
+    /// double-clicking a row reports `"double_click"`. Wire tail (tag 20).
+    ///
+    /// A single row is disabled by its [`list_row_id`] (API v78), in the
+    /// def's `disabled` list or by an [`DialogValue::Enabled`] update: it
+    /// stays in place, greyed, and a click on it neither selects it nor
+    /// reports anything.
+    ListBox {
+        id: String,
+        label: String,
+        options: Vec<String>,
+        #[serde(default)]
+        default_selected: Vec<usize>,
+        #[serde(default)]
+        multi_select: bool,
+        #[serde(default)]
+        height: Option<f32>,
+    },
+    /// Masked single-line password input field (API v37). Its value is a
+    /// [`DialogValue::Text`]; typing reports `"change"`. Wire tail (tag 21).
+    Password {
+        id: String,
+        label: String,
+        default: String,
+    },
+    /// Clickable SVG image button with optional text label (API v37). Clicking
+    /// behaves like [`DialogControl::Button`], reporting `action` or `"click"`.
+    /// Wire tail (tag 22).
+    ImageButton {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        svg: String,
+        #[serde(default)]
+        height: Option<f32>,
+        #[serde(default)]
+        action: Option<String>,
+    },
+    /// A host-paged table (API v51, stage S08): the plugin declares the
+    /// binding once and the HOST serves the rows in bounded pages — no row
+    /// of the bound data ever crosses IPC to the plugin. Appended at the
+    /// wire tail (tag 23); a v49 host cannot decode it, so a plugin that
+    /// sends it declares v51.
+    ///
+    /// The binding names a read op of the host's operation registry
+    /// (`entity.list@1` or `entity.page@1` in this version) and the item
+    /// arguments each page fetch carries, as JSON text. Columns name the
+    /// fields the cells show and how the host formats them. `key_column`
+    /// names the column whose value is the row's stable key — a
+    /// provider-stable row identity (an object's handle text for
+    /// `entity.list@1`), never a visible row number. With `tree`, a row can
+    /// expand to child rows the host serves the same way. A column with a
+    /// direct cell binding ([`HostTableColumn::write`]) is written by the
+    /// host itself: the commit becomes an `entity.update@1` write under the
+    /// panel owner's rights, with one undo step per commit, and no round
+    /// trip to the plugin. A column with a `read` path
+    /// ([`HostTableColumn::read`]) shows the stored value at it — or the
+    /// element its `index` names — which the host reads with the one
+    /// bounded `entity.get@1` per page that already serves the write
+    /// columns; an edit of such a read-only cell writes nothing and
+    /// reaches no plugin.
+    ///
+    /// The reads the host serves for the table are the plugin's own
+    /// budget reads: the binding names the read grant the plugin
+    /// acquired with `entity.read_grant@1`, and every page, child-row
+    /// and cell read spends that grant's rows and answer bytes exactly
+    /// like a read the plugin ran itself.
+    HostPagedTable {
+        id: String,
+        label: Option<String>,
+        /// The read op that serves pages, of the form `family.name@major`.
+        op: String,
+        /// The item arguments each page fetch carries, as a JSON object in
+        /// text form, at most [`MAX_OP_JSON_BYTES`] bytes.
+        args_json: String,
+        #[serde(deserialize_with = "budgeted_host_table_columns")]
+        columns: Vec<HostTableColumn>,
+        /// The id of the column whose value is the row's stable key.
+        key_column: String,
+        /// Whether rows can expand to child rows the host serves.
+        tree: bool,
+        /// The id of the read grant the panel owner acquired with
+        /// `entity.read_grant@1`: the page, child-row and cell reads the
+        /// host serves for this table carry it and spend the owner's
+        /// budget. A binding that names no grant, or one the host does
+        /// not hold for the owner on this drawing, refuses the
+        /// registration.
+        #[serde(default)]
+        grant_id: Option<String>,
+        /// The page source of a row's child rows (tree rows). Its argument
+        /// template may name the text `"$row_key"` as its `handle`, which
+        /// the host replaces with the expanded row's key when that key is
+        /// a handle. Absent when the rows carry no children.
+        #[serde(default)]
+        child: Option<HostTableChild>,
+    },
+    /// A [`DialogControl::Table`] whose columns each have a kind (API v55):
+    /// free text, read-only, or one of a fixed list of values picked from a
+    /// dropdown. Right-click an editable cell and choose "Copy to the whole
+    /// column" to fill it with that value. Appended at the wire tail (tag 24): a
+    /// v54 host cannot decode it, so a plugin that sends it declares v55.
+    /// Its value is a [`DialogValue::Table`], as for a `Table`; a read-only
+    /// cell comes back as it was sent. Its rows report presses as a
+    /// `Table`'s do (API v58); a read-only cell passes a press to its row.
+    TypedTable {
+        id: String,
+        label: Option<String>,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        allow_add: bool,
+        allow_delete: bool,
+        /// One kind per column; a column past the list's end is free text.
+        columns: Vec<TableColumnKind>,
+    },
+    /// Tabs (API v57): a strip of tab buttons over pages, one page per
+    /// label; only the selected tab's page shows. A page is any control,
+    /// usually a [`DialogControl::Column`]. Every page's controls stay part
+    /// of the form whichever tab shows, so their values come back as from a
+    /// `Row` or `Column`. Its own value is a [`DialogValue::Choice`] naming
+    /// the selected tab; picking a tab reports `"change"`, like a
+    /// [`DialogControl::RadioGroup`], and a `Choice` update selects one.
+    /// Appended at the wire tail (tag 25): a v56 host cannot decode it, so a
+    /// plugin that sends it declares v57.
+    Tabs {
+        id: String,
+        labels: Vec<String>,
+        #[serde(deserialize_with = "budgeted_controls")]
+        pages: Vec<DialogControl>,
+        #[serde(default)]
+        default_index: usize,
+    },
+    /// A name picked from one of the drawing's named tables (API v61): its
+    /// layers, linetypes or text styles, listed by the host from the
+    /// drawing the user works in, with the host's own searchable list. Its
+    /// value is a [`DialogValue::Text`] with the name; a `Text` update
+    /// selects one. Appended at the wire tail (tag 26): a plugin that sends
+    /// it declares v61.
+    HostPicker {
+        id: String,
+        label: String,
+        table: HostTable,
+        default: String,
+    },
+    /// A colour as the drawing stores one (API v61), with the host's own
+    /// colour field: by layer, by block, an index or a true colour. Its
+    /// value is a [`DialogValue::CadColor`]; picking a colour reports
+    /// `"change"`, and a `CadColor` update sets one. Appended at the wire
+    /// tail (tag 27).
+    CadColorPicker {
+        id: String,
+        label: String,
+        default: CadColor,
+    },
+    /// A text field of several lines (API v62), `lines` tall (at least
+    /// one); a longer text scrolls. Its value is a [`DialogValue::Text`],
+    /// lines joined with `\n`; each edit reports `"change"`, like a
+    /// [`DialogControl::Text`], and a `Text` update replaces the text. A
+    /// hint (`placeholders`) shows while it is empty. Appended at the wire
+    /// tail (tag 28): a plugin that sends it declares v62.
+    TextArea {
+        id: String,
+        label: String,
+        default: String,
+        lines: u16,
+    },
+    /// A small drawing (API v64): `width` by `height` logical pixels of
+    /// lines, polylines, arcs and text the host draws from the list alone,
+    /// with no call back to the plugin while it shows. A
+    /// [`DialogValue::Sketch`] update replaces the whole drawing. It is
+    /// display, no form value. Appended at the wire tail (tag 29): a plugin
+    /// that sends it declares v64.
+    Sketch {
+        id: String,
+        width: f32,
+        height: f32,
+        #[serde(deserialize_with = "budgeted_sketch_items")]
+        items: Vec<SketchItem>,
+    },
+    /// A control that opens a popup of controls (API v79). The first of
+    /// `controls` is the trigger and shows in place, usually an
+    /// [`DialogControl::ImageButton`] or a [`DialogControl::Button`]: a
+    /// click on it opens or closes the popup instead of reaching the plugin.
+    /// The others show in the popup, anchored under the trigger (above it
+    /// when there is no room) over the panel, `width` logical pixels wide
+    /// (240 when absent). They keep their ids and work as in the panel
+    /// itself: the same actions, updates, `disabled` and `tooltips` entries
+    /// and snapshot values. A click outside the popup or Escape closes it,
+    /// and opening one popup closes the panel's other ones. Its own value is
+    /// a [`DialogValue::Bool`], whether it is open: opening or closing
+    /// reports `"change"`, and a `Bool` update opens or closes it, so a
+    /// plugin can close it after a pick. A popup inside a popup is refused
+    /// at the decoder. Appended at the wire tail (tag 30): a plugin that
+    /// sends it declares v79.
+    Popup {
+        id: String,
+        #[serde(deserialize_with = "budgeted_popup_controls")]
+        controls: Vec<DialogControl>,
+        width: Option<f32>,
+    },
+    /// A column of controls with a width of its own (API v84, #5418): a
+    /// fixed width in pixels, or a share of the width its `Row` has left
+    /// after its other children (`Fill(1)` beside `Fill(2)` takes a third).
+    /// Wrap one control in it to size that control.
+    Sized {
+        #[serde(deserialize_with = "budgeted_controls")]
+        controls: Vec<DialogControl>,
+        width: ControlWidth,
+    },
+}
+
+/// The width of a [`DialogControl::Sized`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ControlWidth {
+    /// This many pixels.
+    Fixed(f32),
+    /// This share (at least 1) of the width the enclosing row has left.
+    Fill(u16),
+}
+
+/// Whether `controls` hold a [`DialogControl::Popup`], at any depth.
+fn holds_popup(controls: &[DialogControl]) -> bool {
+    controls.iter().any(|control| match control {
+        DialogControl::Popup { .. } => true,
+        DialogControl::Row { controls, .. }
+        | DialogControl::Column { controls, .. }
+        | DialogControl::Sized { controls, .. }
+        | DialogControl::Fields { controls, .. }
+        | DialogControl::Tabs {
+            pages: controls, ..
+        } => holds_popup(controls),
+        _ => false,
+    })
+}
+
+/// Bounded deserialize helper for a popup's trigger and content: as
+/// [`budgeted_controls`], and refused when they hold another popup or no
+/// trigger.
+fn budgeted_popup_controls<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<DialogControl>, D::Error> {
+    let controls = budgeted_controls(deserializer)?;
+    if controls.is_empty() {
+        return Err(serde::de::Error::custom("a popup needs a trigger control"));
+    }
+    if holds_popup(&controls) {
+        return Err(serde::de::Error::custom("a popup cannot hold another popup"));
+    }
+    Ok(controls)
+}
+
+/// Most marks one [`DialogControl::Sketch`] holds: a payload past it
+/// refuses at the decoder.
+pub const MAX_SKETCH_ITEMS: usize = 4096;
+
+/// One mark of a [`DialogControl::Sketch`] (API v64), in the drawing's own
+/// units: logical pixels from its top-left corner, y down. A colour of
+/// `None` is the window's text colour, so the drawing reads in light and
+/// dark themes alike.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SketchItem {
+    Line {
+        from: [f32; 2],
+        to: [f32; 2],
+        color: Option<[u8; 3]>,
+    },
+    Polyline {
+        points: Vec<[f32; 2]>,
+        closed: bool,
+        color: Option<[u8; 3]>,
+    },
+    /// From `start` to `end`, in degrees counter-clockwise from the +x
+    /// direction as seen on screen, as a drawing measures angles.
+    Arc {
+        center: [f32; 2],
+        radius: f32,
+        start: f32,
+        end: f32,
+        color: Option<[u8; 3]>,
+    },
+    /// `text` with its top-left corner at `at`, `size` pixels tall.
+    Text {
+        at: [f32; 2],
+        text: String,
+        size: f32,
+        color: Option<[u8; 3]>,
+    },
+}
+
+/// Bounded deserialize helper for a sketch's marks: a list past
+/// [`MAX_SKETCH_ITEMS`] refuses.
+fn budgeted_sketch_items<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<SketchItem>, D::Error> {
+    let items = Vec::<SketchItem>::deserialize(deserializer)?;
+    if items.len() > MAX_SKETCH_ITEMS {
+        return Err(serde::de::Error::custom(format!(
+            "a sketch holds at most {MAX_SKETCH_ITEMS} items"
+        )));
+    }
+    Ok(items)
+}
+
+/// The drawing's named table a [`DialogControl::HostPicker`] lists (API v61).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HostTable {
+    Layer,
+    Linetype,
+    TextStyle,
+}
+
+/// A colour as the drawing stores one (API v61): the layer's, the block's,
+/// an index colour (1 to 255) or a true colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CadColor {
+    ByLayer,
+    ByBlock,
+    Index(u8),
+    Rgb([u8; 3]),
+}
+
+/// `ByLayer`, `ByBlock`, the index (`7`) or the true colour (`255,128,0`),
+/// as [`CadColor::from_str`](std::str::FromStr) reads it back.
+impl std::fmt::Display for CadColor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ByLayer => f.write_str("ByLayer"),
+            Self::ByBlock => f.write_str("ByBlock"),
+            Self::Index(index) => write!(f, "{index}"),
+            Self::Rgb([r, g, b]) => write!(f, "{r},{g},{b}"),
+        }
+    }
+}
+
+impl std::str::FromStr for CadColor {
+    type Err = ();
+
+    fn from_str(text: &str) -> Result<Self, ()> {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("bylayer") {
+            return Ok(Self::ByLayer);
+        }
+        if text.eq_ignore_ascii_case("byblock") {
+            return Ok(Self::ByBlock);
+        }
+        let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+        match parts.as_slice() {
+            [index] => index.parse().map(Self::Index).map_err(|_| ()),
+            [r, g, b] => Ok(Self::Rgb([
+                r.parse().map_err(|_| ())?,
+                g.parse().map_err(|_| ())?,
+                b.parse().map_err(|_| ())?,
+            ])),
+            _ => Err(()),
+        }
+    }
+}
+
+/// The kind of one column of a [`DialogControl::TypedTable`] (API v55).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub enum TableColumnKind {
+    /// Free text, as every cell of a [`DialogControl::Table`].
+    #[default]
+    Text,
+    /// Shown, not edited.
+    ReadOnly,
+    /// One of `options`, picked from a dropdown.
+    Choice { options: Vec<String> },
+}
+
+/// The page source of a [`DialogControl::HostPagedTable`]'s child rows
+/// (API v51, stage S08, tree rows): the same read-op rules as the table's
+/// own binding, served one page per expanded row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTableChild {
+    /// The read op that serves the child page.
+    pub op: String,
+    /// The item arguments the child page fetch carries, as JSON text.
+    pub args_json: String,
+}
+
+/// Most columns one [`DialogControl::HostPagedTable`] may declare. A wider
+/// binding is refused at registration, not truncated.
+pub const MAX_HOST_TABLE_COLUMNS: usize = 64;
+
+/// One column of a [`DialogControl::HostPagedTable`] (API v51, stage S08).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTableColumn {
+    /// Stable column id the panel actions carry back.
+    pub id: String,
+    /// Header label.
+    pub label: String,
+    /// The field the cell shows: `ref` or `kind` (the row identity every
+    /// `entity.list@1` page carries), the empty path (the row's own value,
+    /// for a collection of plain numbers or text), or a `/`-path into the
+    /// row's value.
+    pub path: String,
+    /// How the host formats the cell: `text` (the default), `number`,
+    /// `station` or `unit`. The host formats; no formatted value crosses
+    /// IPC from the plugin.
+    pub format: String,
+    /// A direct cell binding: when present, a committed edit is a host
+    /// write-through to this field path — the path of a `/civil` field of
+    /// the row's kind that the kind's catalog marks writable (an
+    /// `entity.update@1` write the host serves). A column without one
+    /// delivers its committed edit to the panel's owning plugin as a
+    /// `table_edit` panel action instead.
+    #[serde(default)]
+    pub write: Option<String>,
+    /// A read path: a `/civil` field path of the row's kind that the
+    /// kind's catalog lists (any listed field, writable or not, a list
+    /// field included). The cell shows the stored value there — or the
+    /// element of it the [`HostTableColumn::index`] names — formatted by
+    /// the column's `format`; a `null` value or a missing element shows as
+    /// an empty cell. The host reads it with the one bounded
+    /// `entity.get@1` per page that already serves the write columns, so
+    /// the read spends the panel owner's read grant exactly as before. Only
+    /// an object list serves read columns — a page-source binding names no
+    /// kind, so its columns take no read path — and a column whose only
+    /// binding is the read path takes no edit: a committed edit of it
+    /// writes nothing and goes nowhere.
+    #[serde(default, deserialize_with = "tolerant_host_table_read")]
+    pub read: Option<String>,
+    /// Which element of a list-valued [`HostTableColumn::read`] the cell
+    /// shows, `0` the first. Without an `index` the whole value is shown;
+    /// with one, a field that is no list — like an index past the list's
+    /// length — shows as an empty cell.
+    #[serde(default, deserialize_with = "tolerant_host_table_index")]
+    pub index: Option<u32>,
+}
+
+/// A host-paged table column's trailing `read` path, appended after the
+/// shapes earlier bindings serialized. Its decode is tolerant of every
+/// failure: bincode 1 cannot tell an absent trailing field apart from a
+/// field that fails to decode mid-stream, so either way — an older payload
+/// that ends immediately before it, or a stream that stops partway into
+/// the field — the field settles at none.
+fn tolerant_host_table_read<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).or(Ok(None))
+}
+
+/// The trailing element `index` of a host-paged table column, decoded the
+/// same tolerant way as its `read` path.
+fn tolerant_host_table_index<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u32>::deserialize(deserializer).or(Ok(None))
+}
+
+/// Bounded deserialize helper for a [`DialogControl::HostPagedTable`]'s
+/// column list: a payload past [`MAX_HOST_TABLE_COLUMNS`] refuses at the
+/// decoder instead of allocating past the cap. The wire layout is unchanged.
+fn budgeted_host_table_columns<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<HostTableColumn>, D::Error> {
+    let columns = Vec::<HostTableColumn>::deserialize(deserializer)?;
+    if columns.len() > MAX_HOST_TABLE_COLUMNS {
+        return Err(serde::de::Error::custom(format!(
+            "a host-paged table declares at most {MAX_HOST_TABLE_COLUMNS} columns"
+        )));
+    }
+    Ok(columns)
+}
+
+/// Most characters of one text field of a host-paged table binding (ids,
+/// labels, the op id, paths, formats): the same plugin-supplied text cap
+/// the op frames use, restated here because the op frames are host-side
+/// and this module also compiles for the web.
+pub const MAX_HOST_TABLE_TEXT_LEN: usize = 200;
+
+/// Most bytes of the JSON argument template of a host-paged table binding:
+/// the same cap one op item's arguments carry.
+pub const MAX_HOST_TABLE_ARGS_BYTES: usize = 64 * 1024;
+
+impl HostTableColumn {
+    /// Whether the column's texts fit their caps; the reason names the
+    /// field when one does not.
+    fn check(&self) -> Result<(), String> {
+        for (name, text) in [
+            ("a column id", self.id.as_str()),
+            ("a column label", self.label.as_str()),
+            ("a column path", self.path.as_str()),
+            ("a column format", self.format.as_str()),
+            ("a column read path", self.read.as_deref().unwrap_or("")),
+        ] {
+            if text.chars().count() > MAX_HOST_TABLE_TEXT_LEN {
+                return Err(format!(
+                    "{name} is longer than {MAX_HOST_TABLE_TEXT_LEN} characters"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checks one [`DialogControl::HostPagedTable`] binding against the caps
+/// that need no host state: field lengths, the column count, unique column
+/// ids, the JSON size of the argument template and that `key_column` names
+/// a column. The host runs this at registration and refuses the panel with
+/// a reason when it fails.
+pub fn check_host_paged_table(
+    id: &str,
+    label: Option<&String>,
+    op: &str,
+    args_json: &str,
+    columns: &[HostTableColumn],
+    key_column: &str,
+    grant_id: Option<&String>,
+) -> Result<(), String> {
+    let over = |name: &str, text: &str| {
+        (text.chars().count() > MAX_HOST_TABLE_TEXT_LEN)
+            .then(|| format!("{name} is longer than {MAX_HOST_TABLE_TEXT_LEN} characters"))
+    };
+    if id.is_empty() {
+        return Err("the table carries no id".to_owned());
+    }
+    for (name, text) in [
+        ("the table id", id),
+        ("the table label", label.map(String::as_str).unwrap_or("")),
+        ("the op id", op),
+        ("the key column id", key_column),
+        ("the grant id", grant_id.map(String::as_str).unwrap_or("")),
+    ] {
+        if let Some(message) = over(name, text) {
+            return Err(message);
+        }
+    }
+    if args_json.len() > MAX_HOST_TABLE_ARGS_BYTES {
+        return Err(format!(
+            "the argument template is {} bytes, more than {}",
+            args_json.len(),
+            MAX_HOST_TABLE_ARGS_BYTES
+        ));
+    }
+    if columns.is_empty() {
+        return Err("the table declares no column".to_owned());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for column in columns {
+        column.check()?;
+        if !seen.insert(column.id.as_str()) {
+            return Err(format!("the column id {:?} appears twice", column.id));
+        }
+    }
+    if !columns.iter().any(|column| column.id == key_column) {
+        return Err(format!(
+            "the key column {key_column:?} is not one of the table's columns"
+        ));
+    }
+    Ok(())
+}
+
+/// The id of row `row` of the `ListBox` `list` (API v78), for
+/// disabling that one row: in a def's `disabled` list, or as the key of a
+/// [`DialogValue::Enabled`] update. It also keys `row_colors` and
+/// [`DialogValue::RowAccent`] (API v85). A row's id follows its index, so a
+/// [`DialogValue::ChoiceOptions`] update that moves rows needs new ones.
+pub fn list_row_id(list: &str, row: usize) -> String {
+    format!("{list}#{row}")
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// Decodes a trailing field, or its default when an older payload ends
+/// before it (bincode 1 then reports `UnexpectedEof`).
+fn deserialize_tail_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    T::deserialize(deserializer).or_else(|_| Ok(T::default()))
+}
+
+fn deserialize_bool_default<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // bincode 1 reports UnexpectedEof when decoding an older payload that ends
+    // immediately before a newly appended trailing bool field.
+    bool::deserialize(deserializer).or(Ok(false))
 }
 
 impl DialogControl {
@@ -323,7 +997,8 @@ impl DialogControl {
             Self::InfoText { .. }
             | Self::StyledText { .. }
             | Self::Row { .. }
-            | Self::Column { .. } => None,
+            | Self::Column { .. }
+            | Self::Sized { .. } => None,
             Self::Label { id, .. }
             | Self::Svg { id, .. }
             | Self::Text { id, .. }
@@ -332,9 +1007,34 @@ impl DialogControl {
             | Self::Choice { id, .. }
             | Self::Color { id, .. }
             | Self::FilePicker { id, .. }
+            | Self::FolderPicker { id, .. }
+            | Self::Date { id, .. }
+            | Self::Slider { id, .. }
+            | Self::RadioGroup { id, .. }
+            | Self::ListBox { id, .. }
+            | Self::Password { id, .. }
+            | Self::ImageButton { id, .. }
+            | Self::HostPagedTable { id, .. }
             | Self::Fields { id, .. }
             | Self::Table { id, .. }
-            | Self::Button { id, .. } => Some(id.as_str()),
+            | Self::TypedTable { id, .. }
+            | Self::Tabs { id, .. }
+            | Self::HostPicker { id, .. }
+            | Self::CadColorPicker { id, .. }
+            | Self::TextArea { id, .. }
+            | Self::Sketch { id, .. }
+            | Self::Popup { id, .. }
+            | Self::Button { id, .. }
+            | Self::StyledButton { id, .. } => Some(id.as_str()),
+        }
+    }
+
+    /// The column kinds of a table control: a [`DialogControl::Table`]'s
+    /// columns, like any column past a `TypedTable`'s list, are free text.
+    pub fn table_column_kinds(&self) -> &[TableColumnKind] {
+        match self {
+            Self::TypedTable { columns, .. } => columns,
+            _ => &[],
         }
     }
 
@@ -352,6 +1052,11 @@ impl DialogControl {
             align_h: None,
             align_v: None,
         }
+    }
+
+    /// `controls` in a column of `width` (see [`Self::Sized`]).
+    pub fn sized(width: ControlWidth, controls: Vec<DialogControl>) -> Self {
+        Self::Sized { controls, width }
     }
 }
 
@@ -408,6 +1113,52 @@ pub struct DialogDef {
     /// Optional dialog window width in logical pixels.
     #[serde(default)]
     pub width: Option<f32>,
+    /// When true (API v37), clicking the submit (`OK`) button first dispatches
+    /// a `DialogEvent` (`control_id: "accept"`, `action: "submit"`) to the
+    /// plugin's interactive callback instead of closing immediately. The
+    /// callback closes the dialog by returning `DialogActionResponse::Submit`
+    /// (or `Close`), or keeps it open by returning `UpdateValues` / `None`.
+    #[serde(default, deserialize_with = "deserialize_bool_default")]
+    pub validate_on_submit: bool,
+    /// Ids of the controls that open disabled (API v56): shown but not
+    /// editable until a [`DialogValue::Enabled`]`(true)` update turns them on.
+    /// A disabled text-entry control reads as off (greyed). Empty by default,
+    /// so every control opens enabled as before. A [`list_row_id`] here opens
+    /// that one `ListBox` row disabled (API v78).
+    ///
+    /// A trailing field rather than a field of each control: a field added to
+    /// a control variant would shift every control after it in an older
+    /// plugin's bincode stream, while an older payload that ends here decodes
+    /// as empty.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub disabled: Vec<String>,
+    /// Hint text a text-entry control (`Text`, `Number`, `Password`, `Date`,
+    /// `FilePicker`, `FolderPicker`) shows while it is empty, by control id
+    /// (API v56). It is never a value: an empty control still answers empty.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub placeholders: HashMap<String, String>,
+    /// Tooltip text, by control id (API v59): shown when the pointer rests
+    /// on the control, its label included.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub tooltips: HashMap<String, String>,
+    /// The ids of the `Choice` controls whose list the user can filter by
+    /// typing (API v60).
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub searchable: Vec<String>,
+    /// The relative width of each column of a table, by table id (API
+    /// v63): a column `2` is twice as wide as a column `1`; a column past
+    /// the list, like a table not listed, takes `1`.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub column_widths: HashMap<String, Vec<u16>>,
+    /// The ids of the tables whose rows the user sorts by a header click
+    /// (API v63). The sort is the host's, for display only: every row keeps
+    /// its index in the rows the plugin sent, in each event and value.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub sortable_tables: Vec<String>,
+    /// Optional RGB accents for list rows, keyed by [`list_row_id`] (API v85).
+    /// A row keeps its selection and enabled state independently of the accent.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub row_colors: HashMap<String, [u8; 3]>,
 }
 
 impl DialogDef {
@@ -418,6 +1169,14 @@ impl DialogDef {
             submit_label: "OK".to_string(),
             cancel_label: "Cancel".to_string(),
             width: None,
+            validate_on_submit: false,
+            disabled: Vec::new(),
+            placeholders: HashMap::new(),
+            tooltips: HashMap::new(),
+            searchable: Vec::new(),
+            column_widths: HashMap::new(),
+            sortable_tables: Vec::new(),
+            row_colors: HashMap::new(),
         }
     }
 
@@ -443,6 +1202,54 @@ impl DialogDef {
 
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    pub fn validate_on_submit(mut self, validate: bool) -> Self {
+        self.validate_on_submit = validate;
+        self
+    }
+
+    /// Opens the control `id` disabled (API v56).
+    pub fn disabled(mut self, id: impl Into<String>) -> Self {
+        self.disabled.push(id.into());
+        self
+    }
+
+    /// Shows `hint` in the empty text-entry control `id` (API v56).
+    pub fn placeholder(mut self, id: impl Into<String>, hint: impl Into<String>) -> Self {
+        self.placeholders.insert(id.into(), hint.into());
+        self
+    }
+
+    /// Shows `tip` when the pointer rests on the control `id` (API v59).
+    pub fn tooltip(mut self, id: impl Into<String>, tip: impl Into<String>) -> Self {
+        self.tooltips.insert(id.into(), tip.into());
+        self
+    }
+
+    /// Lets the user filter the `Choice` control `id` by typing (API v60).
+    pub fn searchable(mut self, id: impl Into<String>) -> Self {
+        self.searchable.push(id.into());
+        self
+    }
+
+    /// Gives the columns of the table `id` these relative widths (API v63).
+    pub fn column_widths(mut self, id: impl Into<String>, widths: Vec<u16>) -> Self {
+        self.column_widths.insert(id.into(), widths);
+        self
+    }
+
+    /// Lets the user sort the rows of the table `id` by a header click, for
+    /// display only (API v63).
+    pub fn sortable_table(mut self, id: impl Into<String>) -> Self {
+        self.sortable_tables.push(id.into());
+        self
+    }
+
+    /// Adds an RGB accent to the row identified by [`list_row_id`] (API v85).
+    pub fn row_color(mut self, id: impl Into<String>, rgb: [u8; 3]) -> Self {
+        self.row_colors.insert(id.into(), rgb);
         self
     }
 }
@@ -486,6 +1293,45 @@ pub struct PanelDef {
     /// Visual layout style (`Palette` by default; `Form` for dialog-like layout).
     #[serde(default, deserialize_with = "deserialize_panel_style")]
     pub style: PanelStyle,
+    /// Ids of the controls that open disabled (API v56): shown but not
+    /// editable until a [`DialogValue::Enabled`]`(true)` update turns them on.
+    /// A disabled text-entry control reads as off (greyed). Empty by default,
+    /// so every control opens enabled as before. A [`list_row_id`] here opens
+    /// that one `ListBox` row disabled (API v78).
+    ///
+    /// A trailing field rather than a field of each control: a field added to
+    /// a control variant would shift every control after it in an older
+    /// plugin's bincode stream, while an older payload that ends here decodes
+    /// as empty.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub disabled: Vec<String>,
+    /// Hint text a text-entry control (`Text`, `Number`, `Password`, `Date`,
+    /// `FilePicker`, `FolderPicker`) shows while it is empty, by control id
+    /// (API v56). It is never a value: an empty control still answers empty.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub placeholders: HashMap<String, String>,
+    /// Tooltip text, by control id (API v59): shown when the pointer rests
+    /// on the control, its label included.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub tooltips: HashMap<String, String>,
+    /// The ids of the `Choice` controls whose list the user can filter by
+    /// typing (API v60).
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub searchable: Vec<String>,
+    /// The relative width of each column of a table, by table id (API
+    /// v63): a column `2` is twice as wide as a column `1`; a column past
+    /// the list, like a table not listed, takes `1`.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub column_widths: HashMap<String, Vec<u16>>,
+    /// The ids of the tables whose rows the user sorts by a header click
+    /// (API v63). The sort is the host's, for display only: every row keeps
+    /// its index in the rows the plugin sent, in each event and value.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub sortable_tables: Vec<String>,
+    /// Optional RGB accents for list rows, keyed by [`list_row_id`] (API v85).
+    /// A row keeps its selection and enabled state independently of the accent.
+    #[serde(default, deserialize_with = "deserialize_tail_default")]
+    pub row_colors: HashMap<String, [u8; 3]>,
 }
 
 impl PanelDef {
@@ -497,6 +1343,13 @@ impl PanelDef {
             width: None,
             command: None,
             style: PanelStyle::default(),
+            disabled: Vec::new(),
+            placeholders: HashMap::new(),
+            tooltips: HashMap::new(),
+            searchable: Vec::new(),
+            column_widths: HashMap::new(),
+            sortable_tables: Vec::new(),
+            row_colors: HashMap::new(),
         }
     }
 
@@ -517,6 +1370,49 @@ impl PanelDef {
 
     pub fn with_style(mut self, style: PanelStyle) -> Self {
         self.style = style;
+        self
+    }
+
+    /// Opens the control `id` disabled (API v56).
+    pub fn with_disabled(mut self, id: impl Into<String>) -> Self {
+        self.disabled.push(id.into());
+        self
+    }
+
+    /// Shows `hint` in the empty text-entry control `id` (API v56).
+    pub fn with_placeholder(mut self, id: impl Into<String>, hint: impl Into<String>) -> Self {
+        self.placeholders.insert(id.into(), hint.into());
+        self
+    }
+
+    /// Shows `tip` when the pointer rests on the control `id` (API v59).
+    pub fn with_tooltip(mut self, id: impl Into<String>, tip: impl Into<String>) -> Self {
+        self.tooltips.insert(id.into(), tip.into());
+        self
+    }
+
+    /// Lets the user filter the `Choice` control `id` by typing (API v60).
+    pub fn with_searchable(mut self, id: impl Into<String>) -> Self {
+        self.searchable.push(id.into());
+        self
+    }
+
+    /// Gives the columns of the table `id` these relative widths (API v63).
+    pub fn with_column_widths(mut self, id: impl Into<String>, widths: Vec<u16>) -> Self {
+        self.column_widths.insert(id.into(), widths);
+        self
+    }
+
+    /// Lets the user sort the rows of the table `id` by a header click, for
+    /// display only (API v63).
+    pub fn with_sortable_table(mut self, id: impl Into<String>) -> Self {
+        self.sortable_tables.push(id.into());
+        self
+    }
+
+    /// Adds an RGB accent to the row identified by [`list_row_id`] (API v85).
+    pub fn with_row_color(mut self, id: impl Into<String>, rgb: [u8; 3]) -> Self {
+        self.row_colors.insert(id.into(), rgb);
         self
     }
 }
@@ -635,6 +1531,153 @@ pub enum DialogValue {
     Enabled(bool),
     /// Dynamically shows or hides a control in an open dialog or panel.
     Visible(bool),
+    /// Multi-selection indices and labels for a [`DialogControl::ListBox`]
+    /// with `multi_select: true` (API v37, wire tag 11).
+    MultiChoice {
+        indices: Vec<usize>,
+        texts: Vec<String>,
+    },
+    /// The colour of a [`DialogControl::CadColorPicker`] (API v61, wire
+    /// tag 12).
+    CadColor(CadColor),
+    /// A new drawing for a [`DialogControl::Sketch`] (API v64, wire tag
+    /// 13), replacing the one it shows.
+    Sketch(#[serde(deserialize_with = "budgeted_sketch_items")] Vec<SketchItem>),
+    /// Sets the RGB accent of a [`list_row_id`] or clears it with `None`
+    /// (API v85, wire tag 14). This is a display update only.
+    RowAccent(Option<[u8; 3]>),
+}
+
+// ── Panel values with the direct-edit fields (API v51, stage S08) ───────────
+
+/// Most entries one of the two direct-edit lists of an
+/// [`UpdatePanelValues`] may carry: the same summary-list cap the op
+/// frames use, restated here because the op frames are host-side. A
+/// longer list is refused, not truncated.
+pub const MAX_PANEL_VALUE_ENTRIES: usize = 64;
+
+/// One failed direct cell commit, as the host or the plugin surfaces it in
+/// a panel (API v51, stage S08): the field path the commit targeted, the
+/// machine-readable reason and its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelCellError {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// One key figure of an applied commit's summary, shown with the table it
+/// belongs to (API v51, stage S08): a label and the figure in display form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelKpi {
+    pub label: String,
+    pub value: String,
+}
+
+/// The payload of the new `UpdatePanelValues` request (API v51): the control
+/// values the v7 request carries, plus the two optional direct-edit fields
+/// `cell_errors` and `kpis`. The v7 `UpdatePanel` request keeps its bare
+/// value map — its bytes never changed — and the new request is appended at
+/// the enum's tail, so an older plugin's payloads decode unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdatePanelValues {
+    pub values: HashMap<String, DialogValue>,
+    /// Field-level reasons of the op a cell commit ran; shown with the
+    /// table the commit belongs to. Empty when there is nothing to show.
+    #[serde(default, deserialize_with = "budgeted_panel_value_entries")]
+    pub cell_errors: Vec<PanelCellError>,
+    /// Key figures of an applied op summary; shown with the table. Empty
+    /// when there is nothing to show.
+    #[serde(default, deserialize_with = "budgeted_panel_value_entries")]
+    pub kpis: Vec<PanelKpi>,
+}
+
+/// Bounded deserialize helper for the two direct-edit lists: a payload past
+/// [`MAX_PANEL_VALUE_ENTRIES`] refuses at the decoder instead of
+/// allocating past the cap. The wire layout is unchanged.
+fn budgeted_panel_value_entries<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    // bincode 1 reports UnexpectedEof when decoding an older payload that
+    // ends immediately before a newly appended trailing list field.
+    let entries = Vec::<T>::deserialize(deserializer).or(Ok(Vec::new()))?;
+    if entries.len() > MAX_PANEL_VALUE_ENTRIES {
+        return Err(serde::de::Error::custom(format!(
+            "the list carries more than {MAX_PANEL_VALUE_ENTRIES} entries"
+        )));
+    }
+    Ok(entries)
+}
+
+impl Default for UpdatePanelValues {
+    fn default() -> Self {
+        Self {
+            values: HashMap::new(),
+            cell_errors: Vec::new(),
+            kpis: Vec::new(),
+        }
+    }
+}
+
+impl UpdatePanelValues {
+    /// Builds the payload from the v7 value map alone, with both
+    /// direct-edit fields empty.
+    pub fn from_values(
+        values: HashMap<String, DialogValue>,
+    ) -> Self {
+        Self {
+            values,
+            cell_errors: Vec::new(),
+            kpis: Vec::new(),
+        }
+    }
+
+    /// Checks the payload against its caps: text lengths and the entry
+    /// counts of both direct-edit lists. The host refuses an over-cap
+    /// payload with a reason instead of clipping it.
+    pub fn check(&self) -> Result<(), String> {
+        let cap = MAX_HOST_TABLE_TEXT_LEN;
+        let over = |name: &str, text: &str| {
+            (text.chars().count() > cap)
+                .then(|| format!("{name} is longer than {cap} characters"))
+        };
+        if self.cell_errors.len() > MAX_PANEL_VALUE_ENTRIES {
+            return Err(format!(
+                "cell_errors carries {} entries, more than {MAX_PANEL_VALUE_ENTRIES}",
+                self.cell_errors.len()
+            ));
+        }
+        if self.kpis.len() > MAX_PANEL_VALUE_ENTRIES {
+            return Err(format!(
+                "kpis carries {} entries, more than {MAX_PANEL_VALUE_ENTRIES}",
+                self.kpis.len()
+            ));
+        }
+        for error in &self.cell_errors {
+            for (name, text) in [
+                ("a cell error path", error.path.as_str()),
+                ("a cell error code", error.code.as_str()),
+                ("a cell error message", error.message.as_str()),
+            ] {
+                if let Some(message) = over(name, text) {
+                    return Err(message);
+                }
+            }
+        }
+        for kpi in &self.kpis {
+            for (name, text) in [
+                ("a kpi label", kpi.label.as_str()),
+                ("a kpi value", kpi.value.as_str()),
+            ] {
+                if let Some(message) = over(name, text) {
+                    return Err(message);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An interaction event emitted by a control inside an open dialog.
@@ -674,23 +1717,31 @@ pub enum DialogActionResponse {
 ///
 /// Typed values have the same shapes as [`DialogResponse::Submitted`]:
 ///
-/// - [`DialogControl::Text`] produces [`DialogValue::Text`].
-/// - [`DialogControl::Number`] produces [`DialogValue::Number`] when its current text
-///   is a valid number. Partial or otherwise malformed numeric text is retained in
-///   [`raw_text`](Self::raw_text) and reported in [`errors`](Self::errors), rather than
-///   being replaced by a default or a normalized value.
+/// - [`DialogControl::Text`], [`DialogControl::Password`], and [`DialogControl::Date`]
+///   produce [`DialogValue::Text`].
+/// - [`DialogControl::Number`] and [`DialogControl::Slider`] produce [`DialogValue::Number`]
+///   when their current text is a valid finite number. Partial or otherwise malformed numeric
+///   text is retained in [`raw_text`](Self::raw_text) and reported in [`errors`](Self::errors),
+///   rather than being replaced by a default or a normalized value.
 /// - [`DialogControl::Checkbox`] produces [`DialogValue::Bool`].
-/// - [`DialogControl::Choice`] produces [`DialogValue::Choice`], carrying both the
-///   selected `index` and its current `text`.
+/// - [`DialogControl::Choice`] and [`DialogControl::RadioGroup`] produce [`DialogValue::Choice`],
+///   carrying both the selected `index` and its current `text`.
+/// - [`DialogControl::ListBox`] produces [`DialogValue::Choice`] when `multi_select` is false
+///   and [`DialogValue::MultiChoice`] when `multi_select` is true.
 /// - [`DialogControl::Color`] produces [`DialogValue::Color`].
-/// - [`DialogControl::FilePicker`] produces [`DialogValue::FilePath`].
-/// - [`DialogControl::Table`] produces [`DialogValue::Table`] with every current row
+/// - [`DialogControl::FilePicker`] and [`DialogControl::FolderPicker`] produce
+///   [`DialogValue::FilePath`].
+/// - [`DialogControl::Table`] and [`DialogControl::TypedTable`] produce [`DialogValue::Table`] with every current row
 ///   and cell string; table cells do not have separate `raw_text` entries.
 /// - [`DialogControl::Fields`] produces [`DialogValue::Fields`], whose map is built by
 ///   recursively reading its child controls. [`DialogControl::Row`] and
 ///   [`DialogControl::Column`] are transparent containers and are recursively read at
 ///   their location without producing values of their own.
-/// - [`DialogControl::InfoText`] and [`DialogControl::Button`] have no form value.
+/// - [`DialogControl::Tabs`] produces [`DialogValue::Choice`] for the selected tab, and
+///   every page is read at its location like a `Column`, whichever tab shows.
+/// - [`DialogControl::InfoText`], [`DialogControl::StyledText`], [`DialogControl::Svg`],
+///   [`DialogControl::Button`], [`DialogControl::StyledButton`] and
+///   [`DialogControl::ImageButton`] have no form value.
 ///   Button activation remains a panel action, not a snapshot entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PanelSnapshot {
@@ -707,9 +1758,10 @@ pub struct PanelSnapshot {
     /// An unreadable value is omitted only with a corresponding entry in `errors`;
     /// the host never silently supplies the panel declaration's default instead.
     pub values: HashMap<String, DialogValue>,
-    /// Exact current text of every `Text`, `Number`, and `FilePicker` control, keyed
-    /// by control id, including controls reached through nested containers. Number
-    /// text is preserved verbatim even when it is partial or malformed.
+    /// Exact current text of every `Text`, `Number`, `Date`, `FilePicker` and
+    /// `FolderPicker` control, keyed by control id, including controls reached
+    /// through nested containers. Number text is preserved verbatim even when it is partial or
+    /// malformed.
     pub raw_text: HashMap<String, String>,
     /// Read-back problems, including duplicate or missing fields, values whose shape
     /// does not match the declared control, and malformed input. An empty vector is a
@@ -799,6 +1851,132 @@ mod tests {
         assert_eq!(response, restored_resp);
     }
 
+    /// API v56: `disabled` and `placeholders` trail a dialog and a panel, so
+    /// an older plugin's payload, which ends before them, decodes with
+    /// neither; a v56 payload carries both.
+    #[test]
+    fn open_state_trails_dialog_and_panel_definitions() {
+        #[derive(Serialize)]
+        struct DialogV55 {
+            title: String,
+            rows: Vec<DialogRow>,
+            submit_label: String,
+            cancel_label: String,
+            width: Option<f32>,
+            validate_on_submit: bool,
+        }
+        #[derive(Serialize)]
+        struct PanelV55 {
+            id: String,
+            title: String,
+            controls: Vec<DialogControl>,
+            width: Option<f32>,
+            command: Option<String>,
+            style: PanelStyle,
+        }
+        let length = DialogControl::Text {
+            id: "length".to_string(),
+            label: "Length".to_string(),
+            default: String::new(),
+        };
+        let old = DialogV55 {
+            title: "Pipe".to_string(),
+            rows: vec![DialogRow::single(length.clone())],
+            submit_label: "OK".to_string(),
+            cancel_label: "Cancel".to_string(),
+            width: None,
+            validate_on_submit: true,
+        };
+        let bytes = bincode::serialize(&old).expect("serialize v55 dialog");
+        let decoded: DialogDef = bincode::deserialize(&bytes).expect("decode v55 dialog");
+        assert!(decoded.validate_on_submit);
+        assert!(decoded.disabled.is_empty() && decoded.placeholders.is_empty());
+
+        let old = PanelV55 {
+            id: "pipe".to_string(),
+            title: "Pipe".to_string(),
+            controls: vec![length.clone()],
+            width: None,
+            command: None,
+            style: PanelStyle::Form,
+        };
+        let bytes = bincode::serialize(&old).expect("serialize v55 panel");
+        let decoded: PanelDef = bincode::deserialize(&bytes).expect("decode v55 panel");
+        assert_eq!(decoded.style, PanelStyle::Form);
+        assert!(decoded.disabled.is_empty() && decoded.placeholders.is_empty());
+
+        let dialog = DialogDef::new("Pipe")
+            .with_control(length.clone())
+            .disabled("length")
+            .placeholder("length", "drawn length");
+        let bytes = bincode::serialize(&dialog).expect("serialize dialog");
+        assert_eq!(
+            bincode::deserialize::<DialogDef>(&bytes).expect("decode"),
+            dialog
+        );
+        let panel = PanelDef::new("pipe", "Pipe")
+            .with_control(length)
+            .with_disabled("length")
+            .with_placeholder("length", "drawn length");
+        let bytes = bincode::serialize(&panel).expect("serialize panel");
+        assert_eq!(
+            bincode::deserialize::<PanelDef>(&bytes).expect("decode"),
+            panel
+        );
+
+        // API v63: so do the table column widths and sortable tables.
+        let columns = DialogDef::new("Pipe")
+            .column_widths("pipes", vec![1, 3])
+            .sortable_table("pipes");
+        let bytes = bincode::serialize(&columns).expect("serialize table columns");
+        assert_eq!(
+            bincode::deserialize::<DialogDef>(&bytes).expect("decode"),
+            columns
+        );
+        let columns = PanelDef::new("pipe", "Pipe")
+            .with_column_widths("pipes", vec![1, 3])
+            .with_sortable_table("pipes");
+        let bytes = bincode::serialize(&columns).expect("serialize panel columns");
+        assert_eq!(
+            bincode::deserialize::<PanelDef>(&bytes).expect("decode"),
+            columns
+        );
+
+        // API v60: so do the searchable dropdowns.
+        let search = DialogDef::new("Pipe").searchable("dn");
+        let bytes = bincode::serialize(&search).expect("serialize searchable dialog");
+        assert_eq!(
+            bincode::deserialize::<DialogDef>(&bytes).expect("decode"),
+            search
+        );
+        let search = PanelDef::new("pipe", "Pipe").with_searchable("dn");
+        let bytes = bincode::serialize(&search).expect("serialize searchable panel");
+        assert_eq!(
+            bincode::deserialize::<PanelDef>(&bytes).expect("decode"),
+            search
+        );
+
+        // API v59: the tooltips trail the placeholders the same way.
+        let tipped = DialogDef::new("Pipe").tooltip("length", "Measured on site");
+        let bytes = bincode::serialize(&tipped).expect("serialize tipped dialog");
+        assert_eq!(
+            bincode::deserialize::<DialogDef>(&bytes).expect("decode"),
+            tipped
+        );
+        let tipped = PanelDef::new("pipe", "Pipe").with_tooltip("length", "Measured on site");
+        let bytes = bincode::serialize(&tipped).expect("serialize tipped panel");
+        assert_eq!(
+            bincode::deserialize::<PanelDef>(&bytes).expect("decode"),
+            tipped
+        );
+
+        let json = serde_json::json!({
+            "title": "Pipe", "rows": [], "submit_label": "OK", "cancel_label": "Cancel"
+        });
+        let parsed: DialogDef = serde_json::from_value(json).expect("json without the fields");
+        assert!(parsed.disabled.is_empty() && parsed.placeholders.is_empty());
+    }
+
     #[test]
     fn styled_text_and_svg_roundtrip_and_are_appended_to_the_wire_enum() {
         // API v19: both variants ride at the enum tail, so every older
@@ -852,6 +2030,86 @@ mod tests {
             serde_json::to_value(TextStyle::Danger).expect("style json"),
             serde_json::json!("danger")
         );
+    }
+
+    #[test]
+    fn folder_picker_roundtrips_and_is_appended_to_the_wire_enum() {
+        // API v32: after the v19 tail, so every older variant keeps its tag.
+        let folder = DialogControl::FolderPicker {
+            id: "out".to_string(),
+            label: "Folder".to_string(),
+            default_path: "/plots".to_string(),
+        };
+        let bytes = bincode::serialize(&folder).expect("serialize control");
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 15);
+        assert_eq!(folder.id(), Some("out"));
+        let dialog = DialogDef::new("Export").with_control(folder);
+        let bytes = bincode::serialize(&dialog).expect("serialize dialog");
+        let restored: DialogDef = bincode::deserialize(&bytes).expect("deserialize dialog");
+        assert_eq!(dialog, restored);
+    }
+
+    #[test]
+    fn date_field_roundtrips_and_is_appended_to_the_wire_enum() {
+        // API v33: after FolderPicker (v32), so every older variant keeps its tag.
+        let date = DialogControl::Date {
+            id: "issued".to_string(),
+            label: "Issued".to_string(),
+            default: "26.11.2026".to_string(),
+            format: "DD.MM.YYYY".to_string(),
+        };
+        let bytes = bincode::serialize(&date).expect("serialize control");
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 16);
+        assert_eq!(date.id(), Some("issued"));
+        let dialog = DialogDef::new("Sheet").with_control(date);
+        let bytes = bincode::serialize(&dialog).expect("serialize dialog");
+        let restored: DialogDef = bincode::deserialize(&bytes).expect("deserialize dialog");
+        assert_eq!(dialog, restored);
+        // JSON tooling may leave the format out: the host's default applies.
+        let json = serde_json::json!({ "Date": { "id": "d", "label": "D", "default": "" } });
+        let parsed: DialogControl = serde_json::from_value(json).expect("format defaults");
+        assert!(matches!(parsed, DialogControl::Date { ref format, .. } if format.is_empty()));
+    }
+
+    #[test]
+    fn styled_button_roundtrips_and_is_appended_to_the_wire_enum() {
+        // API v36: after Date (v33), so every older variant keeps its tag.
+        let tab = DialogControl::StyledButton {
+            id: "page_text".to_string(),
+            label: "Text".to_string(),
+            style: ButtonStyle::Primary,
+            action: None,
+            align_h: None,
+            width: Some(140.0),
+        };
+        let bytes = bincode::serialize(&tab).expect("serialize control");
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 17);
+        assert_eq!(tab.id(), Some("page_text"));
+        let dialog = DialogDef::new("Tabs").with_control(tab);
+        let bytes = bincode::serialize(&dialog).expect("serialize dialog");
+        let restored: DialogDef = bincode::deserialize(&bytes).expect("deserialize dialog");
+        assert_eq!(dialog, restored);
+        // JSON tooling may leave the optional fields out: a normal button.
+        let json = serde_json::json!({ "StyledButton": { "id": "b", "label": "B" } });
+        let parsed: DialogControl = serde_json::from_value(json).expect("fields default");
+        assert!(matches!(
+            parsed,
+            DialogControl::StyledButton {
+                style: ButtonStyle::Normal,
+                action: None,
+                ..
+            }
+        ));
+        let json =
+            serde_json::json!({ "StyledButton": { "id": "b", "label": "B", "style": "primary" } });
+        let parsed: DialogControl = serde_json::from_value(json).expect("style by name");
+        assert!(matches!(
+            parsed,
+            DialogControl::StyledButton {
+                style: ButtonStyle::Primary,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1104,6 +2362,578 @@ mod tests {
         assert_eq!(restored, control);
     }
 
+    /// API v55: the typed table appends at the wire tail (tag 24) and
+    /// round-trips over bincode with its column kinds.
+    #[cfg(feature = "host")]
+    #[test]
+    fn typed_table_v55_wire_tail_is_pinned() {
+        let table = DialogControl::TypedTable {
+            id: "objects".to_owned(),
+            label: None,
+            headers: vec!["Name".to_owned(), "Size".to_owned(), "Note".to_owned()],
+            rows: vec![vec!["P1".to_owned(), "DN50".to_owned(), String::new()]],
+            allow_add: false,
+            allow_delete: false,
+            columns: vec![
+                TableColumnKind::ReadOnly,
+                TableColumnKind::Choice {
+                    options: vec!["DN50".to_owned(), "DN80".to_owned()],
+                },
+            ],
+        };
+        let bytes = bincode::serialize(&table).expect("serialize control");
+        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().expect("variant tag")), 24);
+        let back: DialogControl = bincode::deserialize(&bytes).expect("deserialize control");
+        assert_eq!(back, table);
+        assert_eq!(back.table_column_kinds().len(), 2);
+    }
+
+    /// API v57: tabs append at the wire tail (tag 25) and round-trip over
+    /// bincode with their pages.
+    #[cfg(feature = "host")]
+    #[test]
+    fn tabs_v57_wire_tail_is_pinned() {
+        let page = |id: &str| {
+            DialogControl::column(vec![DialogControl::Text {
+                id: id.to_owned(),
+                label: "Name".to_owned(),
+                default: String::new(),
+            }])
+        };
+        let tabs = DialogControl::Tabs {
+            id: "kind".to_owned(),
+            labels: vec!["Pipes".to_owned(), "Valves".to_owned()],
+            pages: vec![page("pipe"), page("valve")],
+            default_index: 1,
+        };
+        let bytes = bincode::serialize(&tabs).expect("serialize control");
+        assert_eq!(
+            u32::from_le_bytes(bytes[..4].try_into().expect("variant tag")),
+            25
+        );
+        let back: DialogControl = bincode::deserialize(&bytes).expect("deserialize control");
+        assert_eq!(back, tabs);
+        assert_eq!(back.id(), Some("kind"));
+    }
+
+    /// API v61: the host pickers append at the wire tail (tags 26 and 27),
+    /// the colour value at its own (tag 12); each round-trips over bincode.
+    /// A colour's text form reads back as the same colour.
+    #[cfg(feature = "host")]
+    #[test]
+    fn host_pickers_v61_wire_tail_is_pinned() {
+        let tag = |bytes: &[u8]| u32::from_le_bytes(bytes[..4].try_into().expect("variant tag"));
+        let layer = DialogControl::HostPicker {
+            id: "layer".to_owned(),
+            label: "Layer".to_owned(),
+            table: HostTable::Layer,
+            default: "0".to_owned(),
+        };
+        let color = DialogControl::CadColorPicker {
+            id: "color".to_owned(),
+            label: "Color".to_owned(),
+            default: CadColor::ByLayer,
+        };
+        for (control, expected) in [(layer, 26), (color, 27)] {
+            let bytes = bincode::serialize(&control).expect("serialize control");
+            assert_eq!(tag(&bytes), expected);
+            let back: DialogControl = bincode::deserialize(&bytes).expect("deserialize control");
+            assert_eq!(back, control);
+            assert!(back.id().is_some());
+        }
+        let value = DialogValue::CadColor(CadColor::Rgb([255, 128, 0]));
+        let bytes = bincode::serialize(&value).expect("serialize value");
+        assert_eq!(tag(&bytes), 12);
+        assert_eq!(
+            bincode::deserialize::<DialogValue>(&bytes).expect("deserialize value"),
+            value
+        );
+        for color in [
+            CadColor::ByLayer,
+            CadColor::ByBlock,
+            CadColor::Index(7),
+            CadColor::Rgb([255, 128, 0]),
+        ] {
+            assert_eq!(color.to_string().parse::<CadColor>(), Ok(color));
+        }
+        assert!("8,8".parse::<CadColor>().is_err());
+        assert!("256".parse::<CadColor>().is_err());
+    }
+
+    /// API v62: the multi-line text field appends at the wire tail (tag 28)
+    /// and round-trips over bincode.
+    #[cfg(feature = "host")]
+    #[test]
+    fn text_area_v62_wire_tail_is_pinned() {
+        let area = DialogControl::TextArea {
+            id: "note".to_owned(),
+            label: "Note".to_owned(),
+            default: "First line\nSecond line".to_owned(),
+            lines: 4,
+        };
+        let bytes = bincode::serialize(&area).expect("serialize control");
+        assert_eq!(
+            u32::from_le_bytes(bytes[..4].try_into().expect("variant tag")),
+            28
+        );
+        let back: DialogControl = bincode::deserialize(&bytes).expect("deserialize control");
+        assert_eq!(back, area);
+        assert_eq!(back.id(), Some("note"));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn list_row_accents_trail_v84_definitions_and_updates() {
+        let id = list_row_id("objects", 1);
+        let rgb = [16, 128, 255];
+        let dialog = DialogDef::new("Objects").sortable_table("details");
+        let panel = PanelDef::new("browse", "Objects").with_sortable_table("details");
+
+        // A v84 payload ends after sortable_tables, before the new map.
+        let empty = bincode::serialize(&HashMap::<String, [u8; 3]>::new()).unwrap();
+        let dialog_bytes = bincode::serialize(&dialog).unwrap();
+        let panel_bytes = bincode::serialize(&panel).unwrap();
+        let old_dialog = dialog_bytes.strip_suffix(empty.as_slice()).unwrap();
+        let old_panel = panel_bytes.strip_suffix(empty.as_slice()).unwrap();
+        assert_eq!(bincode::deserialize::<DialogDef>(old_dialog).unwrap(), dialog);
+        assert_eq!(bincode::deserialize::<PanelDef>(old_panel).unwrap(), panel);
+
+        let dialog = dialog.row_color(&id, rgb);
+        let panel = panel.with_row_color(&id, rgb);
+        assert_eq!(dialog.row_colors[&id], rgb);
+        assert_eq!(panel.row_colors[&id], rgb);
+        let bytes = bincode::serialize(&dialog).unwrap();
+        assert_eq!(bincode::deserialize::<DialogDef>(&bytes).unwrap(), dialog);
+        let bytes = bincode::serialize(&panel).unwrap();
+        assert_eq!(bincode::deserialize::<PanelDef>(&bytes).unwrap(), panel);
+
+        for update in [DialogValue::RowAccent(Some(rgb)), DialogValue::RowAccent(None)] {
+            let bytes = bincode::serialize(&update).unwrap();
+            assert_eq!(bytes[..4], 14u32.to_le_bytes());
+            assert_eq!(bincode::deserialize::<DialogValue>(&bytes).unwrap(), update);
+        }
+    }
+
+    /// API v84: a sized column appends at the control wire tail (tag 31)
+    /// and round-trips over bincode.
+    #[cfg(feature = "host")]
+    #[test]
+    fn sized_v84_wire_tail_is_pinned() {
+        let tag = |bytes: &[u8]| u32::from_le_bytes(bytes[..4].try_into().expect("variant tag"));
+        for width in [ControlWidth::Fixed(120.0), ControlWidth::Fill(2)] {
+            let sized = DialogControl::sized(width, vec![DialogControl::row(vec![])]);
+            let bytes = bincode::serialize(&sized).expect("serialize control");
+            assert_eq!(tag(&bytes), 31);
+            let back: DialogControl = bincode::deserialize(&bytes).expect("deserialize control");
+            assert_eq!(back, sized);
+            assert_eq!(back.id(), None);
+        }
+    }
+
+    /// API v79: the popup appends at the control wire tail (tag 30) and
+    /// round-trips over bincode; one without a trigger, or holding another
+    /// popup, is refused.
+    #[cfg(feature = "host")]
+    #[test]
+    fn popup_v79_wire_tail_is_pinned() {
+        let tag = |bytes: &[u8]| u32::from_le_bytes(bytes[..4].try_into().expect("variant tag"));
+        let trigger = DialogControl::Button {
+            id: "pick".to_owned(),
+            label: "Objects".to_owned(),
+            action: None,
+            align_h: None,
+            width: None,
+        };
+        let list = DialogControl::ListBox {
+            id: "tree".to_owned(),
+            label: String::new(),
+            options: vec!["A".to_owned(), "B".to_owned()],
+            default_selected: vec![],
+            multi_select: false,
+            height: Some(200.0),
+        };
+        let popup = DialogControl::Popup {
+            id: "objects".to_owned(),
+            controls: vec![trigger.clone(), list],
+            width: Some(300.0),
+        };
+        let bytes = bincode::serialize(&popup).expect("serialize control");
+        assert_eq!(tag(&bytes), 30);
+        let back: DialogControl = bincode::deserialize(&bytes).expect("deserialize control");
+        assert_eq!(back, popup);
+        assert_eq!(back.id(), Some("objects"));
+
+        let empty = DialogControl::Popup {
+            id: "empty".to_owned(),
+            controls: vec![],
+            width: None,
+        };
+        let bytes = bincode::serialize(&empty).expect("serialize control");
+        assert!(bincode::deserialize::<DialogControl>(&bytes).is_err());
+        let nested = DialogControl::Popup {
+            id: "outer".to_owned(),
+            controls: vec![trigger, DialogControl::column(vec![popup])],
+            width: None,
+        };
+        let bytes = bincode::serialize(&nested).expect("serialize control");
+        assert!(bincode::deserialize::<DialogControl>(&bytes).is_err());
+    }
+
+    /// API v64: the sketch appends at the control wire tail (tag 29), its
+    /// update at the value tail (tag 13); both round-trip over bincode, and
+    /// a drawing past the item cap is refused.
+    #[cfg(feature = "host")]
+    #[test]
+    fn sketch_v64_wire_tail_is_pinned() {
+        let tag = |bytes: &[u8]| u32::from_le_bytes(bytes[..4].try_into().expect("variant tag"));
+        let items = vec![
+            SketchItem::Line {
+                from: [0.0, 0.0],
+                to: [40.0, 20.0],
+                color: None,
+            },
+            SketchItem::Polyline {
+                points: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+                closed: true,
+                color: Some([255, 0, 0]),
+            },
+            SketchItem::Arc {
+                center: [20.0, 20.0],
+                radius: 5.0,
+                start: 0.0,
+                end: 90.0,
+                color: None,
+            },
+            SketchItem::Text {
+                at: [2.0, 2.0],
+                text: "DN25".to_owned(),
+                size: 12.0,
+                color: None,
+            },
+        ];
+        let sketch = DialogControl::Sketch {
+            id: "riser".to_owned(),
+            width: 120.0,
+            height: 80.0,
+            items: items.clone(),
+        };
+        let bytes = bincode::serialize(&sketch).expect("serialize control");
+        assert_eq!(tag(&bytes), 29);
+        let back: DialogControl = bincode::deserialize(&bytes).expect("deserialize control");
+        assert_eq!(back, sketch);
+        assert_eq!(back.id(), Some("riser"));
+
+        let value = DialogValue::Sketch(items);
+        let bytes = bincode::serialize(&value).expect("serialize value");
+        assert_eq!(tag(&bytes), 13);
+        assert_eq!(
+            bincode::deserialize::<DialogValue>(&bytes).expect("deserialize value"),
+            value
+        );
+
+        let line = SketchItem::Line {
+            from: [0.0, 0.0],
+            to: [1.0, 1.0],
+            color: None,
+        };
+        let too_many = DialogValue::Sketch(vec![line; MAX_SKETCH_ITEMS + 1]);
+        let bytes = bincode::serialize(&too_many).expect("serialize value");
+        assert!(bincode::deserialize::<DialogValue>(&bytes).is_err());
+    }
+
+    /// API v51 (stage S08): the host-paged table binding appends at the
+    /// wire tail (tag 23) without shifting any earlier variant, round-trips
+    /// over bincode, and carries a bound child source. A column list past
+    /// the cap is refused by the decoder.
+    #[test]
+    fn host_paged_table_v50_wire_tail_is_pinned() {
+        let tag = |control: &DialogControl| -> u32 {
+            let bytes = bincode::serialize(control).expect("serialize control");
+            u32::from_le_bytes(bytes[..4].try_into().expect("variant tag"))
+        };
+        let table = DialogControl::HostPagedTable {
+            id: "segments".to_owned(),
+            label: Some("Segments".to_owned()),
+            op: "entity.list@1".to_owned(),
+            args_json: r#"{"kind":"cogo_point"}"#.to_owned(),
+            columns: vec![
+                crate::dialog::HostTableColumn {
+                    id: "ref".to_owned(),
+                    label: "Handle".to_owned(),
+                    path: "ref".to_owned(),
+                    format: "text".to_owned(),
+                    ..Default::default()
+                },
+                crate::dialog::HostTableColumn {
+                    id: "description".to_owned(),
+                    label: "Description".to_owned(),
+                    path: "kind".to_owned(),
+                    format: "text".to_owned(),
+                    write: Some("/civil/description".to_owned()),
+                    ..Default::default()
+                },
+            ],
+            key_column: "ref".to_owned(),
+            tree: true,
+            grant_id: Some("抽奖-OCSGR1-1".to_owned()),
+            child: Some(crate::dialog::HostTableChild {
+                op: "entity.page@1".to_owned(),
+                args_json: r#"{"handle":"$row_key","collection":"/civil/point_numbers"}"#
+                    .to_owned(),
+            }),
+        };
+        assert_eq!(tag(&table), 23);
+        let bytes = bincode::serialize(&table).expect("serialize");
+        let restored: DialogControl = bincode::deserialize(&bytes).expect("decode");
+        assert_eq!(restored, table);
+        assert!(
+            crate::dialog::check_host_paged_table(
+                "segments",
+                Some(&"Segments".to_owned()),
+                "entity.list@1",
+                r#"{"kind":"cogo_point"}"#,
+                &[
+                    crate::dialog::HostTableColumn {
+                        id: "ref".to_owned(),
+                        label: "Handle".to_owned(),
+                        path: "ref".to_owned(),
+                        format: "text".to_owned(),
+                        ..Default::default()
+                    },
+                    crate::dialog::HostTableColumn {
+                        id: "description".to_owned(),
+                        label: "Description".to_owned(),
+                        path: "kind".to_owned(),
+                        format: "text".to_owned(),
+                        write: Some("/civil/description".to_owned()),
+                        ..Default::default()
+                    },
+                ],
+                "ref",
+                Some(&"抽奖-OCSGR1-1".to_owned()),
+            )
+            .is_ok(),
+            "the pinned binding passes its checks"
+        );
+        // The earlier v37 tail keeps its tags.
+        assert_eq!(
+            tag(&DialogControl::Password {
+                id: "pw".to_owned(),
+                label: String::new(),
+                default: String::new(),
+            }),
+            21
+        );
+        assert_eq!(
+            tag(&DialogControl::ImageButton {
+                id: "ib".to_owned(),
+                label: None,
+                svg: String::new(),
+                height: None,
+                action: None,
+            }),
+            22
+        );
+        assert_eq!(
+            tag(&DialogControl::ImageButton {
+                id: "ib".to_owned(),
+                label: None,
+                svg: String::new(),
+                height: None,
+                action: None,
+            }),
+            22
+        );
+        // A column list past the cap refuses at the decoder.
+        let wide = DialogControl::HostPagedTable {
+            id: "wide".to_owned(),
+            label: None,
+            op: "entity.list@1".to_owned(),
+            args_json: "{}".to_owned(),
+            columns: (0..=MAX_HOST_TABLE_COLUMNS)
+                .map(|index| crate::dialog::HostTableColumn {
+                    id: format!("c{index}"),
+                    label: String::new(),
+                    path: String::new(),
+                    format: "text".to_owned(),
+                    ..Default::default()
+                })
+                .collect(),
+            key_column: "c0".to_owned(),
+            tree: false,
+            grant_id: None,
+            child: None,
+        };
+        let bytes = bincode::serialize(&wide).expect("serialize");
+        assert!(bincode::deserialize::<DialogControl>(&bytes).is_err());
+    }
+
+    /// The appended read columns (API v52): a column that names a read
+    /// path and an element index round-trips over bincode with its tag
+    /// unchanged, and a legacy column payload — one that ends after the
+    /// fields the older bindings knew — decodes with the read path and
+    /// index both absent.
+    #[test]
+    fn host_table_column_read_path_and_index_round_trip() {
+        let column = crate::dialog::HostTableColumn {
+            id: "easting".to_owned(),
+            label: "Easting (X)".to_owned(),
+            path: "ref".to_owned(),
+            format: "number".to_owned(),
+            read: Some("/civil/position".to_owned()),
+            index: Some(0),
+            ..Default::default()
+        };
+        let bytes = bincode::serialize(&column).expect("serialize column");
+        let restored: crate::dialog::HostTableColumn =
+            bincode::deserialize(&bytes).expect("decode column");
+        assert_eq!(restored, column);
+
+        // The older payload: the five fields a column serialized before the
+        // read path existed, ending directly after them.
+        let legacy = {
+            let mut bytes = bincode::serialize(&"easting".to_string()).unwrap();
+            bytes.extend_from_slice(&bincode::serialize(&"Easting (X)".to_string()).unwrap());
+            bytes.extend_from_slice(&bincode::serialize(&"ref".to_string()).unwrap());
+            bytes.extend_from_slice(&bincode::serialize(&"number".to_string()).unwrap());
+            bytes.extend_from_slice(
+                &bincode::serialize(&Some("/civil/number".to_string())).unwrap(),
+            );
+            bytes
+        };
+        let older: crate::dialog::HostTableColumn =
+            bincode::deserialize(&legacy).expect("the older payload decodes");
+        assert_eq!(older.read, None, "the older payload carries no read path");
+        assert_eq!(older.index, None, "the older payload carries no index");
+    }
+
+    /// API v51 (stage S08): the v7 `UpdatePanel` request keeps its value-map
+    /// payload and its discriminant byte-for-byte, and the two optional
+    /// direct-edit fields (`cell_errors`, `kpis`) ride the new
+    /// `UpdatePanelValues` request appended at the enum's tail. A payload
+    /// that carries them decodes with them; a v51-shaped payload without
+    /// them decodes with both empty; and [`UpdatePanelValues::check`]
+    /// refuses an over-cap payload.
+    #[test]
+    fn update_panel_values_decode_legacy_payloads_and_carry_the_fields() {
+        use crate::ipc::protocol::{PluginRequest, PluginResponse};
+        let tag = |request: &PluginRequest| -> u32 {
+            let bytes = bincode::serialize(request).expect("serialize request");
+            u32::from_le_bytes(bytes[..4].try_into().expect("variant tag"))
+        };
+        let mut values = std::collections::HashMap::new();
+        values.insert("length".to_owned(), DialogValue::Text("2.5".to_owned()));
+        // The v7 request keeps its discriminant and its map payload.
+        let plain: PluginRequest = PluginRequest::UpdatePanel {
+            panel_id: "panel".to_owned(),
+            values: values.clone(),
+        };
+        assert_eq!(tag(&plain), 52, "the request keeps its v7 discriminant");
+        let restored: PluginRequest =
+            bincode::deserialize(&bincode::serialize(&plain).unwrap()).expect("decode");
+        match restored {
+            PluginRequest::UpdatePanel { panel_id, values } => {
+                assert_eq!(panel_id, "panel");
+                assert_eq!(values.get("length"), Some(&DialogValue::Text("2.5".to_owned())));
+            }
+            other => panic!("the v7 request decodes as itself, got {other:?}"),
+        }
+        // A v7-shaped byte stream — the map alone, as every plugin since v7
+        // encodes it — decodes exactly as the plugin sent it.
+        let legacy_bytes = {
+            let mut bytes = 52u32.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&bincode::serialize(&"panel".to_string()).unwrap());
+            bytes.extend_from_slice(&bincode::serialize(&values).unwrap());
+            bytes
+        };
+        match bincode::deserialize::<PluginRequest>(&legacy_bytes) {
+            Ok(PluginRequest::UpdatePanel { values: decoded, .. }) => {
+                assert_eq!(decoded, values);
+            }
+            other => panic!("a v7 payload decodes, got {other:?}"),
+        }
+        // The v51 request with the fields decodes with them.
+        let with_fields = PluginRequest::UpdatePanelValues {
+            panel_id: "panel".to_owned(),
+            values: crate::dialog::UpdatePanelValues {
+                values: values.clone(),
+                cell_errors: vec![crate::dialog::PanelCellError {
+                    path: "/civil/description".to_owned(),
+                    code: "Conflict".to_owned(),
+                    message: "stale revision".to_owned(),
+                }],
+                kpis: vec![crate::dialog::PanelKpi {
+                    label: "rev".to_owned(),
+                    value: "41".to_owned(),
+                }],
+            },
+        };
+        let bytes = bincode::serialize(&with_fields).expect("serialize");
+        match bincode::deserialize::<PluginRequest>(&bytes) {
+            Ok(PluginRequest::UpdatePanelValues { values: payload, .. }) => {
+                assert_eq!(payload.values, values);
+                assert_eq!(payload.cell_errors.len(), 1);
+                assert_eq!(payload.kpis.len(), 1);
+            }
+            other => panic!("the v51 request decodes as itself, got {other:?}"),
+        }
+        // A v51 payload without the fields decodes with both empty: the
+        // sender may omit them.
+        let without_fields = PluginRequest::UpdatePanelValues {
+            panel_id: "panel".to_owned(),
+            values: crate::dialog::UpdatePanelValues::from_values(values.clone()),
+        };
+        let bytes = bincode::serialize(&without_fields).expect("serialize");
+        match bincode::deserialize::<PluginRequest>(&bytes) {
+            Ok(PluginRequest::UpdatePanelValues { values: payload, .. }) => {
+                assert!(payload.cell_errors.is_empty() && payload.kpis.is_empty());
+                assert_eq!(payload.check(), Ok(()));
+            }
+            other => panic!("the v51 request decodes as itself, got {other:?}"),
+        }
+        // The old method's payload is byte-identical to before the request.
+        assert_eq!(
+            bincode::serialize(&plain).unwrap(),
+            legacy_bytes,
+            "the v7 request encodes byte-for-byte as it always has"
+        );
+        // The caps: a payload past the entry cap is refused by the decoder
+        // itself, and an over-long text by `check` with a reason.
+        let over_cap = crate::dialog::UpdatePanelValues {
+            values: values.clone(),
+            cell_errors: (0..=crate::dialog::MAX_PANEL_VALUE_ENTRIES)
+                .map(|index| crate::dialog::PanelCellError {
+                    path: format!("p{index}"),
+                    code: "Code".to_owned(),
+                    message: String::new(),
+                })
+                .collect(),
+            kpis: Vec::new(),
+        };
+        let bytes = bincode::serialize(&PluginRequest::UpdatePanelValues {
+            panel_id: "panel".to_owned(),
+            values: over_cap,
+        })
+        .expect("the frame carries the payload");
+        assert!(
+            bincode::deserialize::<PluginRequest>(&bytes).is_err(),
+            "a payload past the entry cap is refused before it allocates"
+        );
+        let long = "x".repeat(MAX_HOST_TABLE_TEXT_LEN + 1);
+        assert!(crate::dialog::UpdatePanelValues {
+            values: std::collections::HashMap::new(),
+            cell_errors: vec![crate::dialog::PanelCellError {
+                path: long,
+                code: "Code".to_owned(),
+                message: String::new(),
+            }],
+            kpis: Vec::new(),
+        }
+        .check()
+        .is_err());
+        let _ = &PluginResponse::PanelUpdated(true);
+    }
+
     /// A payload nesting past the budget is REFUSED instead of overflowing the
     /// decoding thread's stack (which aborts the whole host/runner process).
     #[test]
@@ -1185,5 +3015,84 @@ mod tests {
         }))
         .expect("default style");
         assert_eq!(parsed_default.style, PanelStyle::Palette);
+    }
+
+    #[test]
+    fn api_v37_controls_and_validate_on_submit_roundtrip() {
+        let tag = |control: &DialogControl| -> u32 {
+            let bytes = bincode::serialize(control).expect("serialize control");
+            u32::from_le_bytes(bytes[..4].try_into().expect("variant tag"))
+        };
+        let slider = DialogControl::Slider {
+            id: "sl".to_string(),
+            label: "Opacity".to_string(),
+            default: 50.0,
+            min: 0.0,
+            max: 100.0,
+            step: Some(5.0),
+        };
+        let radio = DialogControl::RadioGroup {
+            id: "rg".to_string(),
+            label: "Material".to_string(),
+            options: vec!["Steel".into(), "Timber".into()],
+            default_index: 1,
+            horizontal: true,
+        };
+        let listbox = DialogControl::ListBox {
+            id: "lb".to_string(),
+            label: "Layers".to_string(),
+            options: vec!["0".into(), "WALLS".into(), "DIMS".into()],
+            default_selected: vec![0, 2],
+            multi_select: true,
+            height: Some(140.0),
+        };
+        let password = DialogControl::Password {
+            id: "pw".to_string(),
+            label: "Password".to_string(),
+            default: String::new(),
+        };
+        let img_btn = DialogControl::ImageButton {
+            id: "ib".to_string(),
+            label: Some("Pick".to_string()),
+            svg: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"/>".to_string(),
+            height: Some(32.0),
+            action: Some("pick_pt".to_string()),
+        };
+
+        // After StyledButton (17, API v36).
+        assert_eq!(tag(&slider), 18);
+        assert_eq!(tag(&radio), 19);
+        assert_eq!(tag(&listbox), 20);
+        assert_eq!(tag(&password), 21);
+        assert_eq!(tag(&img_btn), 22);
+
+        let val_multi = DialogValue::MultiChoice {
+            indices: vec![0, 2],
+            texts: vec!["0".into(), "DIMS".into()],
+        };
+        let val_bytes = bincode::serialize(&val_multi).expect("serialize MultiChoice");
+        assert_eq!(u32::from_le_bytes(val_bytes[..4].try_into().unwrap()), 11);
+        let restored_val: DialogValue = bincode::deserialize(&val_bytes).expect("decode MultiChoice");
+        assert_eq!(restored_val, val_multi);
+
+        let dlg = DialogDef::new("V36")
+            .validate_on_submit(true)
+            .with_control(slider)
+            .with_control(radio)
+            .with_control(listbox)
+            .with_control(password)
+            .with_control(img_btn);
+        let bytes = bincode::serialize(&dlg).expect("serialize dialog");
+        let restored: DialogDef = bincode::deserialize(&bytes).expect("decode dialog");
+        assert_eq!(restored, dlg);
+        assert!(restored.validate_on_submit);
+
+        // Legacy bincode payload without trailing validate_on_submit bool (1 byte omitted)
+        let plain = DialogDef::new("Old");
+        let full_bytes = bincode::serialize(&plain).expect("serialize plain dialog");
+        let legacy_bytes = &full_bytes[..full_bytes.len() - 1];
+        let legacy_restored: DialogDef =
+            bincode::deserialize(legacy_bytes).expect("legacy dialog decodes cleanly");
+        assert!(!legacy_restored.validate_on_submit);
     }
 }

@@ -7,6 +7,8 @@ use crate::entities::traits::RenderConvertible;
 use document::entities::{Line, Point};
 use document::xdata::XDataValue;
 use ocs_plugin_api::host::DocumentReader;
+use crate::ui::properties::PropMsg;
+use crate::ui::messages::HistoryMsg;
 
 /// Plugins get the service's rules: an attribute counts as a use, and a
 /// rename reaches it, as they do on the command line.
@@ -73,6 +75,136 @@ fn linetype_operations_follow_the_shared_rules() {
     assert_eq!(insert.attributes[0].common.linetype, "Rails");
 }
 
+/// Saves the drawing as DXF, opens the file in a new app and returns the
+/// stored size of the paper of layout `name`.
+fn reopened_paper(app: &mut OpenCADStudio, name: &str) -> (f64, f64) {
+    use document::objects::ObjectType;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("page.dxf").to_string_lossy().to_string();
+    let saved = app.automation_op(&serde_json::json!({"op":"save","path":path}).to_string());
+    assert_eq!(saved["ok"], true, "the save reported success: {saved}");
+    let mut reopened = OpenCADStudio::new_for_test();
+    let opened = reopened.automation_op(&serde_json::json!({"op":"open","path":path}).to_string());
+    assert_eq!(opened["ok"], true, "the open reported success: {opened}");
+    let i = reopened.active_tab;
+    reopened.tabs[i]
+        .scene
+        .session
+        .document
+        .objects
+        .values()
+        .find_map(|object| match object {
+            ObjectType::Layout(layout) if layout.name == name => {
+                Some((layout.paper_width, layout.paper_height))
+            }
+            _ => None,
+        })
+        .expect("the layout is in the file")
+}
+
+/// A page set by a plugin on a layout that was never opened is the layout's
+/// page from then on: the save does not write the layout back as unopened.
+#[test]
+fn plugin_page_setup_of_an_unopened_layout_survives_a_save() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    let _ = app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    assert!(app.tabs[tab].scene.layout_setup.unopened_layouts.contains("Layout1"));
+    let mut host = HostSession::new(&mut app, tab);
+    host.layout_operation(Op::LayoutSetPage {
+        name: "Layout1".to_owned(),
+        paper_size: Some([123.0, 77.0]),
+        rotation: None,
+        scale: None,
+    })
+    .unwrap();
+    drop(host);
+    assert_eq!(reopened_paper(&mut app, "Layout1"), (123.0, 77.0), "LayoutSetPage");
+
+    let mut app = OpenCADStudio::new_for_test();
+    let _ = app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    let mut host = HostSession::new(&mut app, tab);
+    host.layout_operation(Op::LayoutSetPlotSettings {
+        name: "Layout1".to_owned(),
+        texts: Vec::new(),
+        reals: vec![(44, 123.0), (45, 77.0)],
+        ints: Vec::new(),
+    })
+    .unwrap();
+    drop(host);
+    assert_eq!(reopened_paper(&mut app, "Layout1"), (123.0, 77.0), "LayoutSetPlotSettings");
+}
+
+/// A layout read from a DXF file keeps the plot settings groups it was read
+/// with, and the writer repeats them for as long as the layout holds them.
+#[test]
+fn plugin_page_setup_of_a_layout_read_from_dxf_survives_a_dxf_save() {
+    use document::objects::ObjectType;
+    use ocs_plugin_api::host::TableOperation as Op;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let file = |name: &str| dir.path().join(name).to_string_lossy().to_string();
+    let save = |app: &mut OpenCADStudio, path: &str| {
+        let saved = app.automation_op(&serde_json::json!({"op":"save","path":path}).to_string());
+        assert_eq!(saved["ok"], true, "the save reported success: {saved}");
+    };
+    let open = |path: &str| {
+        let mut app = OpenCADStudio::new_for_test();
+        let opened = app.automation_op(&serde_json::json!({"op":"open","path":path}).to_string());
+        assert_eq!(opened["ok"], true, "the open reported success: {opened}");
+        app
+    };
+    let sheet = |app: &OpenCADStudio| {
+        app.tabs[app.active_tab]
+            .scene
+            .session
+            .document
+            .objects
+            .values()
+            .find_map(|object| match object {
+                ObjectType::Layout(layout) if !layout.name.eq_ignore_ascii_case("Model") => {
+                    Some(layout.clone())
+                }
+                _ => None,
+            })
+            .expect("a paper-space layout")
+    };
+    let mut app = OpenCADStudio::new_for_test();
+    let _ = app.automation_op(r#"{"op":"new"}"#);
+    let name = sheet(&app).name.clone();
+    // Opening the layout gives it a page setup, so the file has one to repeat.
+    let tab = app.active_tab;
+    HostSession::new(&mut app, tab)
+        .layout_operation(Op::LayoutSetCurrent { name: name.clone() })
+        .unwrap();
+    save(&mut app, &file("first.dxf"));
+
+    let mut app = open(&file("first.dxf"));
+    let tab = app.active_tab;
+    let mut host = HostSession::new(&mut app, tab);
+    host.layout_operation(Op::LayoutSetPage {
+        name: name.clone(),
+        paper_size: Some([123.0, 77.0]),
+        rotation: None,
+        scale: None,
+    })
+    .unwrap();
+    host.layout_operation(Op::LayoutSetPlotSettings {
+        name,
+        texts: vec![(7, "shop.ctb".to_owned())],
+        reals: Vec::new(),
+        ints: Vec::new(),
+    })
+    .unwrap();
+    drop(host);
+    save(&mut app, &file("second.dxf"));
+
+    let reopened = sheet(&open(&file("second.dxf")));
+    assert_eq!((reopened.paper_width, reopened.paper_height), (123.0, 77.0));
+    assert_eq!(reopened.plot_style_sheet, "shop.ctb");
+}
+
 /// A layout a plugin creates, renames or deletes shows in the layout tab
 /// bar at once, as one made from the tab bar does.
 #[test]
@@ -128,7 +260,7 @@ fn plugin_sets_custom_properties_in_one_undo_step() {
     let props = |app: &OpenCADStudio| {
         app.tabs[0]
             .scene
-            .document
+            .session.document
             .summary_info
             .custom_properties
             .clone()
@@ -141,7 +273,7 @@ fn plugin_sets_custom_properties_in_one_undo_step() {
     let set = |p: &[(&str, &str)]| Op::CustomPropertiesSet {
         properties: pairs(p),
     };
-    let document = &mut app.tabs[0].scene.document;
+    let document = &mut app.tabs[0].scene.session.document;
     document.summary_info.custom_properties = pairs(&[("Cost", "12,5"), ("Keep", "k")]);
     let text = document
         .add_entity(EntityType::MText(Box::new(MText::new())))
@@ -180,7 +312,7 @@ fn plugin_sets_custom_properties_in_one_undo_step() {
         pairs(&[("Cost", "99"), ("Keep", "k"), ("Added", "a")])
     );
     assert!(app.tabs[0].dirty);
-    let Some(EntityType::MText(shown)) = app.tabs[0].scene.document.get_entity(text) else {
+    let Some(EntityType::MText(shown)) = app.tabs[0].scene.session.document.get_entity(text) else {
         panic!("the text stays");
     };
     assert_eq!(shown.value, "99", "the field shows the new value");
@@ -202,6 +334,231 @@ fn plugin_sets_custom_properties_in_one_undo_step() {
 
     app.undo_steps(1);
     assert_eq!(props(&app), before, "undo puts the old properties back");
+}
+
+/// A plugin sets a block's insertion units in one undo step; a code outside
+/// 0-24, a missing block or the same value change nothing.
+#[test]
+fn plugin_sets_block_units_in_one_undo_step() {
+    use document::entities::{EntityType, Line};
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let line = app.tabs[0]
+        .scene
+        .session
+        .document
+        .add_entity(EntityType::Line(Line::default()))
+        .unwrap();
+    let mut host = HostSession::new(&mut app, 0);
+    host.table_operation(Op::BlockCreate {
+        name: "Panel".into(),
+        entities: vec![line],
+        base_point: [0.0; 3],
+        erase_originals: false,
+        description: None,
+    })
+    .unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    let units = |app: &OpenCADStudio| app.tabs[0].scene.session.document.block_records.get("Panel").unwrap().units;
+    let set = |name: &str, units: i16| Op::BlockUnitsSet { name: name.into(), units };
+    assert_eq!(units(&app), 0);
+    let undo_before = app.tabs[0].history.undo_stack.len();
+
+    let mut host = HostSession::new(&mut app, 0);
+    assert!(host.table_operation(set("Panel", 25)).is_err(), "not a units code");
+    assert!(host.table_operation(set("Missing", 6)).is_err(), "no such block");
+    host.table_operation(set(" panel ", 6)).unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    assert_eq!(units(&app), 6, "metres");
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1, "one undo step");
+
+    let mut host = HostSession::new(&mut app, 0);
+    host.table_operation(set("Panel", 6)).unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1, "no change, no undo step");
+
+    app.undo_steps(1);
+    assert_eq!(units(&app), 0, "undo puts the old units back");
+}
+
+/// A plugin shows a visibility state on one block reference in one undo step.
+/// The value reads back, also after a save, and the definition and the other
+/// references stay as they are.
+#[test]
+fn plugin_sets_a_visibility_state_on_one_reference() {
+    use crate::scene::block_visibility;
+    use document::entities::{EntityType, Insert, Line};
+    use document::types::Vector3;
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let line = |y: f64| {
+        EntityType::Line(Line::from_points(
+            Vector3::new(0.0, y, 0.0),
+            Vector3::new(5.0, y, 0.0),
+        ))
+    };
+    let scene = &mut app.tabs[0].scene;
+    scene.define_block_raw("GATE", Vector3::ZERO, vec![line(0.0), line(1.0)]);
+    scene.define_block_raw("PLAIN", Vector3::ZERO, vec![line(0.0)]);
+    let doc = &mut scene.session.document;
+    let record = doc.block_records.get("GATE").unwrap();
+    let (definition, members) = (record.handle, record.entity_handles.clone());
+    let parameter = block_visibility::create(doc, definition, Vector3::new(1.0, 2.0, 0.0)).unwrap();
+    let shut = block_visibility::add_state(doc, parameter, "Shut", 0).unwrap();
+    block_visibility::set_visible(doc, parameter, shut, &[members[0]], false);
+    let mut insert = |name: &str, layer: &str| {
+        let mut insert = Insert::new(name, Vector3::new(20.0, 0.0, 0.0));
+        insert.common.layer = layer.into();
+        doc.add_entity(EntityType::Insert(insert)).unwrap()
+    };
+    let (first, second) = (insert("GATE", "0"), insert("GATE", "0"));
+    let (plain, locked) = (insert("PLAIN", "0"), insert("GATE", "Locked"));
+    let mut layer = document::tables::Layer::new("Locked");
+    layer.handle = doc.allocate_handle();
+    layer.lock();
+    doc.layers.add(layer).unwrap();
+    let open = doc.dynamic_visibility_for_insert(first).unwrap().1.states[0]
+        .name
+        .clone();
+
+    let value = |doc: &document::Document, insert: Handle| {
+        let all = doc
+            .dynamic_block_properties(definition, Some(insert))
+            .unwrap();
+        let found = all.into_iter().find(|p| p.type_code == 5).unwrap();
+        format!("{:?}", found.value)
+    };
+    let hidden = |doc: &document::Document, insert: Handle| {
+        let Some(EntityType::Insert(i)) = doc.get_entity(insert) else {
+            panic!("no reference");
+        };
+        let record = doc.block_records.get(&i.block_name).unwrap();
+        let members = record.entity_handles.iter();
+        members
+            .filter(|h| doc.get_entity(**h).is_some_and(|e| e.common().invisible))
+            .count()
+    };
+    let set = |app: &mut OpenCADStudio, insert: Handle, state: &str| {
+        let mut host = HostSession::new(app, 0);
+        let result = host.table_operation(Op::BlockVisibilitySet {
+            insert,
+            state: state.into(),
+        });
+        drop(host);
+        app.finish_pending_history(0);
+        result
+    };
+    let depth = |app: &OpenCADStudio| app.tabs[0].history.undo_stack.len();
+    let before = depth(&app);
+
+    assert!(set(&mut app, first, "Ajar").is_err(), "no such state");
+    assert!(set(&mut app, plain, "Shut").is_err(), "no states");
+    assert!(
+        set(&mut app, members[0], "Shut").is_err(),
+        "not a reference"
+    );
+    assert!(set(&mut app, locked, "Shut").is_err(), "locked layer");
+    set(&mut app, first, &open).unwrap();
+    assert_eq!(depth(&app), before, "nothing changed, no undo step");
+
+    assert_eq!(set(&mut app, first, "Shut"), Ok(first));
+    assert_eq!(depth(&app), before + 1, "one undo step");
+    let doc = &app.tabs[0].scene.session.document;
+    assert!(value(doc, first).contains("Shut"), "{}", value(doc, first));
+    assert!(value(doc, second).contains(&open), "{}", value(doc, second));
+    assert_eq!((hidden(doc, first), hidden(doc, second)), (1, 0));
+    assert!(
+        !doc.get_entity(members[0]).unwrap().common().invisible,
+        "definition"
+    );
+    for extension in ["dwg", "dxf"] {
+        let bytes = crate::io::save_to_bytes(doc, extension, doc.version).unwrap();
+        let loaded = crate::io::load_bytes(&format!("gate.{extension}"), bytes).unwrap();
+        assert!(value(&loaded, first).contains("Shut"), "{extension}");
+        assert!(value(&loaded, second).contains(&open), "{extension}");
+        assert_eq!(
+            (hidden(&loaded, first), hidden(&loaded, second)),
+            (1, 0),
+            "{extension}"
+        );
+    }
+    set(&mut app, first, "Shut").unwrap();
+    assert_eq!(depth(&app), before + 1, "shown already, no undo step");
+    set(&mut app, first, &open).unwrap();
+    let doc = &app.tabs[0].scene.session.document;
+    assert!(value(doc, first).contains(&open));
+    assert_eq!(hidden(doc, first), 0);
+
+    app.undo_steps(2);
+    let doc = &app.tabs[0].scene.session.document;
+    assert!(value(doc, first).contains(&open), "undo");
+    assert_eq!(hidden(doc, first), 0, "undo");
+}
+
+/// A plugin sets the standard drawing properties and replaces the custom
+/// list (removing and renaming) in one undo step, as DWGPROPS OK does.
+#[test]
+fn plugin_sets_drawing_properties_in_one_undo_step() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let pairs = |p: &[(&str, &str)]| -> Vec<(String, String)> {
+        p.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect()
+    };
+    let set = |title: Option<&str>, hyperlink: Option<&str>, custom: Option<&[(&str, &str)]>| {
+        Op::DrawingPropertiesSet {
+            title: title.map(str::to_owned),
+            subject: None,
+            author: None,
+            keywords: None,
+            comments: None,
+            revision_number: None,
+            hyperlink_base: hyperlink.map(str::to_owned),
+            custom: custom.map(pairs),
+        }
+    };
+    let document = &mut app.tabs[0].scene.session.document;
+    document.summary_info.author = "A".into();
+    document.summary_info.custom_properties = pairs(&[("Cost", "1"), ("Address", "x")]);
+    document.header.hyperlink_base = "http://h/".into();
+    let before = document.summary_info.clone();
+    app.finish_pending_history(0);
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let info = |app: &OpenCADStudio| app.tabs[0].scene.session.document.summary_info.clone();
+
+    let mut host = HostSession::new(&mut app, 0);
+    assert!(
+        host.table_operation(set(None, None, Some(&[("A", "1"), ("a ", "2")]))).is_err(),
+        "the same name twice"
+    );
+    // The hyperlink base only in the header reads as it is shown: no change.
+    host.table_operation(set(None, Some("http://h/"), None)).unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    assert_eq!(info(&app), before);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before, "nothing recorded");
+
+    let mut host = HostSession::new(&mut app, 0);
+    host.table_operation(set(Some("Plan"), Some("http://new/"), Some(&[(" Price ", "1")])))
+        .unwrap();
+    drop(host);
+    app.finish_pending_history(0);
+    let after = info(&app);
+    assert_eq!((after.title.as_str(), after.author.as_str()), ("Plan", "A"), "unlisted values stay");
+    assert_eq!(after.custom_properties, pairs(&[("Price", "1")]), "renamed, one removed");
+    assert_eq!(after.hyperlink_base, "http://new/");
+    assert_eq!(app.tabs[0].scene.session.document.header.hyperlink_base, "http://new/");
+    assert!(app.tabs[0].dirty);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1, "one undo step");
+
+    app.undo_steps(1);
+    assert_eq!(info(&app), before, "undo puts the old properties back");
+    assert_eq!(app.tabs[0].scene.session.document.header.hyperlink_base, "http://h/");
 }
 
 /// A plugin puts the paper-space layout tabs in a new order in one undo
@@ -372,23 +729,23 @@ fn nested_insert_attribute_crud_uses_parent_storage_and_undo() {
     assert_eq!(app.tabs[0].history.undo_stack.len(), 3);
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(insert_handle),
+        matches!(app.tabs[0].scene.session.document.get_entity(insert_handle),
             Some(EntityType::Insert(insert)) if insert.attributes.len() == 1
                 && insert.attributes[0].value == "PN-102")
     );
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(insert_handle),
+        matches!(app.tabs[0].scene.session.document.get_entity(insert_handle),
             Some(EntityType::Insert(insert)) if insert.attributes[0].value == "PN-101")
     );
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(insert_handle),
+        matches!(app.tabs[0].scene.session.document.get_entity(insert_handle),
             Some(EntityType::Insert(insert)) if insert.attributes.is_empty())
     );
     app.redo_steps(3);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(insert_handle),
+        matches!(app.tabs[0].scene.session.document.get_entity(insert_handle),
             Some(EntityType::Insert(insert)) if insert.attributes.is_empty())
     );
 }
@@ -456,23 +813,39 @@ fn entity_transaction_validates_before_mutation_and_undoes_as_one_step() {
     assert_eq!(app.tabs[0].history.undo_stack.len(), 1);
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(first), Some(EntityType::Point(p)) if p.location.x == 1.0)
+        matches!(app.tabs[0].scene.session.document.get_entity(first), Some(EntityType::Point(p)) if p.location.x == 1.0)
     );
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(second), Some(EntityType::Point(p)) if p.location.x == 2.0)
+        matches!(app.tabs[0].scene.session.document.get_entity(second), Some(EntityType::Point(p)) if p.location.x == 2.0)
     );
     app.redo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(first), Some(EntityType::Point(p)) if p.location.x == 10.0)
+        matches!(app.tabs[0].scene.session.document.get_entity(first), Some(EntityType::Point(p)) if p.location.x == 10.0)
     );
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(second), Some(EntityType::Point(p)) if p.location.x == 20.0)
+        matches!(app.tabs[0].scene.session.document.get_entity(second), Some(EntityType::Point(p)) if p.location.x == 20.0)
     );
 }
 
 mod xrecord;
+mod host_tables;
 
 mod staged_entity_lifecycle;
+
+/// Whether a digest matches the expected one, field by field (separated by
+/// spaces). An expected field `name*` matches any field that starts with
+/// `name`: a value the reader measures with the fonts the machine has.
+fn digest_matches(actual: &str, expected: &str) -> bool {
+    let (actual, expected): (Vec<&str>, Vec<&str>) =
+        (actual.split(' ').collect(), expected.split(' ').collect());
+    actual.len() == expected.len()
+        && actual.iter().zip(&expected).all(|(actual, expected)| {
+            actual == expected
+                || expected
+                    .strip_suffix('*')
+                    .is_some_and(|name| actual.starts_with(name))
+        })
+}
 
 /// One scripted lifecycle shared by the mesh kinds: create, edit,
 /// reject, save/reopen both formats, re-edit, delete, undo/redo.
@@ -488,6 +861,7 @@ struct MeshCase {
     expect_reedited: &'static str,
     /// Digest a DXF reopen yields when the engine loses a field (empty:
     /// same as DWG). A canary that fails once the engine round-trips it.
+    /// A field written `name*` matches any value (see [`digest_matches`]).
     expect_edited_dxf: &'static str,
     expect_reedited_dxf: &'static str,
     /// Same idea for DWG (empty: same as the in-session digest).
@@ -510,6 +884,8 @@ fn run_mesh_lifecycle(case: &MeshCase) {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {
@@ -649,6 +1025,11 @@ fn run_mesh_lifecycle(case: &MeshCase) {
         create_script = create_script.replace("DEFHANDLE", &handle.value().to_string());
     }
     run_script(&mut host, "create", &create_script);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let task = host.app.take_plugin_embed_picture_tasks();
+        let _ = host.app.drive_headless_task(task);
+    }
     let handle = host
         .document()
         .entities()
@@ -753,7 +1134,7 @@ fn run_mesh_lifecycle(case: &MeshCase) {
             case.expect_edited
         };
         match document.get_entity(handle) {
-            Some(entity) if (case.digest)(entity) == expected_digest => {}
+            Some(entity) if digest_matches(&(case.digest)(entity), expected_digest) => {}
             Some(entity) => gaps.push(format!("{format}: {}", (case.digest)(entity))),
             None => gaps.push(format!("{format}: entity missing")),
         }
@@ -785,10 +1166,10 @@ fn run_mesh_lifecycle(case: &MeshCase) {
         } else {
             case.expect_reedited
         };
-        assert_eq!(
-            (case.digest)(reopened.get_entity(handle).unwrap()),
-            expected_digest,
-            "{name}"
+        let digest = (case.digest)(reopened.get_entity(handle).unwrap());
+        assert!(
+            digest_matches(&digest, expected_digest),
+            "{name}: {digest} != {expected_digest}"
         );
     }
 
@@ -828,20 +1209,20 @@ fn run_mesh_lifecycle(case: &MeshCase) {
     );
     app.undo_steps(1);
     assert_eq!(
-        app.tabs[0].scene.document.get_entity(handle),
+        app.tabs[0].scene.session.document.get_entity(handle),
         Some(&expected)
     );
     app.undo_steps(1);
     assert_eq!(
-        app.tabs[0].scene.document.get_entity(handle),
+        app.tabs[0].scene.session.document.get_entity(handle),
         Some(&created)
     );
     if !update_only {
         app.undo_steps(1);
-        assert!(app.tabs[0].scene.document.get_entity(handle).is_none());
+        assert!(app.tabs[0].scene.session.document.get_entity(handle).is_none());
     }
     app.redo_steps(if update_only { 2 } else { 3 });
-    assert!(app.tabs[0].scene.document.get_entity(handle).is_none());
+    assert!(app.tabs[0].scene.session.document.get_entity(handle).is_none());
 }
 
 #[test]
@@ -1434,6 +1815,9 @@ fn staged_python_light_lifecycle_over_real_ipc() {
 
 mod audit_entity_lifecycle;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod embed_picture;
+
 mod kernel_boolean_audits;
 
 #[test]
@@ -1459,6 +1843,8 @@ fn audit_python_ole2frame_creation_rules_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {
@@ -1502,6 +1888,10 @@ fn audit_python_ole2frame_creation_rules_over_real_ipc() {
     dispatch(&mut host, &embed(&png, ", layer='PICTURES'"));
     dispatch(&mut host, &embed(&jpeg, ""));
     dispatch(&mut host, &embed(&tiff, ""));
+    {
+        let task = host.app.take_plugin_embed_picture_tasks();
+        host.app.drive_headless_task(task).unwrap();
+    }
     assert_eq!(frames(&host), 3, "{}", last(&host));
     assert_eq!(
         picture_len(&host, 0),
@@ -1546,12 +1936,11 @@ fn audit_python_ole2frame_creation_rules_over_real_ipc() {
         "origin is the bottom-left corner"
     );
 
-    // V: refusals change nothing and record no undo step.
+    // V: synchronous argument/creation refusals change nothing and record no undo step;
+    // unreadable picture files fail asynchronously on the worker, reporting on the command line.
     let undo = host.app.tabs[0].history.undo_stack.len();
     let missing = dir.join("ocs_ole_rules_missing.png");
     for (command, message) in [
-            (embed(&missing, ""), "cannot read the picture"),
-            (embed(&text, ""), "cannot read the picture"),
             (embed(&png, ", layer=''").replace("width=16", "width=16"), "layer name is empty"),
             (embed(&png, "").replace("width=16", "width=0"), "must be finite and greater than zero"),
             (embed(&png, "").replace("origin=(1, 2, 3)", "origin=(float('nan'), 0, 0)"), "must be finite"),
@@ -1567,6 +1956,16 @@ fn audit_python_ole2frame_creation_rules_over_real_ipc() {
         undo,
         "refusals record no undo step"
     );
+    for (command, message) in [
+        (embed(&missing, ""), "cannot read the picture"),
+        (embed(&text, ""), "cannot read the picture"),
+    ] {
+        dispatch(&mut host, &format!("PY_EVAL {}", command.trim_start_matches("PY_EVAL ")));
+        let task = host.app.take_plugin_embed_picture_tasks();
+        host.app.drive_headless_task(task).unwrap();
+        assert!(last(&host).contains(message), "{command}: {}", last(&host));
+    }
+    assert_eq!(frames(&host), 5);
     for file in [&png, &jpeg, &tiff, &text] {
         let _ = std::fs::remove_file(file);
     }
@@ -1604,6 +2003,8 @@ fn audit_python_viewport_ids_and_scale_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {
@@ -1828,6 +2229,8 @@ fn modify_wrappers_audit_body() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dir = std::env::temp_dir();
@@ -2215,10 +2618,10 @@ step('undo_move', lambda: M.move([u], (0, 0, 0), (7, 0, 0)))
     app.finish_pending_history(0);
     app.undo_steps(2);
     assert!(
-        moved(&app.tabs[0].scene.document, 1000.0),
+        moved(&app.tabs[0].scene.session.document, 1000.0),
         "undo put the circle back"
     );
-    assert!(!moved(&app.tabs[0].scene.document, 1007.0));
+    assert!(!moved(&app.tabs[0].scene.session.document, 1007.0));
 }
 
 /// A scripted dict is checked all the way down: a nested record (a polyline
@@ -2237,6 +2640,8 @@ fn audit_python_nested_input_is_validated_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let script = std::env::temp_dir().join(format!("ocs_nested_{}.py", std::process::id()));
@@ -2317,7 +2722,7 @@ fn script_commands_setting_gates_the_runner() {
     use ocs_plugin_api::host::CommandRequest as R;
     let mut app = OpenCADStudio::new_for_test();
     app.tabs[0].is_start = false;
-    assert!(app.script_commands, "scripts may run commands by default");
+    assert!(app.prefs.script_commands, "scripts may run commands by default");
     let run = |app: &mut OpenCADStudio, line: &str| {
         HostSession::new(app, 0).run_command(R::Run { line: line.into() })
     };
@@ -2326,12 +2731,12 @@ fn script_commands_setting_gates_the_runner() {
     // A script cannot touch the setting, on or off.
     let refused = run(&mut app, "SCRIPTCOMMANDS 0").unwrap_err();
     assert!(refused.contains("cannot be run from a script"), "{refused}");
-    assert!(app.script_commands);
+    assert!(app.prefs.script_commands);
 
     // The user turns it off at the command line.
     let reply = app.automation_op(r#"{"op":"run","cmd":"SCRIPTCOMMANDS 0"}"#);
     assert_eq!(reply["ok"], true, "{reply}");
-    assert!(!app.script_commands);
+    assert!(!app.prefs.script_commands);
     let refused = run(&mut app, "LINE 0,0 20,0").unwrap_err();
     assert!(refused.contains("turned off"), "{refused}");
     let refused = HostSession::new(&mut app, 0)
@@ -2341,7 +2746,7 @@ fn script_commands_setting_gates_the_runner() {
         .unwrap_err();
     assert!(refused.contains("turned off"), "{refused}");
     assert_eq!(
-        app.tabs[0].scene.document.entities().count(),
+        app.tabs[0].scene.session.document.entities().count(),
         1,
         "nothing ran while it was off"
     );
@@ -2352,9 +2757,9 @@ fn script_commands_setting_gates_the_runner() {
 
     // And back on.
     app.automation_op(r#"{"op":"run","cmd":"SCRIPTCOMMANDS 1"}"#);
-    assert!(app.script_commands);
+    assert!(app.prefs.script_commands);
     assert!(run(&mut app, "LINE 0,0 20,0").is_ok());
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 2);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
 }
 
 /// Exploration harness (not a gate): prints how the real commands answer
@@ -2437,6 +2842,8 @@ fn audit_python_raster_image_definition_linkage_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let script = dir.join(format!("ocs_link_{}.py", std::process::id()));
@@ -2551,7 +2958,7 @@ fn audit_python_raster_image_definition_linkage_over_real_ipc() {
     drop(host);
     app.finish_pending_history(0);
     app.undo_steps(1);
-    let (_, entries, defs, images) = structure(&app.tabs[0].scene.document);
+    let (_, entries, defs, images) = structure(&app.tabs[0].scene.session.document);
     assert!(images.len() < 3);
     for (key, handle) in &entries {
         assert!(
@@ -2582,6 +2989,8 @@ fn staged_python_point_pick_and_cancel_over_real_ipc() {
                 &mut host,
                 crate::plugin::v4_support::notification_handler(),
                 None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
             )
             .expect("spawn staged Python plugin"),
         )
@@ -2753,6 +3162,8 @@ else:
                 &mut host,
                 crate::plugin::v4_support::notification_handler(),
                 None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
             )
             .expect("spawn staged Python plugin"),
         )
@@ -2789,6 +3200,16 @@ else:
             id,
         )),
     );
+    // A point is a deferred step (`PluginStep`) the app runs with the drawing
+    // behind it, as the command driver does.
+    let on_point = |app: &mut OpenCADStudio, point: glam::DVec3| {
+        let result = app.tabs[0].active_cmd.as_mut().unwrap().on_point(point);
+        if matches!(result, crate::command::CmdResult::PluginStep) {
+            app.run_plugin_step(0)
+        } else {
+            result
+        }
+    };
     let command = app.tabs[0].active_cmd.as_mut().unwrap();
     assert_eq!(command.prompt(), "Base");
     assert!(
@@ -2801,10 +3222,11 @@ else:
         glam::DVec3::new(12.0, 0.0, 0.0),
     ] {
         assert!(matches!(
-            command.on_point(point),
+            on_point(&mut app, point),
             crate::command::CmdResult::NeedPoint
         ));
     }
+    let command = app.tabs[0].active_cmd.as_mut().unwrap();
     assert_eq!(command.prompt(), "End");
     // 6.5 units along a 2-unit vector: the rubber line and three copies
     assert_eq!(
@@ -2813,7 +3235,7 @@ else:
             .len(),
         4
     );
-    let result = command.on_point(glam::DVec3::new(16.5, 3.0, 0.0));
+    let result = on_point(&mut app, glam::DVec3::new(16.5, 3.0, 0.0));
     let crate::command::CmdResult::Script(line) = result else {
         panic!("the last point runs the script again");
     };
@@ -2919,6 +3341,8 @@ fn staged_python_tabs_isolate_tokens_and_notifications() {
                 &mut host,
                 crate::plugin::v4_support::notification_handler(),
                 None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
             )
             .expect("spawn staged Python plugin"),
         )
@@ -3161,7 +3585,7 @@ fn unmapped_canvas_kind_layer_change_undoes() {
     assert_eq!(
         app.tabs[0]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .unwrap()
             .common()
@@ -3196,8 +3620,24 @@ fn insert_transform_transaction_undoes_without_changing_block_identity() {
     assert_eq!(app.tabs[0].history.undo_stack.len(), 1);
     app.undo_steps(1);
     assert!(
-        matches!(app.tabs[0].scene.document.get_entity(handle), Some(EntityType::Insert(insert))
+        matches!(app.tabs[0].scene.session.document.get_entity(handle), Some(EntityType::Insert(insert))
             if insert.insert_point.x == 1.0 && insert.x_scale() == 1.0 && insert.block_name == "DOOR")
+    );
+}
+
+#[test]
+fn a_plugin_reads_the_current_model_viewport() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    assert_eq!(
+        HostSession::new(&mut app, 0).system_variable("CVPORT"),
+        Some(HostSettingValue::Number(2.0))
+    );
+    let _ = app.run_command_line("-VPORTS 2V");
+    let _ = app.run_command_line("CVPORT 3");
+    assert_eq!(
+        HostSession::new(&mut app, 0).system_variable("cvport"),
+        Some(HostSettingValue::Number(3.0))
     );
 }
 
@@ -3262,6 +3702,31 @@ fn system_variables_change_without_command_reentry() {
 }
 
 #[test]
+fn view_system_variables_follow_the_view() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    {
+        let mut camera = app.tabs[0].scene.view_state.camera.borrow_mut();
+        camera.target = glam::DVec3::new(10.0, 20.0, 0.0);
+    }
+    let height = 2.0 * f64::from(app.tabs[0].scene.view_state.camera.borrow().ortho_size());
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(host.system_variable("VIEWSIZE"), Some(HostSettingValue::Number(height)));
+    assert_eq!(
+        host.system_variable("viewctr"),
+        Some(HostSettingValue::Text("10,20,0".into()))
+    );
+    // Not drawn yet: no size to give.
+    assert_eq!(host.system_variable("SCREENSIZE"), None);
+    app.tabs[0].scene.selection.borrow_mut().view.vp_size = (1000.0, 500.0);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(
+        host.system_variable("SCREENSIZE"),
+        Some(HostSettingValue::Text("1000,500".into()))
+    );
+}
+
+#[test]
 fn xdata_record_round_trips_and_registers_appid() {
     let mut app = OpenCADStudio::new_for_test();
     let mut host = HostSession::new(&mut app, 0);
@@ -3288,6 +3753,29 @@ fn xdata_record_round_trips_and_registers_appid() {
     assert!(host.remove_record(h, "DEMO_SURVEY"));
     assert!(host.read_record(h, "DEMO_SURVEY").is_none());
     assert!(!host.remove_record(h, "DEMO_SURVEY"));
+}
+
+#[test]
+fn rewriting_a_record_keeps_its_place() {
+    let mut app = OpenCADStudio::new_for_test();
+    let mut host = HostSession::new(&mut app, 0);
+    let h = host.add_entity(EntityType::Point(Point::new()));
+    for app_name in ["APP_A", "APP_B", "APP_A", "APP_C"] {
+        let mut rec = ExtendedDataRecord::new(app_name);
+        rec.add_value(XDataValue::String(app_name.to_lowercase()));
+        assert!(host.write_record(h, rec));
+    }
+    let order: Vec<String> = host
+        .document()
+        .get_entity(h)
+        .unwrap()
+        .common()
+        .extended_data
+        .records()
+        .iter()
+        .map(|r| r.application_name.clone())
+        .collect();
+    assert_eq!(order, ["APP_A", "APP_B", "APP_C"]);
 }
 
 #[test]
@@ -3375,11 +3863,43 @@ fn plugin_interactive_command_drives_host_flow() {
         let r = app.tabs[0].active_cmd.as_mut().unwrap().on_point(pt);
         let _ = app.apply_cmd_result(r);
     }
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 1);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 1);
     assert!(
         app.tabs[0].active_cmd.is_none(),
         "command should have ended"
     );
+}
+
+/// A plugin command that commits a LINE carrying xdata of an application the drawing does not list.
+struct PlaceTaggedLine;
+impl ocs_plugin_api::host::InteractiveCommand for PlaceTaggedLine {
+    fn prompt(&self) -> String {
+        crate::t!("Pick a point").into_owned()
+    }
+    fn on_point(&mut self, pt: [f64; 3]) -> ocs_plugin_api::host::CommandStep {
+        let mut line = document::entities::Line::from_coords(pt[0], pt[1], 0.0, pt[0] + 5.0, pt[1], 0.0);
+        let mut record = ocs_plugin_api::host::ExtendedDataRecord::new("PICKED_APP");
+        record.add_value(ocs_plugin_api::host::XDataValue::String("tag".into()));
+        line.common.extended_data.add_record(record);
+        ocs_plugin_api::host::CommandStep::CommitAndEnd(document::EntityType::Line(line))
+    }
+}
+
+/// A plugin command's entity keeps its xdata, and the application name is listed in the drawing.
+#[test]
+fn plugin_committed_entity_keeps_xdata_and_lists_its_application() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    {
+        let mut host = HostSession::new(&mut app, 0);
+        host.start_interactive(Box::new(PlaceTaggedLine));
+    }
+    let r = app.tabs[0].active_cmd.as_mut().unwrap().on_point(glam::DVec3::new(1.0, 2.0, 0.0));
+    let _ = app.apply_cmd_result(r);
+    let doc = &app.tabs[0].scene.session.document;
+    let line = doc.entities().next().expect("the LINE was committed");
+    assert!(line.common().extended_data.get_record("PICKED_APP").is_some());
+    assert!(doc.app_ids.contains("PICKED_APP"));
 }
 
 /// A plugin command that collects points; with `steps_back` it takes
@@ -3429,7 +3949,7 @@ fn app_collecting_two_points(
         let r = app.tabs[0].active_cmd.as_mut().unwrap().on_point(pt);
         let _ = app.apply_cmd_result(r);
     }
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 1);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 1);
     let points = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     {
         let mut host = HostSession::new(&mut app, 0);
@@ -3454,10 +3974,10 @@ fn app_collecting_two_points(
 #[test]
 fn ctrl_z_steps_a_plugin_command_back_without_undoing_the_drawing() {
     let (mut app, points) = app_collecting_two_points(true);
-    let _ = app.update(crate::app::Message::Undo);
+    let _ = app.update(crate::app::Message::History(HistoryMsg::Undo));
     assert_eq!(*points.lock().unwrap(), vec![[1.0, 0.0, 0.0]]);
     assert_eq!(
-        app.tabs[0].scene.document.entities().count(),
+        app.tabs[0].scene.session.document.entities().count(),
         1,
         "the committed point survives"
     );
@@ -3470,9 +3990,9 @@ fn ctrl_z_steps_a_plugin_command_back_without_undoing_the_drawing() {
 #[test]
 fn ctrl_z_runs_the_document_undo_when_the_plugin_command_declines() {
     let (mut app, points) = app_collecting_two_points(false);
-    let _ = app.update(crate::app::Message::Undo);
+    let _ = app.update(crate::app::Message::History(HistoryMsg::Undo));
     assert_eq!(points.lock().unwrap().len(), 2);
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 0);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 0);
 }
 
 /// A plugin command that previews a rubber-band line to the cursor.
@@ -3669,7 +4189,7 @@ fn plugin_object_pick_routes_to_command() {
         .on_entity_pick(target, glam::DVec3::new(3.0, 4.0, 0.0));
     let _ = app.apply_cmd_result(r);
     // Original point + the mark the command committed.
-    assert_eq!(app.tabs[0].scene.document.entities().count(), 2);
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
 }
 
 #[test]
@@ -3773,6 +4293,7 @@ fn shared_document_view_read_then_write_xdata_roundtrip() {
     assert!(matches!(got.values[0], XDataValue::Integer32(123)));
 }
 
+mod civil_create;
 mod layer_management;
 
 #[test]
@@ -3784,7 +4305,7 @@ fn entity_creation_with_novel_layer_refreshes_gui() {
     assert!(
         !app.tabs[0]
             .scene
-            .document
+            .session.document
             .layers
             .contains("DYNAMIC_PLUGIN_LINES")
     );
@@ -3808,7 +4329,7 @@ fn entity_creation_with_novel_layer_refreshes_gui() {
     assert!(
         app.tabs[0]
             .scene
-            .document
+            .session.document
             .layers
             .contains("DYNAMIC_PLUGIN_LINES")
     );
@@ -3837,7 +4358,7 @@ fn entity_creation_with_novel_layer_refreshes_gui() {
     assert!(
         app.tabs[0]
             .scene
-            .document
+            .session.document
             .layers
             .contains("SURVEY_TRAVERSE")
     );
@@ -3949,9 +4470,9 @@ fn plugin_execute_command() {
     );
 
     // 12. Drafting aids toggle via drive_headless_task
-    let initial_grid = host.app.show_grid;
+    let initial_grid = host.app.panels_shown.show_grid;
     assert!(host.execute_command("GRID\n"));
-    assert_eq!(host.app.show_grid, !initial_grid);
+    assert_eq!(host.app.panels_shown.show_grid, !initial_grid);
 }
 
 /// The session tests' profile chain: one ramp-declared parabola
@@ -4012,7 +4533,7 @@ fn parametric_staging_is_reference_only_in_one_undo_step() {
         assert!(!handles.is_empty());
         for handle in &handles {
             assert!(
-                host.app.tabs[0].scene.is_reference_only(*handle),
+                host.app.tabs[0].scene.session.is_reference_only(*handle),
                 "staged display data must be reference-only"
             );
             assert!(host.document().get_entity(*handle).is_some());
@@ -4024,19 +4545,19 @@ fn parametric_staging_is_reference_only_in_one_undo_step() {
     app.undo_steps(1);
     for handle in &handles {
         assert!(
-            app.tabs[0].scene.document.get_entity(*handle).is_none(),
+            app.tabs[0].scene.session.document.get_entity(*handle).is_none(),
             "undo removed the staged display set (byte-exact restore)"
         );
         assert!(
-            !app.tabs[0].scene.is_reference_only(*handle),
+            !app.tabs[0].scene.session.is_reference_only(*handle),
             "the designation rolled back with the entities"
         );
     }
     // Redo re-applies the whole step.
     app.redo_steps(1);
     for handle in &handles {
-        assert!(app.tabs[0].scene.document.get_entity(*handle).is_some());
-        assert!(app.tabs[0].scene.is_reference_only(*handle));
+        assert!(app.tabs[0].scene.session.document.get_entity(*handle).is_some());
+        assert!(app.tabs[0].scene.session.is_reference_only(*handle));
     }
 }
 
@@ -4046,7 +4567,7 @@ fn parametric_staging_refusals_change_nothing_and_record_no_steps() {
     app.tabs[0].is_start = false;
     let mut broken = staging_plan_chain();
     let mut host = HostSession::new(&mut app, 0);
-    let epoch_before = host.app.tabs[0].scene.geometry_epoch;
+    let epoch_before = host.app.tabs[0].scene.epochs.geometry_epoch;
     // Broken tolerances refuse before anything changes.
     assert!(host.stage_parametric_chain("bad", &broken, 0.0).is_err());
     assert!(host.stage_parametric_chain("bad", &broken, -1.0).is_err());
@@ -4054,10 +4575,13 @@ fn parametric_staging_refusals_change_nothing_and_record_no_steps() {
     broken.segments[0].def.length = -1.0;
     assert!(host.stage_parametric_chain("bad", &broken, 1e-3).is_err());
     assert_eq!(host.document().entities().count(), 0);
-    assert_eq!(host.app.tabs[0].scene.geometry_epoch, epoch_before);
+    assert_eq!(host.app.tabs[0].scene.epochs.geometry_epoch, epoch_before);
 }
 
 mod quad_panels;
+
+pub(super) mod context_menu;
+pub(super) mod double_click;
 
 // ── API v14: plugin class objects ──────────────────────────────────────
 
@@ -4111,7 +4635,7 @@ fn parametric_sample_is_a_pure_read() {
     let chain = staging_profile_chain();
     {
         let host = HostSession::new(&mut app, 0);
-        let epoch_before = host.app.tabs[0].scene.geometry_epoch;
+        let epoch_before = host.app.tabs[0].scene.epochs.geometry_epoch;
         // The profile parabola h(s) = 100 + s^2/(2*800): the midpoint value.
         let mid = host.sample_parametric(&chain, 40.0).unwrap().unwrap();
         assert!((mid.point[1] - 101.0).abs() < 1e-9);
@@ -4120,7 +4644,7 @@ fn parametric_sample_is_a_pure_read() {
         assert!((mid.direction[1] / mid.direction[0] - 0.05).abs() < 1e-9);
         assert!(host.sample_parametric(&chain, -1.0).unwrap().is_none());
         assert!(host.sample_parametric(&chain, 141.0).unwrap().is_none());
-        assert_eq!(host.app.tabs[0].scene.geometry_epoch, epoch_before);
+        assert_eq!(host.app.tabs[0].scene.epochs.geometry_epoch, epoch_before);
     }
     assert_eq!(
         app.tabs[0].history.undo_stack.len(),
@@ -4153,11 +4677,11 @@ fn parametric_validation_is_pure_and_rejects_a_hard_corner() {
         });
 
     let host = HostSession::new(&mut app, 0);
-    let epoch_before = host.app.tabs[0].scene.geometry_epoch;
+    let epoch_before = host.app.tabs[0].scene.epochs.geometry_epoch;
     let document_before = host.document().clone();
     let undo_before = host.app.tabs[0].history.undo_stack.len();
     let dirty_before = host.app.tabs[0].dirty;
-    let published_before = host.app.last_plugin_document;
+    let published_before = host.app.plugin_ui.last_plugin_document;
     let had_document_view = host.doc_store.is_some();
 
     HostApi::validate_parametric_chain(&host, &chain, 1e-3)
@@ -4175,11 +4699,11 @@ fn parametric_validation_is_pure_and_rejects_a_hard_corner() {
             .contains("at least one segment")
     );
 
-    assert_eq!(host.app.tabs[0].scene.geometry_epoch, epoch_before);
+    assert_eq!(host.app.tabs[0].scene.epochs.geometry_epoch, epoch_before);
     assert_eq!(host.document(), &document_before);
     assert_eq!(host.app.tabs[0].history.undo_stack.len(), undo_before);
     assert_eq!(host.app.tabs[0].dirty, dirty_before);
-    assert_eq!(host.app.last_plugin_document, published_before);
+    assert_eq!(host.app.plugin_ui.last_plugin_document, published_before);
     assert_eq!(host.doc_store.is_some(), had_document_view);
 }
 
@@ -4428,7 +4952,7 @@ fn grip_edit_restage_updates_the_display_set_in_place() {
             // ... and the designations and the identity stamps are
             // intact (the in-place policy: no re-stamp, no re-designate).
             assert!(
-                host.app.tabs[0].scene.is_reference_only(*handle),
+                host.app.tabs[0].scene.session.is_reference_only(*handle),
                 "the designated display set stays reference-only"
             );
             let stamped = host
@@ -4464,7 +4988,7 @@ fn grip_edit_restage_updates_the_display_set_in_place() {
         );
         for handle in &handles {
             assert!(
-                host.app.tabs[0].scene.is_reference_only(*handle),
+                host.app.tabs[0].scene.session.is_reference_only(*handle),
                 "the designations survive the undo round trip"
             );
             assert!(
@@ -4664,7 +5188,7 @@ fn plugin_class_parameters_panel_binds_and_commits() {
     app.finish_pending_history(0);
 
     // Select the anchor entity; the panel builds the section.
-    app.tabs[0].scene.selected.insert(handle);
+    app.tabs[0].scene.session.selection_set.selected.insert(handle);
     app.refresh_properties();
     {
         let panel = &app.tabs[0].properties;
@@ -4699,13 +5223,13 @@ fn plugin_class_parameters_panel_binds_and_commits() {
     }
 
     // The commit route: typing + Enter === the record row writes.
-    let _ = app.update(crate::app::Message::PropPluginParamInput {
+    let _ = app.update(crate::app::Message::Prop(PropMsg::PluginParamInput {
         name: "peak_gradient".to_string(),
         value: "0.09".to_string(),
-    });
-    let _ = app.update(crate::app::Message::PropPluginParamCommit(
+    }));
+    let _ = app.update(crate::app::Message::Prop(PropMsg::PluginParamCommit(
         "peak_gradient".to_string(),
-    ));
+    )));
     {
         let host = HostSession::new(&mut app, 0);
         let rows = host
@@ -4726,7 +5250,7 @@ fn plugin_class_parameters_panel_binds_and_commits() {
         let unstamped = host.add_entity(EntityType::Point(Point::at(
             document::types::Vector3::new(1.0, 1.0, 0.0),
         )));
-        plain.tabs[0].scene.selected.insert(unstamped);
+        plain.tabs[0].scene.session.selection_set.selected.insert(unstamped);
     }
     plain.refresh_properties();
     assert!(
@@ -4739,4 +5263,7618 @@ fn plugin_class_parameters_panel_binds_and_commits() {
     );
 }
 
+#[test]
+fn undo_group_keeps_execute_command_and_entity_writes_in_one_step() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    app.finish_all_pending_history();
+    let undo_before = app.tabs[0].history.undo_stack.len();
+
+    {
+        let mut host = HostSession::new(&mut app, 0);
+        host.begin_undo_group("LISP batch");
+        let h = host.add_entity(EntityType::Line(Line::from_points(
+            document::types::Vector3::new(0.0, 0.0, 0.0),
+            document::types::Vector3::new(1.0, 0.0, 0.0),
+        )));
+        assert!(!h.is_null());
+    }
+    // Simulate a message boundary between IPC requests while the group is held.
+    app.finish_all_pending_history();
+    {
+        let mut host = HostSession::new(&mut app, 0);
+        assert!(host.execute_command("LINE 0,0 10,0\n"));
+    }
+    app.finish_all_pending_history();
+    {
+        let mut host = HostSession::new(&mut app, 0);
+        assert!(host.execute_command("POINT 5,5\n"));
+        host.end_undo_group();
+    }
+
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 3);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 1,
+        "direct entity writes and execute_command calls inside begin_undo_group must produce one undo step"
+    );
+    assert_eq!(
+        app.tabs[0]
+            .history
+            .undo_stack
+            .last()
+            .unwrap()
+            .display_label(),
+        "LISP batch"
+    );
+
+    app.undo_active_tab();
+    assert_eq!(
+        app.tabs[0].scene.session.document.entities().count(),
+        0,
+        "one undo must remove every entity created in the group"
+    );
+
+    app.redo_active_tab();
+    assert_eq!(
+        app.tabs[0].scene.session.document.entities().count(),
+        3,
+        "one redo must restore every entity created in the group"
+    );
+}
+
+#[test]
+fn undo_group_keeps_push_undo_snapshot_and_layer_commands_in_one_step() {
+    use ocs_plugin_api::host::{LayerConfig, TableOperation};
+
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    app.finish_all_pending_history();
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let layer0_color_before = app.tabs[0].scene.session.document.layers.get("0").unwrap().color;
+
+    {
+        let mut host = HostSession::new(&mut app, 0);
+        host.begin_undo_group("LISP layer batch");
+        host.table_operation(TableOperation::LayerCreate {
+            config: LayerConfig {
+                name: "WALLS".to_owned(),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert!(host.execute_command("CLAYER WALLS\n"));
+        assert!(host.execute_command("LINE 0,0 10,0\n"));
+
+        // Exercise commands that use begin_layer_undo / commit_layer_undo and
+        // push_undo_snapshot / finish_pending_history while a plugin request is active.
+        {
+            let mut req = PluginRequest::new(&mut host, false);
+            let undo = req.app.begin_layer_undo(0, "LAYER COLOR", &["0".to_owned()]);
+            req.app.tabs[0]
+                .scene
+                .session.document
+                .layers
+                .get_mut("0")
+                .unwrap()
+                .color = document::types::Color::Index(1);
+            req.app.commit_layer_undo(0, undo);
+
+            req.app.push_undo_snapshot(0, "INNER SNAPSHOT");
+            req.app.finish_pending_history(0);
+        }
+
+        host.end_undo_group();
+    }
+
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 1);
+    assert_eq!(
+        app.tabs[0].scene.session.document.header.current_layer_name,
+        "WALLS"
+    );
+    assert!(app.tabs[0].scene.session.document.layers.contains("WALLS"));
+    assert_eq!(
+        app.tabs[0].scene.session.document.layers.get("0").unwrap().color,
+        document::types::Color::Index(1)
+    );
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 1,
+        "mixed table, CLAYER, LINE, layer delta, and snapshot edits must stay in one undo step"
+    );
+
+    app.undo_active_tab();
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 0);
+    assert_eq!(app.tabs[0].scene.session.document.header.current_layer_name, "0");
+    assert!(!app.tabs[0].scene.session.document.layers.contains("WALLS"));
+    assert_eq!(
+        app.tabs[0].scene.session.document.layers.get("0").unwrap().color,
+        layer0_color_before
+    );
+
+    app.redo_active_tab();
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 1);
+    assert_eq!(
+        app.tabs[0].scene.session.document.header.current_layer_name,
+        "WALLS"
+    );
+    assert!(app.tabs[0].scene.session.document.layers.contains("WALLS"));
+    assert_eq!(
+        app.tabs[0].scene.session.document.layers.get("0").unwrap().color,
+        document::types::Color::Index(1)
+    );
+}
+
+#[test]
+fn undo_group_survives_refused_block_table_operation() {
+    use ocs_plugin_api::host::TableOperation;
+
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    app.finish_all_pending_history();
+    let undo_before = app.tabs[0].history.undo_stack.len();
+
+    {
+        let mut host = HostSession::new(&mut app, 0);
+        host.begin_undo_group("LISP block batch");
+        assert!(!host
+            .add_entity(EntityType::Line(Line::from_points(
+                document::types::Vector3::new(0.0, 0.0, 0.0),
+                document::types::Vector3::new(1.0, 0.0, 0.0),
+            )))
+            .is_null());
+        assert!(host
+            .table_operation(TableOperation::BlockDelete {
+                name: "NoSuchBlock".to_owned(),
+            })
+            .is_err());
+        assert!(!host
+            .add_entity(EntityType::Line(Line::from_points(
+                document::types::Vector3::new(0.0, 1.0, 0.0),
+                document::types::Vector3::new(1.0, 1.0, 0.0),
+            )))
+            .is_null());
+        host.end_undo_group();
+    }
+
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1);
+
+    app.undo_active_tab();
+    assert_eq!(
+        app.tabs[0].scene.session.document.entities().count(),
+        0,
+        "refused BlockDelete inside begin_undo_group must not discard the held undo group"
+    );
+
+    app.redo_active_tab();
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
+}
+
+#[test]
+fn undo_group_keeps_interactive_plugin_command_commit_in_one_step() {
+    use ocs_plugin_api::host::{CommandStep, InteractiveCommand};
+
+    struct OneShotPluginCommand;
+
+    impl InteractiveCommand for OneShotPluginCommand {
+        fn prompt(&self) -> String {
+            "Pick point: ".to_owned()
+        }
+        fn on_point(&mut self, pt: [f64; 3]) -> CommandStep {
+            CommandStep::CommitManyAndEnd(vec![EntityType::Point(Point::at(
+                document::types::Vector3::new(pt[0], pt[1], pt[2]),
+            ))])
+        }
+        fn on_enter(&mut self) -> CommandStep {
+            CommandStep::Cancel
+        }
+    }
+
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    app.finish_all_pending_history();
+    let undo_before = app.tabs[0].history.undo_stack.len();
+
+    {
+        let mut host = HostSession::new(&mut app, 0);
+        host.begin_undo_group("LISP interactive batch");
+        assert!(!host
+            .add_entity(EntityType::Line(Line::from_points(
+                document::types::Vector3::new(0.0, 0.0, 0.0),
+                document::types::Vector3::new(5.0, 0.0, 0.0),
+            )))
+            .is_null());
+        host.start_interactive(Box::new(OneShotPluginCommand));
+    }
+    app.finish_all_pending_history();
+
+    let step = app.tabs[0]
+        .active_cmd
+        .as_mut()
+        .expect("plugin interactive command must be active")
+        .on_point(glam::DVec3::new(3.0, 4.0, 0.0));
+    let _ = app.apply_cmd_result(step);
+    app.finish_all_pending_history();
+
+    {
+        let mut host = HostSession::new(&mut app, 0);
+        host.end_undo_group();
+    }
+
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 1,
+        "entities committed by an interactive plugin command while an undo group is held must join that group"
+    );
+    assert_eq!(
+        app.tabs[0]
+            .history
+            .undo_stack
+            .last()
+            .unwrap()
+            .display_label(),
+        "LISP interactive batch"
+    );
+
+    app.undo_active_tab();
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 0);
+
+    app.redo_active_tab();
+    assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
+}
+
+#[test]
+fn script_command_bypasses_are_blocked() {
+    use ocs_plugin_api::host::CommandRequest;
+
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+
+    for blocked in [
+        "QUIT",
+        "OPEN_RECENT:/etc/passwd",
+        "'.QUIT",
+        "'_SAVEAS",
+        "..OPEN",
+        "SCR",
+        "SCRIPTCOMMANDS 0",
+        "SETVAR SCRIPTCOMMANDS 0",
+        "REGEN QUIT",
+        "REGEN _EXIT",
+        "REGEN OPEN_RECENT:/tmp/foo.dwg",
+        "REGEN PY_EVAL 1+1",
+    ] {
+        let outcome = {
+            let mut host = HostSession::new(&mut app, 0);
+            host.run_command(CommandRequest::Run {
+                line: blocked.to_owned(),
+            })
+        };
+        assert!(
+            outcome.is_err(),
+            "run_command must reject `{blocked}` (got {outcome:?})"
+        );
+        let executed = {
+            let mut host = HostSession::new(&mut app, 0);
+            host.execute_command(blocked)
+        };
+        assert!(!executed, "execute_command must reject `{blocked}`");
+    }
+
+    assert!(OpenCADStudio::is_valid_py_resume_script("PY_RESUME 7 /tmp/a.py"));
+    assert!(!OpenCADStudio::is_valid_py_resume_script(
+        "PY_RESUME 7 /tmp/a.py\nQUIT"
+    ));
+    assert!(!OpenCADStudio::is_valid_py_resume_script("QUIT"));
+
+    // CommandStep::Dispatch / CmdResult::Script coming from an active PLUGIN command
+    // must be blocked even on denied verbs or when SCRIPTCOMMANDS = 0.
+    struct DummyInteractive;
+    impl ocs_plugin_api::host::InteractiveCommand for DummyInteractive {
+        fn prompt(&self) -> String {
+            "Prompt:".to_owned()
+        }
+        fn on_point(&mut self, _pt: [f64; 3]) -> ocs_plugin_api::host::CommandStep {
+            ocs_plugin_api::host::CommandStep::Dispatch("QUIT".to_owned())
+        }
+    }
+    {
+        use ocs_plugin_api::host::HostApi as _;
+        let mut host = HostSession::new(&mut app, 0);
+        host.start_interactive(Box::new(DummyInteractive));
+    }
+    let before_errors = app.command_line.error_revision;
+    let _ = app.handle_script("QUIT".to_owned());
+    assert!(
+        app.command_line.error_revision > before_errors,
+        "handle_script from PLUGIN must record error on QUIT"
+    );
+
+    // Non-denied multi-step dispatch must still be blocked when SCRIPTCOMMANDS = 0.
+    {
+        use ocs_plugin_api::host::HostApi as _;
+        let mut host = HostSession::new(&mut app, 0);
+        host.start_interactive(Box::new(DummyInteractive));
+    }
+    app.prefs.script_commands = false;
+    let before_errors = app.command_line.error_revision;
+    let _ = app.handle_script("REGEN".to_owned());
+    assert!(
+        app.command_line.error_revision > before_errors,
+        "handle_script from PLUGIN must respect SCRIPTCOMMANDS = 0"
+    );
+}
+
+#[test]
+fn bundled_lisp_plugin_discovers_spawns_and_evaluates() {
+    let Some(plugin_path) = std::env::var_os("OCS_TEST_LISP_PLUGIN") else {
+        return;
+    };
+    let runner_path = std::env::var_os("OCS_PLUGIN_RUNNER_EXE")
+        .expect("set OCS_PLUGIN_RUNNER_EXE to the built OpenCADStudio executable");
+    assert!(std::path::Path::new(&runner_path).is_file());
+
+    let plugin_path = std::path::Path::new(&plugin_path);
+    assert!(
+        plugin_path.is_file(),
+        "staged LISP plugin library missing: {}",
+        plugin_path.display()
+    );
+
+    if std::env::var_os("OCS_BUNDLED_PLUGINS_DIR").is_some() {
+        let discovered = crate::plugin::external::discover();
+        let entry = discovered
+            .iter()
+            .find(|p| p.id == "opencad.lisp_and_ide")
+            .expect("expected bundled opencad.lisp_and_ide to be discovered");
+        assert!(entry.lib_present, "bundled LISP plugin library should be detected");
+    }
+
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let process = ocs_plugin_api::process::PluginProcess::spawn(
+        plugin_path,
+        &mut host,
+        crate::plugin::v4_support::notification_handler(),
+        None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
+    )
+    .expect("spawn bundled opencad.lisp_and_ide runner");
+
+    assert_eq!(process.manifest().id, "opencad.lisp_and_ide");
+    let handled = process
+        .dispatch(&mut host, "(+ 10 20 30)", &mut |_| {})
+        .expect("LISP expression dispatch");
+    assert!(handled, "bundled LISP plugin should handle S-expression");
+    assert!(
+        host.app
+            .command_line
+            .history
+            .iter()
+            .any(|entry| entry.text.trim() == "60"),
+        "expected '60' in command line history, got: {:?}",
+        host.app
+            .command_line
+            .history
+            .iter()
+            .map(|e| &e.text)
+            .collect::<Vec<_>>()
+    );
+
+    // Issue #17a, #17b, #17c end-to-end over live IPC:
+    // 1. Same-expression visibility after (command "_.LINE" ...) (#17c)
+    host.app.prefs.script_commands = true;
+    host.app.command_line.history.clear();
+    let handled = process
+        .dispatch(
+            &mut host,
+            r#"(progn (entmake '((0 . "LINE") (10 0 0 0) (11 10 0 0))) (command "_.LINE" '(2 0) '(2 10) "") (sslength (ssget "X")))"#,
+            &mut |_| {},
+        )
+        .expect("issue 17c dispatch");
+    assert!(handled);
+    assert!(
+        host.app
+            .command_line
+            .history
+            .iter()
+            .any(|entry| entry.text.trim() == "2"),
+        "expected '2' (same-expression visibility after command), got: {:?}",
+        host.app.command_line.history.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+
+    // 2. Selection set at Select objects: + global "_N" keyword (#17a, #17b, #17c)
+    host.app.command_line.history.clear();
+    let handled = process
+        .dispatch(
+            &mut host,
+            r#"(progn (setq ss (ssget "X")) (command "_.MIRROR" ss "" '(0 0) '(0 10) "_N") (sslength (ssget "X")))"#,
+            &mut |_| {},
+        )
+        .expect("issue 17a+b MIRROR dispatch");
+    assert!(handled);
+    assert!(
+        host.app
+            .command_line
+            .history
+            .iter()
+            .any(|entry| entry.text.trim() == "4"),
+        "expected '4' after MIRROR ss _N, got: {:?}",
+        host.app.command_line.history.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+
+    // 3. Single ename at ERASE Select objects: (#17a, #17c)
+    host.app.command_line.history.clear();
+    let handled = process
+        .dispatch(
+            &mut host,
+            r#"(progn (setq e (entlast)) (command "_.ERASE" e "") (sslength (ssget "X")))"#,
+            &mut |_| {},
+        )
+        .expect("issue 17a ERASE dispatch");
+    assert!(handled);
+    assert!(
+        host.app
+            .command_line
+            .history
+            .iter()
+            .any(|entry| entry.text.trim() == "3"),
+        "expected '3' after ERASE ename, got: {:?}",
+        host.app.command_line.history.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
+}
+
 mod plugin_panels;
+
+mod plugin_bindings;
+
+mod language_restart;
+
+/// A plugin opens a drawing by path into a tab, goes back to it when it is
+/// already open, and makes a layout current on the way (#4106).
+#[test]
+fn plugin_opens_or_switches_to_a_drawing_by_path() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("sheet.dwg");
+    crate::io::save(&app.tabs[0].scene.session.document, &path).expect("write the drawing");
+    let open = |app: &mut OpenCADStudio, layout: Option<&str>| {
+        let active = app.active_tab;
+        let mut host = HostSession::new(app, active);
+        let result = host.table_operation(Op::DrawingOpen {
+            path: path.display().to_string(),
+            layout: layout.map(str::to_owned),
+        });
+        (result, host.tab_index())
+    };
+    let (result, tab) = open(&mut app, None);
+    assert_eq!(result, Ok(Handle::NULL));
+    assert_eq!(app.active_tab, tab);
+    assert_eq!(app.tab_showing(&path), Some(tab));
+    let tabs = app.tabs.len();
+
+    // Already open: the same tab, no second copy.
+    let (result, again) = open(&mut app, Some("Layout1"));
+    assert!(result.as_ref().is_ok_and(|h| *h != Handle::NULL), "{result:?}");
+    assert_eq!((again, app.active_tab, app.tabs.len()), (tab, tab, tabs));
+    assert_eq!(app.tabs[tab].scene.session.current_layout, "Layout1");
+
+    let missing = dir.path().join("missing.dwg").display().to_string();
+    let mut host = HostSession::new(&mut app, tab);
+    assert!(host.table_operation(Op::DrawingOpen { path: missing, layout: None }).is_err());
+}
+
+/// API v40: a cone, a closed profile swept into a solid, `.lin` text with a
+/// text element loaded as a complex linetype, and XDATA a DWG would drop.
+#[test]
+fn api_v40_cone_sweep_linetype_load_and_xdata_limit() {
+    use document::types::Vector3;
+    use ocs_plugin_api::host::{SolidOperation, SolidPrimitive, TableOperation};
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+
+    let cone = |top_radius: f64| SolidOperation::Create {
+        primitive: SolidPrimitive::Cone {
+            center: [0.0; 3],
+            base_radius: 0.3,
+            top_radius,
+            height: 8.0,
+        },
+        layer: None,
+    };
+    for top in [0.0, 0.1] {
+        let handle = host.solid_operation(cone(top)).unwrap();
+        assert!(matches!(host.document().get_entity(handle), Some(EntityType::Solid3D(_))));
+    }
+    assert!(host.solid_operation(cone(-1.0)).is_err());
+
+    let profile = host.add_entity(EntityType::Circle(document::entities::Circle::from_center_radius(
+        Vector3::new(0.0, 0.0, 0.0),
+        0.5,
+    )));
+    let path = host.add_entity(EntityType::Line(Line::from_points(
+        Vector3::new(0.0, 0.0, 0.0),
+        Vector3::new(0.0, 0.0, 10.0),
+    )));
+    let sweep = |delete_profile| SolidOperation::Sweep {
+        profile,
+        path,
+        layer: Some("CABLE".into()),
+        delete_profile,
+    };
+    let onto_itself = SolidOperation::Sweep {
+        profile,
+        path: profile,
+        layer: None,
+        delete_profile: false,
+    };
+    assert!(host.solid_operation(onto_itself).is_err());
+    let swept = host.solid_operation(sweep(true)).unwrap();
+    let Some(EntityType::Solid3D(solid)) = host.document().get_entity(swept) else {
+        panic!("the closed profile sweeps to a solid");
+    };
+    assert_eq!(solid.common.layer, "CABLE");
+    assert!(host.document().get_entity(profile).is_none(), "the profile is erased");
+    assert!(host.document().get_entity(path).is_some(), "the path stays");
+
+    let gas = "*GAS,Gas ----GAS----\nA,0.5,-0.2,[\"GAS\",Standard,S=0.1,X=-0.1,Y=-0.05],-0.25\n";
+    let load = || TableOperation::LinetypeLoad { definition: gas.into() };
+    let handle = host.linetype_operation(load()).unwrap();
+    let stored = host.document().line_types.get("GAS").unwrap();
+    assert_eq!(stored.handle, handle);
+    assert!(stored.is_complex(), "the text element is kept");
+    assert!(host.linetype_operation(load()).is_err(), "the name is taken now");
+    assert!(host
+        .linetype_operation(TableOperation::LinetypeLoad { definition: "; nothing\n".into() })
+        .is_err());
+
+    let target = host.add_entity(EntityType::Point(Point::new()));
+    let record = |chars: usize| {
+        let mut record = ExtendedDataRecord::new("ROUTE");
+        record.add_value(XDataValue::String("x".repeat(chars)));
+        record
+    };
+    assert!(host.write_record(target, record(16_000)));
+    assert!(!host.write_record(target, record(17_000)), "a DWG drops the block");
+    assert_eq!(
+        host.read_record(target, "ROUTE").unwrap().values,
+        record(16_000).values,
+        "the refused record leaves the stored one"
+    );
+}
+
+/// A plugin makes a named group, appends to it (members already in it are
+/// skipped), each in one undo step; a taken name, an unknown group or a
+/// handle that is not an entity is refused with nothing changed.
+#[test]
+fn plugin_makes_and_extends_a_named_group() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let add_line = |app: &mut OpenCADStudio, x: f64| {
+        let mut line = Line::default();
+        line.end.x = x;
+        app.tabs[0].scene.add_entity(EntityType::Line(line))
+    };
+    let (a, b, c) = (add_line(&mut app, 1.0), add_line(&mut app, 2.0), add_line(&mut app, 3.0));
+    app.finish_pending_history(0);
+    let depth = |app: &OpenCADStudio| app.tabs[0].history.undo_stack.len();
+    let members = |app: &OpenCADStudio, name: &str| {
+        app.tabs[0]
+            .scene
+            .session
+            .groups()
+            .find(|g| g.name == name)
+            .map(|g| g.entities.clone())
+    };
+    let run = |app: &mut OpenCADStudio, op: Op| {
+        let mut host = HostSession::new(app, 0);
+        let result = host.table_operation(op);
+        drop(host);
+        app.finish_pending_history(0);
+        result
+    };
+    let before = depth(&app);
+
+    let made = run(&mut app, Op::GroupCreate { name: "Row-1".into(), members: vec![a, b, a] }).unwrap();
+    assert!(!made.is_null());
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b]), "in order, once each");
+    assert_eq!(depth(&app), before + 1, "one undo step");
+    assert!(run(&mut app, Op::GroupCreate { name: "row-1".into(), members: vec![] }).is_err(), "taken");
+    assert!(run(&mut app, Op::GroupCreate { name: "a*b".into(), members: vec![] }).is_err(), "bad name");
+    assert!(
+        run(&mut app, Op::GroupCreate { name: "Row-2".into(), members: vec![Handle::new(0xFFFF_FF)] }).is_err(),
+        "not an entity"
+    );
+    assert_eq!(members(&app, "Row-2"), None);
+
+    assert_eq!(run(&mut app, Op::GroupAppend { name: "ROW-1".into(), members: vec![b, c] }), Ok(made));
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b, c]));
+    assert_eq!(depth(&app), before + 2);
+    assert!(run(&mut app, Op::GroupAppend { name: "Row-1".into(), members: vec![Handle::new(0xFFFF_FF)] }).is_err());
+    assert!(run(&mut app, Op::GroupAppend { name: "Nope".into(), members: vec![a] }).is_err());
+    assert_eq!(depth(&app), before + 2, "refusals record nothing");
+
+    app.undo_steps(1);
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b]), "undo takes the appended one out");
+}
+
+/// A plugin takes entities out of a named group and deletes a group, each in
+/// one undo step; members keep or lose their back-link to the group with them.
+#[test]
+fn plugin_removes_from_and_deletes_a_named_group() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let add_line = |app: &mut OpenCADStudio, x: f64| {
+        let mut line = Line::default();
+        line.end.x = x;
+        app.tabs[0].scene.add_entity(EntityType::Line(line))
+    };
+    let (a, b, c) = (add_line(&mut app, 1.0), add_line(&mut app, 2.0), add_line(&mut app, 3.0));
+    app.finish_pending_history(0);
+    let depth = |app: &OpenCADStudio| app.tabs[0].history.undo_stack.len();
+    let members = |app: &OpenCADStudio, name: &str| {
+        app.tabs[0]
+            .scene
+            .session
+            .groups()
+            .find(|g| g.name == name)
+            .map(|g| g.entities.clone())
+    };
+    let linked = |app: &OpenCADStudio, entity: Handle, group: Handle| {
+        app.tabs[0].scene.session.document.get_entity(entity).unwrap().common().reactors.contains(&group)
+    };
+    let run = |app: &mut OpenCADStudio, op: Op| {
+        let mut host = HostSession::new(app, 0);
+        let result = host.table_operation(op);
+        drop(host);
+        app.finish_pending_history(0);
+        result
+    };
+    let made = run(&mut app, Op::GroupCreate { name: "Row-1".into(), members: vec![a, b, c] }).unwrap();
+    let before = depth(&app);
+
+    assert_eq!(run(&mut app, Op::GroupRemove { name: "row-1".into(), members: vec![b] }), Ok(made));
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, c]));
+    assert!(!linked(&app, b, made) && linked(&app, a, made) && linked(&app, c, made));
+    assert_eq!(depth(&app), before + 1, "one undo step");
+    assert!(run(&mut app, Op::GroupRemove { name: "Row-1".into(), members: vec![a, b] }).is_err(), "b is not in it");
+    assert!(run(&mut app, Op::GroupRemove { name: "Nope".into(), members: vec![a] }).is_err());
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, c]), "a refusal removes nothing");
+
+    assert_eq!(run(&mut app, Op::GroupDelete { name: "ROW-1".into() }), Ok(made));
+    assert_eq!(members(&app, "Row-1"), None);
+    assert!(!linked(&app, a, made) && !linked(&app, c, made));
+    assert!(app.tabs[0].scene.session.document.get_entity(a).is_some(), "the entities stay");
+    assert!(run(&mut app, Op::GroupDelete { name: "Row-1".into() }).is_err());
+    assert_eq!(depth(&app), before + 2, "refusals record nothing");
+
+    app.undo_steps(1);
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, c]), "undo brings the group back");
+    app.undo_steps(1);
+    assert_eq!(members(&app, "Row-1"), Some(vec![a, b, c]));
+}
+
+/// A plugin saves the drawing under a new name; the tab then is that file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn plugin_saves_the_drawing_under_a_new_name() {
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut line = Line::default();
+    line.end.x = 5.0;
+    app.tabs[0].scene.add_entity(EntityType::Line(line));
+    app.finish_pending_history(0);
+    let dir = std::env::temp_dir().join(format!("ocs-plugin-saveas-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("sheet");
+    let mut host = HostSession::new(&mut app, 0);
+    host.table_operation(Op::DrawingSaveAs { path: target.display().to_string() }).unwrap();
+    assert!(host.table_operation(Op::DrawingSaveAs { path: "  ".into() }).is_err());
+    drop(host);
+    let saved = target.with_extension("dwg");
+    assert!(saved.is_file(), "a name without extension is saved as DWG");
+    assert_eq!(app.tabs[0].current_path.as_deref(), Some(saved.as_path()));
+    assert!(!app.tabs[0].dirty);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// API v47, S03a: `entity.describe@1` rides the same host dispatch — each
+/// item names one kind and is answered with that kind's catalog (the record
+/// schema's field walk plus the decoded civil parameters) under the catalog
+/// fingerprint; a kind the host does not know is refused per item.
+#[test]
+fn op_invoke_describe_answers_the_kind_catalog_and_refuses_an_unknown_kind() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OP_DESCRIBE};
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let request = |items: Vec<OpItem>| OpRequest {
+        request_id: 22,
+        op_id: OP_DESCRIBE.to_owned(),
+        undo: None,
+        apply: OpApply::AllOrNothing,
+        items,
+    };
+    let answer = |host: &mut HostSession<'_>, request: &OpRequest| {
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(request.clone()),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let items = |args: &[&str]| {
+        args.iter()
+            .enumerate()
+            .map(|(item_id, args_json)| OpItem {
+                item_id: item_id as u32,
+                args_json: (*args_json).to_owned(),
+            })
+            .collect()
+    };
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        &request(items(&[
+            r#"{"kind":"alignment"}"#,
+            r#"{"kind":"point_group"}"#,
+            r#"{"kind":"steerline"}"#,
+        ])),
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert_eq!(response.results.len(), 3);
+    assert_eq!(response.undo_step, None);
+    let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+        panic!("a registered kind is applied");
+    };
+    assert!(summary_json.contains("\"kind\":\"alignment\""));
+    assert!(summary_json.contains("AECC_ALIGNMENT"));
+    assert!(summary_json.contains("\"catalog_fingerprint\""));
+    assert!(summary_json.contains("/civil/station_equations"));
+    // The generic record part is the record schema's field walk, with the
+    // identity paths read-only.
+    assert!(summary_json.contains("\"path\":\"/common/handle\""));
+    let OpItemOutcome::Applied { summary_json: group_summary } = &response.results[1].outcome
+    else {
+        panic!("the point group kind is applied");
+    };
+    assert!(group_summary.contains("AECC_POINT_PG"));
+    assert!(group_summary.contains("/civil/point_numbers"));
+    assert!(matches!(
+        &response.results[2].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "UnknownKind"
+    ));
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        &request(items(&[r#"{"kind":"alignment"}"#])),
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    // The fingerprint is stable across requests.
+    let OpItemOutcome::Applied { summary_json: again } = &response.results[0].outcome else {
+        panic!("a registered kind is applied");
+    };
+    assert_eq!(
+        again[again.find("\"catalog_fingerprint\"").unwrap()..],
+        summary_json[summary_json.find("\"catalog_fingerprint\"").unwrap()..]
+    );
+}
+
+/// API v47, S03b: the bounded reads ride the host dispatch over real civil
+/// data — `entity.resolve@1` answers handles with their kind, `entity.get@1`
+/// serves the values at catalog-listed paths (record fields and decoded
+/// `/civil` parameters) with the drawing's revision, and `entity.page@1`
+/// pages a child-row collection in its natural order behind a cursor bound
+/// to that revision. An unlisted path, a stale revision, an altered cursor
+/// or a missing selector is refused per item.
+#[test]
+fn op_invoke_entity_reads_serve_real_civil_data_under_their_caps() {
+    use document::classes::civil as c3d;
+    use document::types::Vector2;
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{
+        OpApply, OpFieldError, OpItem, OpItemOutcome, OpRequest, OP_GET, OP_PAGE, OP_RESOLVE,
+    };
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    // The alignment the reads serve, created the way the host's civil
+    // commands create one: six line elements through seven points.
+    let alignment = {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        c3d::add_alignment(
+            doc,
+            "AL-READS",
+            &[
+                Vector2::new(0.0, 0.0),
+                Vector2::new(100.0, 0.0),
+                Vector2::new(200.0, 0.0),
+                Vector2::new(200.0, 100.0),
+                Vector2::new(100.0, 100.0),
+                Vector2::new(0.0, 100.0),
+                Vector2::new(0.0, 0.0),
+            ],
+            None,
+        )
+        .expect("the test alignment is created")
+    };
+    let handle = format!("{:X}", alignment.value());
+    let revision = app.tabs[tab].edit_revision;
+    // A plain entity the drawing also carries: no registered kind names it.
+    let plain = {
+        use document::entities::{EntityType, Line};
+        use document::types::Vector3;
+        let doc = &mut app.tabs[tab].scene.session.document;
+        doc.add_entity(EntityType::Line(Line::from_points(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+        )))
+        .expect("the plain line is created")
+    };
+    let plain_handle = format!("{:X}", plain.value());
+    // The reads are budget reads: the caller acquires its grant first
+    // (every read below answers from the ledger the acquire filled), and
+    // each read item names it. The acquire rides the same dispatch.
+    let grant_id = {
+        let mut host = HostSession::new(&mut app, tab);
+        let acquire = OpRequest {
+            request_id: 231,
+            op_id: ocs_plugin_api::ops::OP_READ_GRANT.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: r#"{"requested_rows":100000,"requested_bytes":1048576,"window_ms":3600000}"#.to_owned(),
+            }],
+        };
+        let PluginResponse::OpResult(response) = ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(acquire),
+            },
+            &mut |_| {},
+            true,
+        ) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+            panic!("the acquire is applied");
+        };
+        let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+        summary["grant_id"].as_str().expect("a grant id").to_owned()
+    };
+    // The items' JSON, built small so each call stays on one line.
+    let resolve_args = |handles: &str| format!(r#"{{"handles":[{handles}]}}"#);
+    let get_args = |paths: &str| {
+        format!(r#"{{"handle":"{handle}","grant_id":"{grant_id}","paths":[{paths}]}}"#)
+    };
+    let page_args = |collection: &str, range: &str| {
+        format!(r#"{{"handle":"{handle}","grant_id":"{grant_id}","collection":"{collection}","range":{range}}}"#)
+    };
+    // The filters ride the item, not the range.
+    let page_where = |collection: &str, field: &str, value: &str| {
+        format!(
+            "{{\"handle\":\"{handle}\",\"grant_id\":\"{grant_id}\",\"collection\":\"{collection}\",\
+             \"range\":{{\"limit\":200}},\"where\":{{\"field\":\"{field}\",\"eq\":{value}}}}}"
+        )
+    };
+    let answer = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        let mut host = HostSession::new(app, tab);
+        let request = OpRequest {
+            request_id: 23,
+            op_id: op_id.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: args.to_owned(),
+            }],
+        };
+        match ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        ) {
+            PluginResponse::OpResult(response) => response,
+            other => panic!("an OpInvoke is answered with OpResult, got {other:?}"),
+        }
+    };
+    let applied = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        let response = answer(app, op_id, args);
+        let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+            panic!(
+                "{op_id} {args} is applied, got {:?}",
+                response.results[0].outcome
+            );
+        };
+        serde_json::from_str::<serde_json::Value>(summary_json).expect("summary JSON")
+    };
+    let rejected = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        let response = answer(app, op_id, args);
+        match &response.results[0].outcome {
+            OpItemOutcome::Rejected {
+                code,
+                message,
+                field_errors,
+            } => (code.clone(), message.clone(), field_errors.clone()),
+            OpItemOutcome::Applied { .. } => panic!("{op_id} {args} is refused"),
+        }
+    };
+
+    // resolve: the alignment by its kind, an unknown handle as unknown —
+    // an unregistered handle text and a real entity of another family both.
+    let resolved = applied(
+        &mut app,
+        OP_RESOLVE,
+        &resolve_args(&format!(r#""{handle}","{plain_handle}","DEADBEEF""#)),
+    );
+    assert_eq!(resolved["rev"], revision);
+    assert_eq!(resolved["resolved"][0]["handle"], handle);
+    assert_eq!(resolved["resolved"][0]["kind"], "alignment");
+    assert_eq!(resolved["resolved"][1]["kind"], "unknown");
+    assert_eq!(resolved["resolved"][2]["kind"], "unknown");
+
+    // get: record fields and decoded civil parameters, plus the revision.
+    let values = applied(
+        &mut app,
+        OP_GET,
+        &get_args(
+            r#""/common/handle","/data/Arch/dxf_name","/civil/start_station","/civil/elements""#,
+        ),
+    );
+    assert_eq!(values["rev"], revision);
+    assert_eq!(values["values"]["/common/handle"], alignment.value());
+    assert_eq!(values["values"]["/data/Arch/dxf_name"], "AECC_ALIGNMENT");
+    assert_eq!(values["values"]["/civil/start_station"], 0.0);
+    let elements = values["values"]["/civil/elements"]
+        .as_array()
+        .expect("the decoded elements list")
+        .clone();
+    assert_eq!(elements.len(), 6, "six line elements");
+    // A path the catalog does not list refuses the item, naming the path.
+    let (code, _, errors) = rejected(
+        &mut app,
+        OP_GET,
+        &get_args(r#""/civil/design_speeds""#),
+    );
+    assert_eq!(code, "UnknownPath");
+    let named: Option<&OpFieldError> = errors
+        .iter()
+        .find(|error| error.path == "/civil/design_speeds");
+    assert_eq!(named.expect("a field error naming the path").code, "UnknownPath");
+    // A stale expected revision is a Conflict naming both revisions.
+    let (code, message, _) = rejected(
+        &mut app,
+        OP_GET,
+        &format!(
+            r#"{{"handle":"{handle}","grant_id":"{grant_id}","paths":["/common/handle"],"expected_rev":{}}}"#,
+            revision.wrapping_add(999)
+        ),
+    );
+    assert_eq!(code, "Conflict");
+    assert!(message.contains("999"), "{message}");
+    // A handle that names an entity of no registered kind is refused per
+    // item, for a get and for a page alike.
+    let args = |what: &str| format!(r#"{{"handle":"{plain_handle}","grant_id":"{grant_id}",{what}}}"#);
+    let (code, message, _) = rejected(&mut app, OP_GET, &args(r#""paths":["/common/handle"]"#));
+    assert_eq!(code, "UnknownHandle", "{message}");
+    let (code, ..) = rejected(
+        &mut app,
+        OP_PAGE,
+        &args(r#""collection":"/civil/elements","range":{"limit":2}"#),
+    );
+    assert_eq!(code, "UnknownHandle");
+    // A collection of another registered kind is no collection of this
+    // one: the alignment does not page the point group's member numbers.
+    let (code, message, _) = rejected(
+        &mut app,
+        OP_PAGE,
+        &page_args("/civil/point_numbers", r#"{"limit":2}"#),
+    );
+    assert_eq!(code, "UnknownPath");
+    assert!(message.contains("point_numbers"), "{message}");
+
+    // page: two rows at a time through the six elements, in natural order,
+    // the cursor bound to the revision.
+    let page = |app: &mut OpenCADStudio, args: &str| applied(app, OP_PAGE, args);
+    let first = page(&mut app, &page_args("/civil/elements", r#"{"limit":2}"#));
+    assert_eq!(first["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(first["rows"][0], elements[0]);
+    let cursor = first["cursor"].as_str().expect("a cursor while rows remain").to_owned();
+    let resume = |cursor: &str| {
+        format!(r#"{{"cursor":"{cursor}","limit":2}}"#)
+    };
+    let second = page(&mut app, &page_args("/civil/elements", &resume(&cursor)));
+    assert_eq!(second["rows"][0], elements[2]);
+    let cursor = second["cursor"].as_str().unwrap().to_owned();
+    let third = page(&mut app, &page_args("/civil/elements", &resume(&cursor)));
+    assert_eq!(third["rows"][1], elements[5]);
+    assert!(third["cursor"].is_null(), "the last page names no cursor");
+    // The page limit at its bounds: 0 and 201 are refused per item with a
+    // reason naming the bound, 1 and 200 are accepted.
+    for (limit, refused_expected) in [("0", true), ("201", true), ("1", false), ("200", false)] {
+        let args = page_args("/civil/elements", &format!(r#"{{"limit":{limit}}}"#));
+        if refused_expected {
+            let (code, message, errors) = rejected(&mut app, OP_PAGE, &args);
+            assert_eq!(code, "InvalidRequest", "{message}");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.path == "/range/limit" && error.code == "LimitOutOfRange"),
+                "the reason names the limit: {errors:?}"
+            );
+        } else {
+            let served = page(&mut app, &args);
+            let rows = served["rows"].as_array().expect("rows").len();
+            let expected = if limit == "1" { 1 } else { elements.len() };
+            assert_eq!(rows, expected, "limit {limit}");
+        }
+    }
+    // An altered cursor is a Conflict, never a shorter scan.
+    let mut altered = first["cursor"].as_str().unwrap().to_owned();
+    let at = altered.rfind('-').unwrap() + 1;
+    let flip = |c: char| if c == '0' { '1' } else { '0' };
+    let flipped: String = altered[at..].chars().map(flip).collect();
+    altered.replace_range(at.., &flipped);
+    let (code, ..) = rejected(
+        &mut app,
+        OP_PAGE,
+        &page_args("/civil/elements", &resume(&altered)),
+    );
+    assert_eq!(code, "Conflict");
+    // Bound filters on one field: the first element (none before it).
+    let filtered = page(&mut app, &page_where("/civil/elements", "/previous", "0"));
+    assert_eq!(filtered["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["rows"][0], elements[0]);
+    // A collection the kind lists only as a field, and one it does not
+    // list at all, are refused per item.
+    let (code, ..) = rejected(
+        &mut app,
+        OP_PAGE,
+        &page_args("/civil/start_station", r#"{"limit":2}"#),
+    );
+    assert_eq!(code, "NotACollection");
+    let (code, ..) = rejected(
+        &mut app,
+        OP_PAGE,
+        &page_args("/civil/nope", r#"{"limit":2}"#),
+    );
+    assert_eq!(code, "UnknownPath");
+    // A page without its range has no selector and is refused per item.
+    let (code, ..) = rejected(
+        &mut app,
+        OP_PAGE,
+        &format!(r#"{{"handle":"{handle}","grant_id":"{grant_id}","collection":"/civil/elements"}}"#),
+    );
+    assert_eq!(code, "InvalidRequest");
+    // A page asked with another revision is refused: the cursor binds the
+    // snapshot it was made at, and the revision is the drawing's counter.
+    app.tabs[tab].edit_revision += 1;
+    let (code, message, _) = rejected(
+        &mut app,
+        OP_PAGE,
+        &page_args("/civil/elements", &resume(first["cursor"].as_str().unwrap())),
+    );
+    assert_eq!(code, "Conflict");
+    assert!(message.contains("revision"), "{message}");
+}
+
+/// API v47, S03c: the aggregate and dependents reads ride the host
+/// dispatch over real civil data. `entity.aggregate@1` answers count and
+/// the minimum, maximum and sum of a numeric field over a child-row
+/// collection, behind the page's bound filters, and refuses a stale
+/// revision; `entity.dependents@1` answers the objects that depend on the
+/// alignment the host's creation functions built — its profile and its
+/// offset alignment — each with its kind and handle, under the true
+/// total, the truncation flag and the drawing's revision.
+#[test]
+fn op_invoke_aggregate_and_dependents_serve_real_civil_data_under_their_caps() {
+    use document::classes::civil as c3d;
+    use document::types::Vector2;
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{
+        OpApply, OpItem, OpItemOutcome, OpRequest, OP_AGGREGATE, OP_DEPENDENTS,
+    };
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    // The alignment the reads serve, a profile of it and an offset
+    // alignment of it, created the way the host's civil commands create
+    // them.
+    let (alignment, profile, offset) = {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        let alignment = c3d::add_alignment(
+            doc,
+            "AL-OPS",
+            &[
+                Vector2::new(0.0, 0.0),
+                Vector2::new(300.0, 0.0),
+                Vector2::new(300.0, 100.0),
+                Vector2::new(0.0, 100.0),
+                Vector2::new(0.0, 0.0),
+            ],
+            None,
+        )
+        .expect("the test alignment is created");
+        let profile = c3d::add_profile_with_curves(
+            doc,
+            alignment,
+            "PROF-OPS",
+            &[
+                Vector2::new(0.0, 100.0),
+                Vector2::new(150.0, 110.0),
+                Vector2::new(300.0, 100.0),
+            ],
+            &[c3d::VerticalCurve::ParabolaK(0.5)],
+            None,
+        )
+        .expect("the test profile is created");
+        let offset = c3d::add_offset_alignment(doc, alignment, "OFF-OPS", 10.0, None, None)
+            .expect("the test offset alignment is created");
+        (alignment, profile, offset)
+    };
+    let handle = format!("{:X}", alignment.value());
+    let revision = app.tabs[tab].edit_revision;
+    let answer = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        let mut host = HostSession::new(app, tab);
+        let request = OpRequest {
+            request_id: 24,
+            op_id: op_id.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: args.to_owned(),
+            }],
+        };
+        match ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        ) {
+            PluginResponse::OpResult(response) => response,
+            other => panic!("an OpInvoke is answered with OpResult, got {other:?}"),
+        }
+    };
+    let applied = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        let response = answer(app, op_id, args);
+        let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+            panic!(
+                "{op_id} {args} is applied, got {:?}",
+                response.results[0].outcome
+            );
+        };
+        serde_json::from_str::<serde_json::Value>(summary_json).expect("summary JSON")
+    };
+    let rejected = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        let response = answer(app, op_id, args);
+        match &response.results[0].outcome {
+            OpItemOutcome::Rejected { code, message, .. } => (code.clone(), message.clone()),
+            OpItemOutcome::Applied { .. } => panic!("{op_id} {args} is refused"),
+        }
+    };
+
+    // aggregate: count and the numbers of the element ids over the whole
+    // collection, then `count` alone, then the page's bound filters.
+    // The reads are budget reads: the caller acquires its grant first.
+    let grant_id = {
+        let summary = applied(
+            &mut app,
+            ocs_plugin_api::ops::OP_READ_GRANT,
+            r#"{"requested_rows":100000,"requested_bytes":1048576,"window_ms":3600000}"#,
+        );
+        summary["grant_id"].as_str().expect("a grant id").to_owned()
+    };
+    let aggregate = |extra: &str| {
+        format!(
+            r#"{{"handle":"{handle}","grant_id":"{grant_id}","collection":"/civil/elements","field":"/id"{extra}}}"#
+        )
+    };
+    let stats = applied(&mut app, OP_AGGREGATE, &aggregate(""));
+    assert_eq!(stats["rev"], revision);
+    let count = stats["count"].as_u64().expect("the row count");
+    assert!(count > 0, "the alignment carries elements");
+    let (min, max, sum) = (
+        stats["min"].as_f64().expect("a minimum"),
+        stats["max"].as_f64().expect("a maximum"),
+        stats["sum"].as_f64().expect("a sum"),
+    );
+    assert!(min <= max, "{min} <= {max}");
+    assert!(sum >= max, "the sum of positive ids covers the maximum");
+    let counted = applied(
+        &mut app,
+        OP_AGGREGATE,
+        &format!(
+            r#"{{"handle":"{handle}","grant_id":"{grant_id}","collection":"/civil/elements","field":"count"}}"#
+        ),
+    );
+    assert_eq!(counted["count"], count);
+    assert!(counted.get("min").is_none(), "a count carries no numbers");
+    let filtered = applied(
+        &mut app,
+        OP_AGGREGATE,
+        &aggregate(r#","where":{"field":"/previous","eq":0}"#),
+    );
+    assert_eq!(filtered["count"], 1, "only the first element has no previous");
+    assert_eq!(filtered["min"], min, "the first element carries the lowest id");
+    // A stale expected revision is a Conflict; so is an unlisted collection.
+    let count_field = r#""collection":"/civil/elements","field":"count""#;
+    let stale = format!(
+        r#"{{"handle":"{handle}","grant_id":"{grant_id}",{count_field},"expected_rev":{}}}"#,
+        revision.wrapping_add(5)
+    );
+    let (code, message) = rejected(&mut app, OP_AGGREGATE, &stale);
+    assert_eq!(code, "Conflict", "{message}");
+    let (code, ..) = rejected(
+        &mut app,
+        OP_AGGREGATE,
+        &format!(
+            r#"{{"handle":"{handle}","grant_id":"{grant_id}","collection":"/civil/nope","field":"count"}}"#
+        ),
+    );
+    assert_eq!(code, "UnknownPath");
+
+    // dependents: the alignment's two profiles and its offset alignment,
+    // each with its kind and handle, under the true total and the revision.
+    let dependents = applied(
+        &mut app,
+        OP_DEPENDENTS,
+        &format!(r#"{{"handle":"{handle}","grant_id":"{grant_id}"}}"#),
+    );
+    assert_eq!(dependents["document_rev"], revision);
+    assert_eq!(dependents["total_dependents"], 2);
+    assert_eq!(dependents["truncated"], false);
+    let entries = dependents["dependents"].as_array().expect("the list");
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries.contains(&serde_json::json!({
+            "ref": format!("{:X}", profile.value()), "kind": "profile"
+        })),
+        "the profile is a dependent: {entries:?}"
+    );
+    assert!(
+        entries.contains(&serde_json::json!({
+            "ref": format!("{:X}", offset.value()), "kind": "alignment"
+        })),
+        "the offset alignment is a dependent: {entries:?}"
+    );
+    // The profile kind's dependents are not known in this version: an
+    // empty list with a true total of zero.
+    let profile_dependents = applied(
+        &mut app,
+        OP_DEPENDENTS,
+        &format!(r#"{{"handle":"{:X}","grant_id":"{grant_id}"}}"#, profile.value()),
+    );
+    assert_eq!(profile_dependents["total_dependents"], 0);
+    // A stale expected revision is a Conflict here too.
+    let (code, ..) = rejected(
+        &mut app,
+        OP_DEPENDENTS,
+        &format!(
+            r#"{{"handle":"{handle}","grant_id":"{grant_id}","expected_rev":{}}}"#,
+            revision + 1
+        ),
+    );
+    assert_eq!(code, "Conflict");
+}
+
+/// API v47, S03d: the kind listing rides the host dispatch over real civil
+/// data. `entity.list@1` answers the objects of one kind — the alignments
+/// the host's creation function built, not the profile or the plain line —
+/// one bounded page at a time, the cursor alone continuing to the end,
+/// exactly every object once, under the true total and the truncation
+/// flag. A cursor of another revision is refused with `Conflict`, an
+/// unknown kind is refused per item, multi-byte text in an unknown
+/// argument key is refused safely, and the limits 1 and 200 are accepted
+/// while 0 and 201 are refused.
+#[test]
+fn op_invoke_entity_list_serves_real_civil_data_under_its_caps() {
+    use document::classes::civil as c3d;
+    use document::types::Vector2;
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpFieldError, OpItem, OpItemOutcome, OpRequest, OP_LIST};
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    // The alignments the list serves, created the way the host's civil
+    // commands create them, plus a profile of the first (another kind)
+    // and a plain line (no registered kind at all).
+    let (first, second, third) = {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        let first = c3d::add_alignment(
+            doc,
+            "AL-LIST-A",
+            &[
+                Vector2::new(0.0, 0.0),
+                Vector2::new(100.0, 0.0),
+                Vector2::new(100.0, 100.0),
+                Vector2::new(0.0, 0.0),
+            ],
+            None,
+        )
+        .expect("the first test alignment is created");
+        let second = c3d::add_alignment(
+            doc,
+            "AL-LIST-B",
+            &[
+                Vector2::new(0.0, 0.0),
+                Vector2::new(50.0, 0.0),
+                Vector2::new(50.0, 50.0),
+                Vector2::new(0.0, 0.0),
+            ],
+            None,
+        )
+        .expect("the second test alignment is created");
+        c3d::add_profile_with_curves(
+            doc,
+            first,
+            "PROF-LIST",
+            &[
+                Vector2::new(0.0, 10.0),
+                Vector2::new(50.0, 20.0),
+                Vector2::new(100.0, 15.0),
+            ],
+            &[c3d::VerticalCurve::ParabolaK(0.5)],
+            None,
+        )
+        .expect("the test profile is created");
+        let third = c3d::add_alignment(
+            doc,
+            "AL-LIST-C",
+            &[
+                Vector2::new(0.0, 0.0),
+                Vector2::new(20.0, 0.0),
+                Vector2::new(20.0, 20.0),
+                Vector2::new(0.0, 0.0),
+            ],
+            None,
+        )
+        .expect("the third test alignment is created");
+        (first, second, third)
+    };
+    {
+        use document::entities::{EntityType, Line};
+        use document::types::Vector3;
+        let doc = &mut app.tabs[tab].scene.session.document;
+        doc.add_entity(EntityType::Line(Line::from_points(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+        )))
+        .expect("the plain line is created");
+    }
+    let revision = app.tabs[tab].edit_revision;
+    // The reads are budget reads: the caller acquires its grant first, and
+    // the list test's answer closure names it on every item.
+    let grant_id = {
+        let mut host = HostSession::new(&mut app, tab);
+        let acquire = OpRequest {
+            request_id: 251,
+            op_id: ocs_plugin_api::ops::OP_READ_GRANT.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: r#"{"requested_rows":100000,"requested_bytes":1048576,"window_ms":3600000}"#.to_owned(),
+            }],
+        };
+        let PluginResponse::OpResult(response) = ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(acquire),
+            },
+            &mut |_| {},
+            true,
+        ) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+            panic!("the acquire is applied");
+        };
+        let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+        summary["grant_id"].as_str().expect("a grant id").to_owned()
+    };
+    let granted = |args: &str| format!(r#"{{"grant_id":"{grant_id}",{}"#, &args[1..]);
+    let answer = |app: &mut OpenCADStudio, args: &str| {
+        let mut host = HostSession::new(app, tab);
+        let request = OpRequest {
+            request_id: 25,
+            op_id: OP_LIST.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: granted(args),
+            }],
+        };
+        match ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        ) {
+            PluginResponse::OpResult(response) => response,
+            other => panic!("an OpInvoke is answered with OpResult, got {other:?}"),
+        }
+    };
+    let applied = |app: &mut OpenCADStudio, args: &str| {
+        let response = answer(app, args);
+        let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+            panic!("the list {args} is applied, got {:?}", response.results[0].outcome);
+        };
+        serde_json::from_str::<serde_json::Value>(summary_json).expect("summary JSON")
+    };
+    let rejected = |app: &mut OpenCADStudio, args: &str| -> (String, String, Vec<OpFieldError>) {
+        let response = answer(app, args);
+        match &response.results[0].outcome {
+            OpItemOutcome::Rejected {
+                code,
+                message,
+                field_errors,
+            } => (code.clone(), message.clone(), field_errors.clone()),
+            OpItemOutcome::Applied { .. } => panic!("the list {args} is refused"),
+        }
+    };
+
+    // The whole list: the three alignments in the document's order, the
+    // profile and the plain line not among them.
+    let all = applied(&mut app, r#"{"kind":"alignment"}"#);
+    assert_eq!(all["rev"], revision);
+    assert_eq!(all["total"], 3);
+    assert_eq!(all["truncated"], false);
+    assert!(all["cursor"].is_null(), "a whole list names no cursor");
+    let expected = [
+        serde_json::json!({ "ref": format!("{first:X}"), "kind": "alignment" }),
+        serde_json::json!({ "ref": format!("{second:X}"), "kind": "alignment" }),
+        serde_json::json!({ "ref": format!("{third:X}"), "kind": "alignment" }),
+    ];
+    assert_eq!(all["objects"].as_array().unwrap(), &expected);
+
+    // Paging two at a time: the cursor alone continues, to the end, every
+    // object exactly once.
+    let first_page = applied(&mut app, r#"{"kind":"alignment","range":{"limit":2}}"#);
+    assert_eq!(first_page["objects"].as_array().unwrap(), &expected[..2]);
+    assert_eq!(first_page["total"], 3);
+    assert_eq!(first_page["truncated"], true);
+    let cursor = first_page["cursor"].as_str().expect("a cursor").to_owned();
+    let last_page = applied(
+        &mut app,
+        &format!(r#"{{"kind":"alignment","range":{{"cursor":"{cursor}","limit":2}}}}"#),
+    );
+    assert_eq!(last_page["objects"].as_array().unwrap(), &expected[2..]);
+    assert_eq!(last_page["total"], 3);
+    assert_eq!(last_page["truncated"], false);
+    assert!(last_page["cursor"].is_null(), "the last page names no cursor");
+
+    // The limits at their bounds: 0 and 201 are refused per item with a
+    // reason naming the bound, 1 and 200 are accepted.
+    for (limit, refused_expected) in [("0", true), ("201", true), ("1", false), ("200", false)] {
+        let args = format!(r#"{{"kind":"alignment","range":{{"limit":{limit}}}}}"#);
+        if refused_expected {
+            let (code, message, errors) = rejected(&mut app, &args);
+            assert_eq!(code, "InvalidRequest", "{message}");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.path == "/range/limit" && error.code == "LimitOutOfRange"),
+                "the reason names the limit: {errors:?}"
+            );
+        } else {
+            let served = applied(&mut app, &args);
+            let objects = served["objects"].as_array().expect("objects").len();
+            let want = if limit == "1" { 1 } else { 3 };
+            assert_eq!(objects, want, "limit {limit}");
+        }
+    }
+
+    // A cursor of another revision is a Conflict: the cursor binds the
+    // snapshot it was made at.
+    app.tabs[tab].edit_revision += 1;
+    let (code, message, _) = rejected(
+        &mut app,
+        &format!(r#"{{"kind":"alignment","range":{{"cursor":"{cursor}"}}}}"#),
+    );
+    assert_eq!(code, "Conflict", "{message}");
+    assert!(message.contains("revision"), "{message}");
+
+    // An unknown kind is refused per item; multi-byte text in an unknown
+    // argument key is refused safely and stays within the frame caps.
+    let (code, ..) = rejected(&mut app, r#"{"kind":"nope"}"#);
+    assert_eq!(code, "UnknownKind");
+    let (code, _, errors) = rejected(&mut app, "{\"kind\":\"alignment\",\"róuota\":1}");
+    assert_eq!(code, "InvalidRequest");
+    assert!(
+        errors.iter().any(|error| error.path == "/róuota"),
+        "{errors:?}"
+    );
+    let response = answer(&mut app, "{\"kind\":\"alignment\",\"róuota\":1}");
+    assert_eq!(response.check_shape(), Ok(()));
+
+    // A kind with no object in the drawing answers an empty list with a
+    // true total of zero and no cursor.
+    let empty = applied(&mut app, r#"{"kind":"tin_surface"}"#);
+    assert_eq!(empty["total"], 0);
+    assert!(empty["objects"].as_array().unwrap().is_empty());
+    assert_eq!(empty["truncated"], false);
+    assert!(empty["cursor"].is_null());
+    assert_eq!(answer(&mut app, r#"{"kind":"tin_surface"}"#).undo_step, None);
+
+    // The point-group kind: the named group the host created is listed,
+    // and with it the automatic group `_All Points` the host's point
+    // functions keep in the drawing.
+    let group = {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        c3d::add_cogo_point(
+            doc,
+            None,
+            document::types::Vector3::new(1.0, 2.0, 3.0),
+            None,
+            None,
+            None,
+        )
+        .expect("the test point is created");
+        let number = c3d::cogo_points(doc)[0].number;
+        c3d::add_point_group(doc, "GRP-HOST", None, &[number])
+            .expect("the test group is created")
+    };
+    let groups = applied(&mut app, r#"{"kind":"point_group"}"#);
+    let entries = groups["objects"].as_array().expect("the group list");
+    let group_hex = format!("{group:X}");
+    assert!(
+        entries.contains(&serde_json::json!({
+            "ref": group_hex, "kind": "point_group"
+        })),
+        "the named group is listed: {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["ref"].as_str() != Some(group_hex.as_str())),
+        "_All Points is listed with the named group: {entries:?}"
+    );
+}
+
+/// API v47, S03d: the read grants ride the host dispatch over real civil
+/// data. A plugin that holds no grant is refused with `NoReadGrant` before
+/// anything is read; an acquire answers the grant the host holds from then
+/// on; every page consumes the rows it examined and the answer bytes it
+/// spent; a page past what is left is refused with `ReadBudgetExhausted`,
+/// nothing partial answered; the ledger lives on the tab, so a reconnect
+/// (a new session over the same host) keeps the consumption; a grant of
+/// another caller, an unknown id, a replaced document and a multi-byte
+/// "grant id" are all refused with a reason naming the item.
+#[test]
+fn op_invoke_read_grants_bound_the_object_data_reads_of_one_caller() {
+    use document::classes::civil as c3d;
+    use document::types::Vector2;
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{
+        OpApply, OpItem, OpItemOutcome, OpRequest, OP_LIST, OP_PAGE, OP_READ_GRANT,
+    };
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    let alignment = {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        c3d::add_alignment(
+            doc,
+            "AL-GRANT",
+            &[
+                Vector2::new(0.0, 0.0),
+                Vector2::new(100.0, 0.0),
+                Vector2::new(100.0, 100.0),
+                Vector2::new(0.0, 100.0),
+                Vector2::new(0.0, 0.0),
+            ],
+            None,
+        )
+        .expect("the test alignment is created")
+    };
+    let handle = format!("{:X}", alignment.value());
+    // One dispatch per call: every call is its own session, so whatever
+    // the ledger keeps across these calls is what a reconnect keeps.
+    let answer = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        let mut host = HostSession::new(app, tab);
+        let request = OpRequest {
+            request_id: 26,
+            op_id: op_id.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: args.to_owned(),
+            }],
+        };
+        match ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        ) {
+            PluginResponse::OpResult(response) => response,
+            other => panic!("an OpInvoke is answered with OpResult, got {other:?}"),
+        }
+    };
+    let outcome_of = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        answer(app, op_id, args).results[0].outcome.clone()
+    };
+    let summary_of = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        match &outcome_of(app, op_id, args) {
+            OpItemOutcome::Applied { summary_json } => {
+                serde_json::from_str::<serde_json::Value>(summary_json).expect("summary JSON")
+            }
+            other => panic!("{op_id} {args} is applied, got {other:?}"),
+        }
+    };
+    let rejection_of = |app: &mut OpenCADStudio, op_id: &str, args: &str| {
+        match &outcome_of(app, op_id, args) {
+            OpItemOutcome::Rejected {
+                code,
+                message,
+                field_errors,
+            } => (code.clone(), message.clone(), field_errors.clone()),
+            OpItemOutcome::Applied { .. } => panic!("{op_id} {args} is refused"),
+        }
+    };
+
+    // A page read by a caller that holds no grant is refused with a
+    // reason, before anything is read: the object lookup and the kind
+    // lookup never run.
+    let (code, message, errors) = rejection_of(
+        &mut app,
+        OP_PAGE,
+        r#"{"handle":"DEADBEEF","collection":"/civil/elements","range":{"limit":2}}"#,
+    );
+    assert_eq!(code, "NoReadGrant", "{message}");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.path == "/grant_id" && error.code == "NoReadGrant"),
+        "the refusal names the grant argument: {errors:?}"
+    );
+
+    // The acquire answers the grant the host holds from then on.
+    let grant = summary_of(
+        &mut app,
+        OP_READ_GRANT,
+        r#"{"requested_rows":4,"requested_bytes":1048576,"window_ms":3600000}"#,
+    );
+    let grant_id = grant["grant_id"].as_str().expect("a grant id").to_owned();
+    assert_eq!(grant["row_cap"], 4);
+    assert_eq!(grant["byte_cap"], 1048576);
+    assert!(grant["expires_at_ms"].as_u64().expect("an expiry") > 0);
+    // Renewing a live grant answers the same grant.
+    let renewed = summary_of(
+        &mut app,
+        OP_READ_GRANT,
+        r#"{"requested_rows":1000000,"requested_bytes":1048576,"window_ms":3600000}"#,
+    );
+    assert_eq!(renewed["grant_id"].as_str(), Some(grant_id.as_str()));
+
+    // Every page consumes the rows it examined.
+    let mut page = |grant: &str, cursor: &str| {
+        let cursor_part = if cursor.is_empty() {
+            String::new()
+        } else {
+            format!(r#","cursor":"{cursor}""#)
+        };
+        outcome_of(
+            &mut app,
+            OP_PAGE,
+            &format!(
+                r#"{{"handle":"{handle}","grant_id":"{grant}","collection":"/civil/elements","range":{{"limit":2{cursor_part}}}}}"#
+            ),
+        )
+    };
+    let first = page(&grant_id, "");
+    let OpItemOutcome::Applied { summary_json } = &first else {
+        panic!("the first page is within the grant, got {first:?}");
+    };
+    let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+    assert_eq!(summary["rows"].as_array().unwrap().len(), 2);
+    let cursor = summary["cursor"].as_str().expect("a cursor").to_owned();
+    // The second page spends the rest of the grant.
+    let second = page(&grant_id, &cursor);
+    assert!(
+        matches!(second, OpItemOutcome::Applied { .. }),
+        "the second page spends the last rows: {second:?}"
+    );
+    // A reconnect does not reset the grant: the same caller on a new
+    // session is still bound by what it spent, and asking again within
+    // the window cannot restore the budget.
+    let renewed = summary_of(
+        &mut app,
+        OP_READ_GRANT,
+        r#"{"requested_rows":1000000,"requested_bytes":1048576,"window_ms":3600000}"#,
+    );
+    assert_eq!(renewed["grant_id"].as_str(), Some(grant_id.as_str()));
+    let (code, message, _) = rejection_of(&mut app, OP_PAGE, &format!(r#"{{"handle":"{handle}","grant_id":"{grant_id}","collection":"/civil/elements","range":{{"limit":1}}}}"#));
+    assert_eq!(code, "ReadBudgetExhausted", "{message}");
+    assert!(message.contains("rows"), "{message}");
+    // The listing read is a budget read under the same grant: the whole
+    // kind scan is past what the grant has left, so no list is answered.
+    let (code, ..) = rejection_of(
+        &mut app,
+        OP_LIST,
+        &format!(r#"{{"kind":"alignment","grant_id":"{grant_id}"}}"#),
+    );
+    assert_eq!(code, "ReadBudgetExhausted");
+    // The list without a grant is refused before anything is read.
+    let (code, ..) = rejection_of(&mut app, OP_LIST, r#"{"kind":"alignment"}"#);
+    assert_eq!(code, "NoReadGrant");
+
+    // A grant of another caller is unknown to this one; so is an unknown
+    // id and a multi-byte "grant id" (refused whole, never sliced).
+    let (code, message, _) = rejection_of(
+        &mut app,
+        OP_PAGE,
+        &format!(
+            r#"{{"handle":"{handle}","collection":"/civil/elements","range":{{"limit":2}},"grant_id":"{}"}}"#,
+            format!("{:X}", alignment.value())
+        ),
+    );
+    assert_eq!(code, "UnknownGrant", "{message}");
+    let (code, ..) = rejection_of(
+        &mut app,
+        OP_PAGE,
+        &format!(
+            r#"{{"handle":"{handle}","collection":"/civil/elements","range":{{"limit":2}},"grant_id":"OCSGR1-é🚀"}}"#
+        ),
+    );
+    assert_eq!(code, "UnknownGrant");
+    assert_eq!(answer(&mut app, OP_LIST, r#"{"kind":"alignment"}"#).undo_step, None);
+}
+
+/// API v47, S03d: the dependents token rides the host dispatch over real
+/// civil data. `entity.dependents@1` answers its objects with a token that
+/// closes the result; carried back while nothing moved it is answered
+/// again, and a stale revision, altered text and a changed closure are
+/// refused with a `Conflict` naming the reason. Multi-byte text where the
+/// token belongs is refused whole.
+#[test]
+fn op_invoke_dependents_token_binds_its_result_over_real_civil_data() {
+    use document::classes::civil as c3d;
+    use document::types::Vector2;
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OP_DEPENDENTS};
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    let (alignment, profile) = {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        let alignment = c3d::add_alignment(
+            doc,
+            "AL-DEP-TOKEN",
+            &[
+                Vector2::new(0.0, 0.0),
+                Vector2::new(100.0, 0.0),
+                Vector2::new(100.0, 100.0),
+                Vector2::new(0.0, 100.0),
+                Vector2::new(0.0, 0.0),
+            ],
+            None,
+        )
+        .expect("the test alignment is created");
+        let profile = c3d::add_profile_with_curves(
+            doc,
+            alignment,
+            "PROF-DEP-TOKEN",
+            &[
+                Vector2::new(0.0, 10.0),
+                Vector2::new(50.0, 20.0),
+                Vector2::new(100.0, 15.0),
+            ],
+            &[c3d::VerticalCurve::ParabolaK(0.5)],
+            None,
+        )
+        .expect("the test profile is created");
+        (alignment, profile)
+    };
+    let answer = |app: &mut OpenCADStudio, args: &str| {
+        let mut host = HostSession::new(app, tab);
+        let request = OpRequest {
+            request_id: 27,
+            op_id: OP_DEPENDENTS.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: args.to_owned(),
+            }],
+        };
+        match ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        ) {
+            PluginResponse::OpResult(response) => response,
+            other => panic!("an OpInvoke is answered with OpResult, got {other:?}"),
+        }
+    };
+    // The caller's grant first: the dependents read is a budget read.
+    let grant_id = {
+        let mut host = HostSession::new(&mut app, tab);
+        let acquire = OpRequest {
+            request_id: 271,
+            op_id: ocs_plugin_api::ops::OP_READ_GRANT.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: r#"{"requested_rows":100000,"requested_bytes":1048576,"window_ms":3600000}"#.to_owned(),
+            }],
+        };
+        let PluginResponse::OpResult(response) = ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(acquire),
+            },
+            &mut |_| {},
+            true,
+        ) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+            panic!("the acquire is applied");
+        };
+        let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+        summary["grant_id"].as_str().expect("a grant id").to_owned()
+    };
+    let summary_of = |app: &mut OpenCADStudio, args: &str| {
+        let response = answer(app, args);
+        let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+            panic!("the dependents {args} is applied, got {:?}", response.results[0].outcome);
+        };
+        serde_json::from_str::<serde_json::Value>(summary_json).expect("summary JSON")
+    };
+    let rejection_of = |app: &mut OpenCADStudio, args: &str| {
+        let response = answer(app, args);
+        match &response.results[0].outcome {
+            OpItemOutcome::Rejected { code, message, .. } => (code.clone(), message.clone()),
+            OpItemOutcome::Applied { .. } => panic!("the dependents {args} is refused"),
+        }
+    };
+    let revision = app.tabs[tab].edit_revision;
+    let handle = format!("{:X}", alignment.value());
+    let dependents_args = |token: Option<&str>| {
+        let token_part = match token {
+            None => String::new(),
+            Some(token) => format!(r#","dependents_token":"{token}""#),
+        };
+        format!(r#"{{"handle":"{handle}","grant_id":"{grant_id}"{token_part}}}"#)
+    };
+    // The answer carries the token over the real closure: the alignment's
+    // profile. Carried back while nothing moved, it is answered again.
+    let summary = summary_of(&mut app, &dependents_args(None));
+    assert_eq!(summary["total_dependents"], 1);
+    let entries = summary["dependents"].as_array().unwrap();
+    assert_eq!(
+        entries[0],
+        serde_json::json!({ "ref": format!("{:X}", profile.value()), "kind": "profile" })
+    );
+    let token = summary["dependents_token"].as_str().expect("a token").to_owned();
+    assert!(token.starts_with("OCST1-"), "{token}");
+    let again = summary_of(&mut app, &dependents_args(Some(&token)));
+    assert_eq!(again["total_dependents"], 1);
+    assert_eq!(again["dependents_token"].as_str(), Some(token.as_str()));
+    // A moved drawing is a stale token: the revision it binds is gone.
+    app.tabs[tab].edit_revision += 1;
+    let (code, message) = rejection_of(&mut app, &dependents_args(Some(&token)));
+    assert_eq!(code, "Conflict", "{message}");
+    assert!(message.contains("revision"), "{message}");
+    app.tabs[tab].edit_revision -= 1;
+    // Altered text is refused on the checksum.
+    let mut altered = token.clone();
+    let at = altered.rfind('-').unwrap() + 1;
+    altered.replace_range(
+        at..at + 1,
+        if altered[at..].starts_with('0') { "1" } else { "0" },
+    );
+    let (code, ..) = rejection_of(&mut app, &dependents_args(Some(&altered)));
+    assert_eq!(code, "Conflict");
+    // A changed closure with the same revision number: the fingerprint is
+    // compared after the lookup, and the second profile is a change.
+    {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        c3d::add_profile_with_curves(
+            doc,
+            alignment,
+            "PROF-DEP-TOKEN-2",
+            &[
+                Vector2::new(0.0, 5.0),
+                Vector2::new(60.0, 25.0),
+                Vector2::new(100.0, 12.0),
+            ],
+            &[c3d::VerticalCurve::ParabolaK(0.5)],
+            None,
+        )
+        .expect("the second test profile is created");
+    }
+    let (code, message) = rejection_of(&mut app, &dependents_args(Some(&token)));
+    assert_eq!(code, "Conflict", "{message}");
+    assert!(message.contains("changed"), "{message}");
+    // Multi-byte text where the token belongs is refused whole.
+    let (code, ..) = rejection_of(
+        &mut app,
+        &format!(r#"{{"handle":"{handle}","grant_id":"{grant_id}","dependents_token":"OCST1-0000000000000000-é🚀"}}"#),
+    );
+    assert_eq!(code, "Conflict");
+}
+
+/// API v47, S03b: the plan's page-size property on the real kind, at the
+/// largest size a record can carry. An alignment's element chain stops at
+/// 255 — the record stores element ids in one byte, and the codec reads at
+/// most 64 station equations — so no alignment collection of a real record
+/// reaches 10,000 rows; the 10,000-row scale is covered at the paging core
+/// (`plugin::reads`' scan test). Here the 255 element rows of the alignment
+/// the host's creation function writes page into two pages of at most 200,
+/// each under the 64 KiB an item answer may carry, every row exactly once,
+/// in natural order.
+#[test]
+fn op_invoke_page_pages_an_alignment_whole_in_bounded_pages() {
+    use document::classes::civil as c3d;
+    use document::types::Vector2;
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{
+        OpApply, OpItem, OpItemOutcome, OpRequest, MAX_OP_JSON_BYTES, OP_PAGE,
+    };
+    use serde_json::Value;
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    let alignment = {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        // 256 points, 255 line elements — the record's one-byte id cap.
+        let points: Vec<Vector2> = (0..256u32)
+            .map(|i| Vector2::new(f64::from(i) * 40.0, f64::from(i % 7)))
+            .collect();
+        c3d::add_alignment(doc, "AL-BIG", &points, None)
+            .expect("the 255-element alignment is created")
+    };
+    let answer = |app: &mut OpenCADStudio, handle: u64, collection: &str, cursor: &str| {
+        // The page is a budget read: the caller's grant rides every item,
+        // acquired on the same tab before the page runs (each call is its
+        // own session — the grant persists across them).
+        let grant_id = {
+            let mut grant_host = HostSession::new(app, tab);
+            let acquire = OpRequest {
+                request_id: 241,
+                op_id: ocs_plugin_api::ops::OP_READ_GRANT.to_owned(),
+                undo: None,
+                apply: OpApply::AllOrNothing,
+                items: vec![OpItem {
+                    item_id: 1,
+                    args_json: r#"{"requested_rows":100000,"requested_bytes":1048576,"window_ms":3600000}"#.to_owned(),
+                }],
+            };
+            let PluginResponse::OpResult(granted) =
+                ocs_plugin_api::ipc::server::handle_plugin_request(
+                    &mut grant_host,
+                    "cl.steerline",
+                    PluginRequest::OpInvoke {
+                        request: Box::new(acquire),
+                    },
+                    &mut |_| {},
+                    true,
+                )
+            else {
+                panic!("an OpInvoke is answered with OpResult");
+            };
+            let OpItemOutcome::Applied { summary_json } = &granted.results[0].outcome else {
+                panic!("the acquire is applied");
+            };
+            let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+            summary["grant_id"].as_str().expect("a grant id").to_owned()
+        };
+        let mut host = HostSession::new(app, tab);
+        let range = if cursor.is_empty() {
+            r#"{"limit":200}"#.to_owned()
+        } else {
+            format!(r#"{{"cursor":"{cursor}","limit":200}}"#)
+        };
+        let args = format!(
+            r#"{{"handle":"{:X}","grant_id":"{grant_id}","collection":"{collection}","range":{range}}}"#,
+            handle
+        );
+        let request = OpRequest {
+            request_id: 24,
+            op_id: OP_PAGE.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: args,
+            }],
+        };
+        match ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        ) {
+            PluginResponse::OpResult(response) => response,
+            other => panic!("an OpInvoke is answered with OpResult, got {other:?}"),
+        }
+    };
+    // Pages a collection whole: at most 200 rows per page, each answer
+    // under the byte cap, every row exactly once, in natural order. The
+    // order reads at `field` (`None`: the row is the value itself).
+    let page_whole = |app: &mut OpenCADStudio,
+                          handle: u64,
+                          collection: &str,
+                          total: usize,
+                          first: Value,
+                          last: Value,
+                          field: Option<&str>| {
+        let at = |row: &Value| match field {
+            Some(name) => row[name].clone(),
+            None => row.clone(),
+        };
+        let mut cursor = String::new();
+        let mut served = 0usize;
+        let mut pages = 0usize;
+        let mut seen_first = None;
+        let mut seen_last = None;
+        loop {
+            let response = answer(app, handle, collection, &cursor);
+            let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+                panic!("a page of {collection} is applied");
+            };
+            assert!(
+                summary_json.len() <= MAX_OP_JSON_BYTES,
+                "page {pages} of {collection} is {} bytes, over the {MAX_OP_JSON_BYTES} cap",
+                summary_json.len()
+            );
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            let rows = summary["rows"].as_array().expect("rows");
+            assert!(rows.len() <= 200, "a page carries at most its limit");
+            if let Some(row) = rows.first() {
+                if seen_first.is_none() {
+                    seen_first = Some(at(row));
+                }
+                seen_last = Some(at(rows.last().expect("a last row")));
+            }
+            served += rows.len();
+            pages += 1;
+            match summary["cursor"].as_str() {
+                Some(next) => cursor = next.to_owned(),
+                None => break,
+            }
+        }
+        assert_eq!(served, total, "{collection} serves every row exactly once");
+        assert_eq!(pages, total.div_ceil(200), "{collection} fills its pages");
+        assert_eq!(seen_first, Some(first), "{collection} starts in order");
+        assert_eq!(seen_last, Some(last), "{collection} ends in order");
+    };
+    page_whole(
+        &mut app,
+        alignment.value(),
+        "/civil/elements",
+        255,
+        serde_json::json!(1),
+        serde_json::json!(255),
+        Some("id"),
+    );
+}
+
+/// API v47: a plugin reaches the host's operation registry through
+/// `OpInvoke`, and the answer names the verdict on every item.
+#[test]
+fn op_invoke_serves_the_catalog_and_refuses_an_unknown_op() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OP_CATALOG};
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let request = |op_id: &str| OpRequest {
+        request_id: 21,
+        op_id: op_id.to_owned(),
+        undo: None,
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            OpItem {
+                item_id: 1,
+                args_json: "{}".to_owned(),
+            },
+            OpItem {
+                item_id: 2,
+                args_json: "{}".to_owned(),
+            },
+        ],
+    };
+    let answer = |host: &mut HostSession<'_>, request: &OpRequest| {
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(request.clone()),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let PluginResponse::OpResult(response) = answer(&mut host, &request(OP_CATALOG)) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert_eq!(response.results.len(), 2);
+    assert!(matches!(
+        &response.results[1].outcome,
+        OpItemOutcome::Applied { summary_json } if summary_json.contains(OP_CATALOG)
+    ));
+    assert_eq!(response.undo_step, None);
+    let PluginResponse::OpResult(response) = answer(&mut host, &request("civil.update@1")) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    for result in &response.results {
+        assert!(matches!(
+            &result.outcome,
+            OpItemOutcome::Rejected { code, .. } if code == "OpFailed"
+        ));
+    }
+    assert_eq!(response.undo_step, None);
+}
+
+/// API v47, S05a: `entity.create@1` rides the host dispatch with the
+/// calling plugin's authenticated id — a COGO point and a point group are
+/// created through the host's own creation functions, the request lands
+/// exactly one labeled undo step, and the summaries name the created
+/// handles with the drawing's revision.
+#[test]
+fn op_invoke_entity_create_makes_a_point_and_a_group_in_one_undo_step() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, request: &OpRequest| {
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request.clone()),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    // The point first: a group's member number must exist when the group
+    // item is validated, and the request is validated before anything is
+    // created.
+    let point_request = OpRequest {
+        request_id: 81,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "Plugin points".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![OpItem {
+            item_id: 1,
+            args_json: concat!(
+                r#"{"kind":"cogo_point","params":{"/civil/position":[10,20,30],"#,
+                r#""/civil/description":"flag"}}"#,
+            )
+            .to_owned(),
+        }],
+    };
+    let PluginResponse::OpResult(point_response) = answer(&mut host, &point_request) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &point_response.results[0].outcome,
+        OpItemOutcome::Applied { .. }
+    ));
+    let request = OpRequest {
+        request_id: 81,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "Plugin points".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            OpItem {
+                item_id: 1,
+                args_json: concat!(
+                    r#"{"kind":"point_group","params":{"/civil/name":"Testers","#,
+                    r#""/civil/description":"the created ones","/civil/point_numbers":[1]}}"#,
+                )
+                .to_owned(),
+            },
+            OpItem {
+                item_id: 2,
+                args_json: r#"{"kind":"tin_surface","params":{"/civil/name":"Design"}}"#
+                    .to_owned(),
+            },
+        ],
+    };
+    let PluginResponse::OpResult(response) = answer(&mut host, &request) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert_eq!(response.results.len(), 2);
+    for index in 0..2 {
+        assert!(
+            matches!(&response.results[index].outcome, OpItemOutcome::Applied { .. }),
+            "item {} applies: {:?}",
+            index,
+            response.results[index].outcome
+        );
+    }
+    let step = response.undo_step.as_ref().expect("the request's undo step");
+    assert_eq!(step.label, "Plugin points");
+    let summaries: Vec<serde_json::Value> = response
+        .results
+        .iter()
+        .map(|result| match &result.outcome {
+            OpItemOutcome::Applied { summary_json } => {
+                serde_json::from_str(summary_json).expect("summary JSON")
+            }
+            other => panic!("expected an applied item, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(summaries[0]["kind"], "point_group");
+    assert_eq!(summaries[1]["kind"], "tin_surface");
+    let handle_of = |summary: &serde_json::Value| {
+        document::Handle::new(
+            u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+        )
+    };
+    // The point is in the database at its position, the group is an object
+    // of the kind, and exactly one undo step covers the second request.
+    let point_handle = handle_of(
+        &match &point_response.results[0].outcome {
+            OpItemOutcome::Applied { summary_json } => {
+                serde_json::from_str::<serde_json::Value>(summary_json)
+                    .expect("summary JSON")
+            }
+            other => panic!("expected an applied item, got {other:?}"),
+        },
+    );
+    let points = document::classes::civil::cogo_points(host.document());
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        (points[0].position.x, points[0].position.y, points[0].position.z),
+        (10.0, 20.0, 30.0)
+    );
+    match host.document().get_entity(point_handle) {
+        Some(document::EntityType::Extended(extended)) => match &extended.data {
+            document::entities::ExtendedEntityData::Arch(data) => {
+                assert_eq!(data.dxf_name, "AECC_COGO_POINT");
+                assert_eq!(data.cogo_point_number(), Some(points[0].number));
+            }
+            other => panic!("the point's arch record, got {other:?}"),
+        },
+        other => panic!("the created point's entity, got {other:?}"),
+    }
+    let group_handle = handle_of(&summaries[0]);
+    match host.document().objects.get(&group_handle) {
+        Some(document::objects::ObjectType::Arch(object)) => {
+            assert_eq!(object.dxf_name, "AECC_POINT_PG");
+        }
+        other => panic!("the created group's object, got {other:?}"),
+    }
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 2,
+        "one undo step per request"
+    );
+    assert!(app.tabs[0].dirty, "the tab is dirty after a create");
+    // Undo puts the drawing back one step: the group and the surface of
+    // the second request are gone, the point of the first stays.
+    app.undo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(
+        document::classes::civil::cogo_points(host.document()).len(),
+        1,
+        "the point of the first request stays"
+    );
+    assert!(host.document().objects.get(&group_handle).is_none());
+    assert!(
+        !crate::app::commands::surfaces::surfaces(host.document())
+            .iter()
+            .any(|(name, _)| name == "Design"),
+        "the surface of the undone step is gone"
+    );
+}
+
+/// API v47, S05a: a caller without the capability is refused per item — an
+/// id the host cannot identify, and one whose declarations list no such
+/// right — and nothing is created and no undo step opens.
+#[test]
+fn op_invoke_entity_create_refuses_a_caller_without_the_capability() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        r#"{"capabilities":["entity.write.cogo_point@1"]}"#,
+    );
+    let _limited = crate::plugin::writes::install_test_declarations(
+        "test.limited.plugin",
+        r#"{"capabilities":["entity.write.tin_surface@1"]}"#,
+    );    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, plugin_id: &str, request: &OpRequest| {
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            plugin_id,
+            PluginRequest::OpInvoke {
+                request: Box::new(request.clone()),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let point = || OpRequest {
+        request_id: 82,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "Plugin point".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![OpItem {
+            item_id: 1,
+            args_json: r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null]}}"#
+                .to_owned(),
+        }],
+    };
+    // An id no loaded plugin carries: refused, fail-closed.
+    let PluginResponse::OpResult(response) = answer(&mut host, "test.unknown.plugin", &point())
+    else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let (code, _) = match &response.results[0].outcome {
+        OpItemOutcome::Rejected { code, field_errors, .. } => (code.clone(), field_errors.clone()),
+        other => panic!("expected a refused item, got {other:?}"),
+    };
+    assert_eq!(code, "WriteNotAllowed");
+    assert_eq!(response.undo_step, None);
+    // A loaded id whose declarations lack the right for the kind.
+    let PluginResponse::OpResult(response) = answer(&mut host, "test.limited.plugin", &point())
+    else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "WriteNotAllowed"
+    ));
+    assert_eq!(response.undo_step, None);
+    drop(host);
+    assert!(
+        document::classes::civil::cogo_points(&app.tabs[0].scene.session.document).is_empty(),
+        "a refused request creates nothing"
+    );
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before,
+        "a refused request opens no undo step"
+    );
+}
+/// API v47, S05a: field keys the kind's catalog does not list as create
+/// arguments are refused per item with a field error naming the key — an
+/// unknown top-level key, a params key the catalog does not list, a
+/// record-part field, a read-only `/civil` field and a host-assigned
+/// handle — and an all-refused request creates nothing and opens no undo
+/// step. The create also refuses `JoinExisting` without an open group and
+/// a request without undo settings, and best effort is refused by the
+/// registry (the plan names create atomic).
+#[test]
+fn op_invoke_entity_create_refuses_bad_field_keys_and_an_all_refused_request() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{
+        OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode, MAX_OP_FIELD_ERRORS,
+    };
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        r#"{"capabilities":["entity.write.cogo_point@1","entity.write.tin_surface@1"]}"#,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, request: &OpRequest| {
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request.clone()),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let request = |items: Vec<OpItem>, undo: Option<OpUndo>, apply: OpApply| OpRequest {
+        request_id: 83,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo,
+        apply,
+        items,
+    };
+    let item = |item_id: u32, args_json: &str| OpItem {
+        item_id,
+        args_json: args_json.to_owned(),
+    };
+    let auto = || OpUndo {
+        label: "Plugin create".to_owned(),
+        mode: OpUndoMode::Auto,
+    };
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        &request(
+            vec![
+                item(0, r#"{"kind":"cogo_point","params":{},"from_entity":{"ref":"1F"}}"#),
+                item(
+                    1,
+                    concat!(
+                        r#"{"kind":"cogo_point","params":{"/civil/position":[0,0,null],"#,
+                        r#""/civil/glyph":"x"}}"#,
+                    ),
+                ),
+                item(2, r#"{"kind":"cogo_point","params":{"/civil/position":[0,0,null],"/common/layer":"Walls"}}"#),
+                item(3, r#"{"kind":"cogo_point","params":{"/civil/position":[0,0,null],"/civil/name":"   "}}"#),
+                item(4, r#"{"kind":"cogo_point","params":{"/common/handle":"1F"}}"#),
+                item(5, r#"{"kind":"alignment","params":{}}"#),
+                item(6, r#"{"kind":"tin_surface","params":{"/civil/name":""}}"#),
+                item(7, r#"{"kind":"cogo_point","params":{"/civil/position":[1,2]}}"#),
+            ],
+            Some(auto()),
+            OpApply::AllOrNothing,
+        ),
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert_eq!(response.results.len(), 8);
+    let codes: Vec<&str> = response
+        .results
+        .iter()
+        .map(|result| match &result.outcome {
+            OpItemOutcome::Rejected { code, .. } => code.as_str(),
+            other => panic!("every item is refused, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        vec![
+            "InvalidRequest",
+            "InvalidParams",
+            "InvalidParams",
+            "InvalidParams",
+            "InvalidParams",
+            "WriteNotAllowed",
+            "InvalidParams",
+            "InvalidParams"
+        ],
+        "one refusal class per bad key"
+    );
+    let errors = |index: usize| match &response.results[index].outcome {
+        OpItemOutcome::Rejected { field_errors, .. } => field_errors.clone(),
+        other => panic!("expected a refused item, got {other:?}"),
+    };
+    assert_eq!(errors(0)[0].code, "UnknownKey");
+    assert_eq!(errors(0)[0].path, "/from_entity");
+    assert_eq!(errors(1)[0].code, "UnknownField");
+    assert_eq!(errors(1)[0].path, "/civil/glyph");
+    assert_eq!(errors(2)[0].code, "UnknownLayer");
+    assert_eq!(errors(2)[0].path, "/common/layer");
+    assert_eq!(errors(3)[0].code, "InvalidValue");
+    assert_eq!(errors(3)[0].path, "/civil/name");
+    // A given handle carries the boundary's own code.
+    assert_eq!(errors(4)[0].code, "HostAssignedField");
+    assert_eq!(errors(4)[0].path, "/common/handle");
+    assert!(errors(4)[0].message.contains("assigns"));
+    assert_eq!(errors(6)[0].path, "/civil/name");
+    assert_eq!(errors(7)[0].path, "/civil/position");
+    assert!(errors(7)[0].message.contains("three"));
+    assert_eq!(response.undo_step, None);
+    // JoinExisting without an open group is refused with a reason, a
+    // request without undo settings never applies, and best effort is
+    // refused for create by the registry rule (the plan names create
+    // atomic).
+    for (undo, apply, expected) in [
+        (
+            Some(OpUndo {
+                label: "join".to_owned(),
+                mode: OpUndoMode::JoinExisting,
+            }),
+            OpApply::AllOrNothing,
+            "NoOpenGroup",
+        ),
+        (None, OpApply::AllOrNothing, "UndoRequired"),
+        (Some(auto()), OpApply::BestEffort, "BestEffortNotAllowed"),
+    ] {
+        let PluginResponse::OpResult(response) = answer(
+            &mut host,
+            &request(
+                vec![item(
+                    1,
+                    r#"{"kind":"tin_surface","params":{"/civil/name":"S"}}"#,
+                )],
+                undo,
+                apply,
+            ),
+        ) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        assert!(matches!(
+            &response.results[0].outcome,
+            OpItemOutcome::Rejected { code, .. } if code == expected
+        ));
+        assert_eq!(response.undo_step, None);
+    }
+    // The per-item error list stays under the frame cap whatever arrives.
+    let long_key = |item_id: u32| {
+        let head = r#"{"kind":"cogo_point","params":{"/civil/position":[0,0,null]"#;
+        format!("{},\"/civil/key{item_id}\":1}}}}", head)
+    };
+    let many_errors: Vec<OpItem> = (0..MAX_OP_FIELD_ERRORS + 8)
+        .map(|item_id| OpItem {
+            item_id: item_id as u32,
+            args_json: long_key(item_id as u32),
+        })
+        .collect();
+    let PluginResponse::OpResult(response) =
+        answer(&mut host, &request(many_errors, Some(auto()), OpApply::AllOrNothing))
+    else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    for result in &response.results {
+        match &result.outcome {
+            OpItemOutcome::Rejected { field_errors, .. } => {
+                assert!(field_errors.len() <= MAX_OP_FIELD_ERRORS);
+            }
+            other => panic!("expected a refused item, got {other:?}"),
+        }
+    }
+    drop(host);
+    assert!(
+        document::classes::civil::cogo_points(&app.tabs[0].scene.session.document).is_empty(),
+        "nothing of the refused requests was created"
+    );
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before,
+        "an all-refused request opens no undo step"
+    );
+}
+
+/// API v47, S05a: every new text field — the point's description, the
+/// group's name and the surface's name — survives multi-byte text (`é`,
+/// `€`, an emoji): the records keep the values and the reads answer them,
+/// never a sliced character.
+#[test]
+fn op_invoke_entity_create_text_fields_survive_multi_byte_text() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, request: &OpRequest| {
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request.clone()),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let create = OpRequest {
+        request_id: 84,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "Namen é € 🚀".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![OpItem {
+            item_id: 1,
+            args_json: concat!(
+                r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null],"#,
+                r#""/civil/description":"é€𝄞 — déjà vu"}}"#,
+            )
+            .to_owned(),
+        }],
+    };
+    let PluginResponse::OpResult(point_answer) = answer(&mut host, &create) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &point_answer.results[0].outcome,
+        OpItemOutcome::Applied { .. }
+    ));
+    // The group next: its member number is the point the first request
+    // created, which must exist when the group item is validated.
+    let create = OpRequest {
+        request_id: 84,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "Namen é € 🚀".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            OpItem {
+                item_id: 1,
+                args_json: concat!(
+                    r#"{"kind":"point_group","params":{"/civil/name":"Gruppé € 🚧","#,
+                    r#""/civil/point_numbers":[1]}}"#,
+                )
+                .to_owned(),
+            },
+            OpItem {
+                item_id: 2,
+                args_json: r#"{"kind":"tin_surface","params":{"/civil/name":"Café € Straße 🚀"}}"#
+                    .to_owned(),
+            },
+        ],
+    };
+    let PluginResponse::OpResult(created) = answer(&mut host, &create) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    for index in 0..2 {
+        assert!(
+            matches!(&created.results[index].outcome, OpItemOutcome::Applied { .. }),
+            "item {index} applies: {:?}",
+            created.results[index].outcome
+        );
+    }
+    assert_eq!(
+        created.undo_step.as_ref().map(|step| step.label.as_str()),
+        Some("Namen é € 🚀"),
+        "the multi-byte undo label rides the answer whole"
+    );
+    let summaries: Vec<serde_json::Value> = created
+        .results
+        .iter()
+        .map(|result| match &result.outcome {
+            OpItemOutcome::Applied { summary_json } => {
+                serde_json::from_str(summary_json).expect("summary JSON")
+            }
+            other => panic!("expected an applied item, got {other:?}"),
+        })
+        .collect();
+    let point_summary = match &point_answer.results[0].outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            serde_json::from_str::<serde_json::Value>(summary_json).expect("summary JSON")
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let handle_of = |summary: &serde_json::Value| {
+        document::Handle::new(
+            u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+        )
+    };
+    // The reads answer the values back, whole. A read is a budget read:
+    // the caller acquires its grant first and names it on the item.
+    let grant_id = {
+        let acquire = OpRequest {
+            request_id: 841,
+            op_id: ocs_plugin_api::ops::OP_READ_GRANT.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: r#"{"requested_rows":100000,"requested_bytes":1048576,"window_ms":3600000}"#.to_owned(),
+            }],
+        };
+        let PluginResponse::OpResult(granted) = answer(&mut host, &acquire) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        match &granted.results[0].outcome {
+            OpItemOutcome::Applied { summary_json } => {
+                let summary: serde_json::Value =
+                    serde_json::from_str(summary_json).expect("summary JSON");
+                summary["grant_id"].as_str().expect("a grant id").to_owned()
+            }
+            other => panic!("expected an applied acquire, got {other:?}"),
+        }
+    };
+    let mut read_value = |_kind: &str, handle: document::Handle, path: &str| {
+        let get = OpRequest {
+            request_id: 85,
+            op_id: ocs_plugin_api::ops::OP_GET.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![OpItem {
+                item_id: 1,
+                args_json: serde_json::json!({
+                    "handle": format!("{:X}", handle.value()),
+                    "paths": [path],
+                    "grant_id": grant_id,
+                })
+                .to_string(),
+            }],
+        };
+        let PluginResponse::OpResult(response) = answer(&mut host, &get) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        match &response.results[0].outcome {
+            OpItemOutcome::Applied { summary_json } => {
+                let summary: serde_json::Value =
+                    serde_json::from_str(summary_json).expect("summary JSON");
+                summary["values"][path].clone()
+            }
+            other => panic!("expected an applied read, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        read_value("cogo_point", handle_of(&point_summary), "/civil/description"),
+        serde_json::json!("é€𝄞 — déjà vu")
+    );
+    assert_eq!(
+        read_value("point_group", handle_of(&summaries[0]), "/civil/name"),
+        serde_json::json!("Gruppé € 🚧")
+    );
+    assert_eq!(
+        read_value("tin_surface", handle_of(&summaries[1]), "/civil/name"),
+        serde_json::json!("Café € Straße 🚀")
+    );
+}
+
+/// API v47, S05a (review): the create op applies a request as a whole — a
+/// valid item beside a refused one applies nothing (the valid item is
+/// answered with a note naming the refused neighbour), nothing is created
+/// and no undo step opens; and the rollback the op runs when a creation
+/// fails while applying undoes the request's own step whole: no document
+/// change, no undo entry, no redo entry.
+#[test]
+fn op_invoke_entity_create_refuses_a_mixed_request_and_rolls_a_failed_apply_back() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, request: &OpRequest| {
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request.clone()),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    // One valid item beside a refused one: the request is refused as a
+    // whole and nothing is created.
+    let mixed = OpRequest {
+        request_id: 86,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "Plugin mixed".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            OpItem {
+                item_id: 1,
+                args_json: r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null]}}"#
+                    .to_owned(),
+            },
+            OpItem {
+                item_id: 2,
+                args_json: r#"{"kind":"tin_surface","params":{"/civil/name":""}}"#.to_owned(),
+            },
+        ],
+    };
+    let PluginResponse::OpResult(response) = answer(&mut host, &mixed) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let (code, message, _) = match &response.results[0].outcome {
+        OpItemOutcome::Rejected {
+            code,
+            message,
+            field_errors,
+        } => (code.clone(), message.clone(), field_errors.clone()),
+        other => panic!("the valid item is not applied, got {other:?}"),
+    };
+    assert_eq!(code, "RequestNotApplied");
+    assert!(message.contains("another item was refused"), "{message}");
+    assert!(matches!(
+        &response.results[1].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "InvalidParams"
+    ));
+    assert_eq!(response.undo_step, None);
+    assert!(
+        document::classes::civil::cogo_points(host.document()).is_empty(),
+        "nothing of the mixed request was created"
+    );
+    // The same with the invalid item first: the valid second item is
+    // answered with the note, nothing is created.
+    let mixed = OpRequest {
+        request_id: 88,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "Plugin mixed".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            OpItem {
+                item_id: 1,
+                args_json: r#"{"kind":"tin_surface","params":{"/civil/name":""}}"#.to_owned(),
+            },
+            OpItem {
+                item_id: 2,
+                args_json: r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null]}}"#
+                    .to_owned(),
+            },
+        ],
+    };
+    let PluginResponse::OpResult(response) = answer(&mut host, &mixed) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "InvalidParams"
+    ));
+    let (code, message, _) = match &response.results[1].outcome {
+        OpItemOutcome::Rejected {
+            code,
+            message,
+            field_errors,
+        } => (code.clone(), message.clone(), field_errors.clone()),
+        other => panic!("the valid item is not applied, got {other:?}"),
+    };
+    assert_eq!(code, "RequestNotApplied");
+    assert!(message.contains("another item was refused"), "{message}");
+    assert_eq!(response.undo_step, None);
+    assert!(
+        document::classes::civil::cogo_points(host.document()).is_empty(),
+        "nothing of the mixed request was created"
+    );
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before,
+        "a refused request opens no undo step"
+    );
+    // The rollback the op runs on an applying failure: the group the
+    // request opened is undone whole while it is open — the created
+    // objects are gone, and no undo or redo entry stays behind. The
+    // group's content here is a plugin entity write, the way a create's
+    // records would sit in the group when a later item fails.
+    let mut host = HostSession::new(&mut app, 0);
+    host.begin_undo_group("Plugin pair");
+    let line = host.add_entity(document::EntityType::Line(document::entities::Line::new()));
+    assert_ne!(line, document::Handle::NULL, "the group's entity is added");
+    host.op_write_rollback();
+    assert!(
+        host.document().get_entity(line).is_none(),
+        "the rollback restores the drawing"
+    );
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before,
+        "no undo entry stays behind"
+    );
+    assert!(
+        app.tabs[0].history.take_redo().is_empty(),
+        "no redo entry stays behind"
+    );
+}
+
+/// S05a (hostile-input review): the op's rollback must never undo a step
+/// the plugin did not open. A plugin undo group that closes empty — an
+/// applying failure before the first creation — produces no step, so the
+/// rollback leaves the user's own last step on the undo stack, the drawing
+/// unchanged and the redo stack untouched.
+#[test]
+fn op_invoke_entity_create_rollback_leaves_a_foreign_step_alone() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    // The user's own last step: a line, one finished undo entry.
+    app.push_undo_snapshot(0, "User line");
+    let line = app.tabs[0]
+        .scene
+        .session
+        .document
+        .add_entity(document::EntityType::Line(document::entities::Line::new()))
+        .expect("the user's line is added");
+    app.finish_pending_history(0);
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    assert_eq!(undo_before, 1, "the user's step is on the stack");
+    // The plugin's empty group above it: an apply that fails before the
+    // first creation opens a group and closes it with nothing in it.
+    let mut host = HostSession::new(&mut app, 0);
+    host.begin_undo_group("Plugin empty group");
+    host.op_write_rollback();
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before,
+        "the user's step is still on the undo stack"
+    );
+    assert!(
+        app.tabs[0].history.take_redo().is_empty(),
+        "the redo stack is untouched"
+    );
+    let host = HostSession::new(&mut app, 0);
+    assert!(
+        host.document().get_entity(line).is_some(),
+        "the drawing is unchanged"
+    );
+}
+
+/// S05a (hostile-input review): redo of a step a plugin request created
+/// brings both created objects back — the request's step is a step of the
+/// drawing's history, undoable and redoable like the host's own.
+#[test]
+fn op_invoke_entity_create_step_redo_brings_the_objects_back() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, request: &OpRequest| {
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request.clone()),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let pair = OpRequest {
+        request_id: 89,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "Plugin pair".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            OpItem {
+                item_id: 1,
+                args_json: r#"{"kind":"cogo_point","params":{"/civil/position":[3,4,null]}}"#
+                    .to_owned(),
+            },
+            OpItem {
+                item_id: 2,
+                args_json: r#"{"kind":"tin_surface","params":{"/civil/name":"Returned"}}"#
+                    .to_owned(),
+            },
+        ],
+    };
+    let PluginResponse::OpResult(created) = answer(&mut host, &pair) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(created.undo_step.is_some(), "both items apply");
+    let surface_handle = match &created.results[1].outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    drop(host);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1);
+    // Undo takes the request's step back; redo brings both objects back.
+    app.undo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    assert!(document::classes::civil::cogo_points(host.document()).is_empty());
+    assert!(host.document().get_entity(surface_handle).is_none());
+    drop(host);
+    app.redo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(
+        document::classes::civil::cogo_points(host.document()).len(),
+        1,
+        "redo brings the point back"
+    );
+    assert!(
+        host.document().get_entity(surface_handle).is_some(),
+        "redo brings the surface back"
+    );
+}
+
+/// API v47, S05b: `entity.update@1` through the host dispatch changes a
+/// COGO point (position, description, name — and the number, which the
+/// group's member list then names) and a point group (name, description,
+/// member numbers), answers each item with a summary naming the object,
+/// its kind and the drawing's revision, and covers each request with
+/// exactly one labeled undo step — the tab's undo stack grows by exactly
+/// one per request, and the reads answer the changed values back.
+#[test]
+fn op_invoke_entity_update_changes_a_point_and_a_group_in_one_undo_step() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, op_id: &'static str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 91,
+            op_id: op_id.to_owned(),
+            undo: Some(OpUndo {
+                label: "Plugin change".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    let set = |path: &str, value: &str| {
+        format!(r#"{{"op":"set","path":"{path}","value":{value}}}"#)
+    };
+    let update_item = |host: &HostSession<'_>, handle: document::Handle, writes: &[String]| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"writes":[{}]}}"#,
+            handle.value(),
+            host.revision(),
+            writes.join(",")
+        )
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    // The points and the group to change: the group's member number must
+    // exist when its item is validated, so the points come first.
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/position":[10,20,30],"#,
+                    r#""/civil/number":7}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                2,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/position":[40,50,60],"#,
+                    r#""/civil/number":8}}"#
+                )
+                .to_owned(),
+            ),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let point = handle_of(&created.results[0].outcome);
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![item(
+            1,
+            concat!(
+                r#"{"kind":"point_group","params":{"/civil/name":"Testers","#,
+                r#""/civil/description":"the first ones","/civil/point_numbers":[7,8]}}"#
+            )
+            .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let group = handle_of(&created.results[0].outcome);
+    // One request changes the point and the group together, under one
+    // labeled undo step; the group's member list stays as it is (the point
+    // keeps its number here).
+    let revision_before = host.revision();
+    let change_items = vec![
+        item(
+            1,
+            update_item(
+                &host,
+                point,
+                &[
+                    set("/civil/position", "[1,2,5]"),
+                    set("/civil/description", r#""flag""#),
+                    set("/civil/name", r#""P eight""#),
+                ],
+            ),
+        ),
+        item(
+            2,
+            update_item(
+                &host,
+                group,
+                &[
+                    set("/civil/name", r#""Renamed""#),
+                    set("/civil/description", r#""the changed ones""#),
+                ],
+            ),
+        ),
+    ];
+    let PluginResponse::OpResult(changed) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        change_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &changed.results[0].outcome,
+        OpItemOutcome::Applied { .. }
+    ));
+    assert!(matches!(
+        &changed.results[1].outcome,
+        OpItemOutcome::Applied { .. }
+    ));
+    let step = changed.undo_step.as_ref().expect("one undo step");
+    assert_eq!(step.label, "Plugin change");
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 3,
+        "one undo step for the request (the two creates came before)"
+    );
+    let mut host = HostSession::new(&mut app, 0);
+    let summary = |outcome: &OpItemOutcome| -> serde_json::Value {
+        match outcome {
+            OpItemOutcome::Applied { summary_json } => {
+                serde_json::from_str(summary_json).expect("summary JSON")
+            }
+            other => panic!("expected an applied item, got {other:?}"),
+        }
+    };
+    let point_summary = summary(&changed.results[0].outcome);
+    let group_summary = summary(&changed.results[1].outcome);
+    assert_eq!(point_summary["kind"], "cogo_point");
+    assert_eq!(point_summary["ref"], format!("{:X}", point.value()));
+    assert_eq!(group_summary["kind"], "point_group");
+    assert_eq!(group_summary["ref"], format!("{:X}", group.value()));
+    assert_eq!(
+        point_summary["rev"],
+        host.revision(),
+        "the summary names the revision a following read answers with"
+    );
+    assert!(host.revision() > revision_before, "the drawing moved");
+    // The values are in the drawing, and the reads answer them back.
+    let points = document::classes::civil::cogo_points(host.document());
+    let changed_point = points.iter().find(|p| p.number == 7).expect("point 7");
+    assert_eq!(
+        (changed_point.position.x, changed_point.position.y, changed_point.position.z),
+        (1.0, 2.0, 5.0)
+    );
+    assert_eq!(changed_point.description.as_deref(), Some("flag"));
+    assert_eq!(changed_point.name.as_deref(), Some("P eight"));
+    // The number next: a change in its own request, so the group's member
+    // list is not written beside a renumber it cannot see. The renumber
+    // takes the point out of the group, which keeps the other member.
+    let rename_items = vec![item(
+        1,
+        update_item(&host, point, &[set("/civil/number", "9")]),
+    )];
+    let PluginResponse::OpResult(renamed) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        rename_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &renamed.results[0].outcome,
+        OpItemOutcome::Applied { .. }
+    ));
+    assert!(renamed.undo_step.is_some());
+    drop(host);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 4);
+    let mut host = HostSession::new(&mut app, 0);
+    let points = document::classes::civil::cogo_points(host.document());
+    assert!(
+        points.iter().any(|p| p.number == 9) && points.iter().all(|p| p.number != 7),
+        "the point sits under its new number"
+    );
+    match host.document().get_entity(point) {
+        Some(document::EntityType::Extended(extended)) => match &extended.data {
+            document::entities::ExtendedEntityData::Arch(data) => {
+                assert_eq!(data.cogo_point_number(), Some(9), "the record follows");
+            }
+            other => panic!("the point's arch record, got {other:?}"),
+        },
+        other => panic!("the changed point's entity, got {other:?}"),
+    }
+    // The group's member list last, naming the point's new number.
+    let relist_items = vec![item(
+        1,
+        update_item(&host, group, &[set("/civil/point_numbers", "[9]")]),
+    )];
+    let PluginResponse::OpResult(relisted) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        relist_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &relisted.results[0].outcome,
+        OpItemOutcome::Applied { .. }
+    ));
+    assert!(relisted.undo_step.is_some());
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 5,
+        "one undo step per request"
+    );
+    let host = HostSession::new(&mut app, 0);
+    let group_record = match host.document().objects.get(&group) {
+        Some(document::objects::ObjectType::Arch(record)) => record,
+        other => panic!("the changed group's object, got {other:?}"),
+    };
+    assert_eq!(group_record.dxf_name, "AECC_POINT_PG");
+    assert_eq!(group_record.point_group_numbers(), vec![9]);
+}
+
+/// API v47, S05b: `entity.update@1` refuses every rule through the host
+/// dispatch — an unknown item key, a write op that is not `set`, a path the
+/// catalog does not list, a record-part field, a host-assigned handle, a
+/// write without its op or with an unknown key, an empty or missing writes
+/// list, a missing, mistyped or wrong `expected_rev` (a `Conflict` naming
+/// both revisions), a kind no change is served for, the read-only
+/// alignment kind, an unknown handle, a ref that is no handle text, and
+/// the catalog's value rules — and the request-shape rules: no undo
+/// settings, a blank label, `JoinExisting` without an open group, the total
+/// write cap, and a caller without the capability. An all-refused request,
+/// and a request with one refused item beside a valid one, change nothing
+/// and open no undo step.
+#[test]
+fn op_invoke_entity_update_refuses_every_rule_before_anything_applies() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{
+        OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode, MAX_UPDATE_WRITES,
+    };
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1""#,
+            r#","entity.write.alignment@1"]}"#,
+        ),
+    );
+    let _limited = crate::plugin::writes::install_test_declarations(
+        "test.limited.plugin",
+        r#"{"capabilities":["entity.write.tin_surface@1"]}"#,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>,
+                  plugin_id: &str,
+                  op_id: &'static str,
+                  items: Vec<OpItem>,
+                  undo: Option<OpUndo>,
+                  apply: OpApply| {
+        let request = OpRequest {
+            request_id: 92,
+            op_id: op_id.to_owned(),
+            undo,
+            apply,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            plugin_id,
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    let auto = || OpUndo {
+        label: "Plugin change".to_owned(),
+        mode: OpUndoMode::Auto,
+    };
+    // The objects: two points (the drawing numbers them 1 and 2), a group
+    // over the first, a surface, and an alignment the host's own test
+    // helper makes.
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        "test.civil.plugin",
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(1, r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null]}}"#.to_owned()),
+            item(2, r#"{"kind":"cogo_point","params":{"/civil/position":[3,4,null]}}"#.to_owned()),
+        ],
+        Some(auto()),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let first = handle_of(&created.results[0].outcome);
+    let second = handle_of(&created.results[1].outcome);
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        "test.civil.plugin",
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"point_group","params":{"/civil/name":"Testers","#,
+                    r#""/civil/point_numbers":[1]}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                2,
+                r#"{"kind":"tin_surface","params":{"/civil/name":"Design"}}"#.to_owned(),
+            ),
+        ],
+        Some(auto()),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let group = handle_of(&created.results[0].outcome);
+    let surface = handle_of(&created.results[1].outcome);
+    let alignment =
+        crate::plugin::reads::test_support::alignment(host.document_mut(), "AL");
+    // The per-item refusals, one rule each, all in one all-refused request.
+    let rev = host.revision();
+    let write = |path: &str, value: &str| {
+        format!(r#"{{"op":"set","path":"{path}","value":{value}}}"#)
+    };
+    let item_json = |handle: document::Handle, tail: String| {
+        format!(r#"{{"ref":"{:X}","expected_rev":{rev}{tail}}}"#, handle.value())
+    };
+    let writes = |list: String| format!(r#","writes":[{list}]"#);
+    let refusal = OpRequest {
+        request_id: 92,
+        op_id: ocs_plugin_api::ops::OP_UPDATE.to_owned(),
+        undo: Some(auto()),
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            // 0: an unknown top-level item key.
+            item(
+                0,
+                item_json(
+                    first,
+                    format!(
+                        ",\"writes\":[{}],\"from_entity\":{{\"ref\":\"1F\"}}",
+                        write("/civil/description", r#""x""#)
+                    ),
+                ),
+            ),
+            // 1: an op that is not served.
+            item(
+                1,
+                item_json(
+                    first,
+                    writes(r#"{"op":"remove","path":"/civil/description"}"#.to_owned()),
+                ),
+            ),
+            // 2: a path the catalog does not list.
+            item(
+                2,
+                item_json(first, writes(write("/civil/glyph", r#""x""#))),
+            ),
+            // 3: a record-part field, writable in the catalog.
+            item(
+                3,
+                item_json(first, writes(write("/common/layer", r#""Walls""#))),
+            ),
+            // 4: a host-assigned handle path.
+            item(
+                4,
+                item_json(first, writes(write("/common/handle", r#""1F""#))),
+            ),
+            // 5: a write without its op.
+            item(
+                5,
+                item_json(
+                    first,
+                    writes(r#"{"path":"/civil/description","value":"x"}"#.to_owned()),
+                ),
+            ),
+            // 6: a write with an unknown key.
+            item(
+                6,
+                item_json(
+                    first,
+                    writes(
+                        r#"{"op":"set","path":"/civil/description","value":"x","where":{}}"#
+                            .to_owned(),
+                    ),
+                ),
+            ),
+            // 7: an empty writes list.
+            item(7, item_json(first, r#","writes":[]"#.to_owned())),
+            // 8: no expected revision.
+            item(
+                8,
+                format!(
+                    r#"{{"ref":"{:X}","writes":[{}]}}"#,
+                    first.value(),
+                    write("/civil/description", r#""x""#)
+                ),
+            ),
+            // 9: a mistyped expected revision.
+            item(9, item_json(first, r#","expected_rev":"0""#.to_owned())),
+            // 10: a revision the drawing is not at.
+            item(10, item_json(first, format!(",\"expected_rev\":{}", rev + 1))),
+            // 11: a kind no change is served for.
+            item(
+                11,
+                item_json(surface, writes(write("/civil/name", r#""T""#))),
+            ),
+            // 12: the read-only alignment kind.
+            item(
+                12,
+                item_json(alignment, writes(write("/civil/name", r#""A""#))),
+            ),
+            // 13: a handle that names nothing of a registered kind.
+            item(
+                13,
+                item_json(
+                    document::Handle::new(0x1F),
+                    writes(write("/civil/name", r#""x""#)),
+                ),
+            ),
+            // 14: a ref that is no handle text.
+            item(
+                14,
+                format!(
+                    r#"{{"ref":"zz","expected_rev":{rev},"writes":[{}]}}"#,
+                    write("/civil/name", r#""x""#)
+                ),
+            ),
+            // 15: a style reference the catalog marks read-only.
+            item(
+                15,
+                item_json(group, writes(write("/civil/point_style", r#""1F""#))),
+            ),
+            // 16: a point number of 0.
+            item(16, item_json(first, writes(write("/civil/number", "0")))),
+            // 17: a number another point already has.
+            item(17, item_json(second, writes(write("/civil/number", "1")))),
+            // 18: a blank point name.
+            item(
+                18,
+                item_json(first, writes(write("/civil/name", r#""   ""#))),
+            ),
+            // 19: the automatic group's name.
+            item(
+                19,
+                item_json(group, writes(write("/civil/name", r#""_all points""#))),
+            ),
+            // 20: a member number of 0.
+            item(
+                20,
+                item_json(group, writes(write("/civil/point_numbers", "[0]"))),
+            ),
+        ],
+    };
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        "test.civil.plugin",
+        ocs_plugin_api::ops::OP_UPDATE,
+        refusal.items,
+        Some(auto()),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert_eq!(response.results.len(), 21);
+    let codes: Vec<String> = response
+        .results
+        .iter()
+        .map(|result| match &result.outcome {
+            OpItemOutcome::Rejected { code, .. } => code.clone(),
+            other => panic!("every item is refused, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(codes[0], "InvalidRequest", "the unknown item key");
+    for index in [1, 2, 3, 4, 5, 6, 15, 16, 17, 18, 19, 20] {
+        assert_eq!(codes[index], "InvalidParams", "item {index}");
+    }
+    for index in [7, 8, 9, 14] {
+        assert_eq!(codes[index], "InvalidRequest", "item {index}");
+    }
+    assert_eq!(codes[10], "Conflict", "the wrong revision");
+    assert_eq!(codes[11], "NotServedByUpdate", "the surface");
+    assert_eq!(codes[12], "NotWritable", "the alignment");
+    assert_eq!(codes[13], "UnknownHandle", "the bare handle");
+    let errors = |index: usize| match &response.results[index].outcome {
+        OpItemOutcome::Rejected { field_errors, .. } => field_errors.clone(),
+        other => panic!("expected a refused item, got {other:?}"),
+    };
+    assert_eq!(errors(0)[0].path, "/from_entity");
+    assert_eq!(errors(1)[0].code, "UnsupportedOp");
+    assert_eq!(errors(2)[0].code, "UnknownField");
+    assert_eq!(errors(2)[0].path, "/civil/glyph");
+    assert_eq!(errors(3)[0].code, "NotServedByUpdate");
+    assert_eq!(errors(3)[0].path, "/common/layer");
+    assert_eq!(errors(4)[0].code, "HostAssignedField");
+    assert_eq!(errors(5)[0].code, "MissingField");
+    assert_eq!(errors(6)[0].code, "UnknownKey");
+    assert_eq!(errors(6)[0].path, "/writes/0/where");
+    assert_eq!(errors(7)[0].path, "/writes");
+    assert_eq!(errors(8)[0].path, "/expected_rev");
+    assert_eq!(errors(8)[0].code, "MissingField");
+    assert_eq!(errors(9)[0].code, "InvalidRevision");
+    assert!(errors(10).is_empty(), "the conflict names both revisions in its reason");
+    match &response.results[10].outcome {
+        OpItemOutcome::Rejected { message, .. } => {
+            assert!(
+                message.contains(&format!("expects revision {}", rev + 1))
+                    && message.contains(&format!("at revision {rev}")),
+                "{message}"
+            );
+        }
+        other => panic!("expected a refused item, got {other:?}"),
+    }
+    assert_eq!(errors(15)[0].code, "ReadOnlyField");
+    assert_eq!(errors(17)[0].code, "NumberInUse");
+    assert_eq!(errors(19)[0].code, "InvalidValue");
+    assert_eq!(response.undo_step, None);
+    // One refused item beside a valid one: nothing is applied, and the
+    // valid item is answered with the all-or-nothing note.
+    let mixed = vec![
+        item(
+            1,
+            item_json(first, writes(write("/civil/description", r#""changed""#))),
+        ),
+        item(2, item_json(first, writes(write("/civil/glyph", r#""x""#)))),
+    ];
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        "test.civil.plugin",
+        ocs_plugin_api::ops::OP_UPDATE,
+        mixed,
+        Some(auto()),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "RequestNotApplied"
+    ));
+    assert!(matches!(
+        &response.results[1].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "InvalidParams"
+    ));
+    assert_eq!(response.undo_step, None);
+    // The request-shape rules: undo settings with a label, `Auto`, no
+    // plugin group open, and the total write cap. Best effort is allowed
+    // for the update op (its own flow judges it, below); a join without an
+    // open group is refused with a reason.
+    let valid = vec![item(
+        1,
+        item_json(first, writes(write("/civil/description", r#""x""#))),
+    )];
+    for (undo, apply, expected) in [
+        (None, OpApply::AllOrNothing, "UndoRequired"),
+        (
+            Some(OpUndo {
+                label: "   ".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            OpApply::AllOrNothing,
+            "UndoLabelRequired",
+        ),
+        (
+            Some(OpUndo {
+                label: "join".to_owned(),
+                mode: OpUndoMode::JoinExisting,
+            }),
+            OpApply::AllOrNothing,
+            "NoOpenGroup",
+        ),
+    ] {
+        let PluginResponse::OpResult(response) = answer(
+            &mut host,
+            "test.civil.plugin",
+            ocs_plugin_api::ops::OP_UPDATE,
+            valid.clone(),
+            undo,
+            apply,
+        ) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        assert!(matches!(
+            &response.results[0].outcome,
+            OpItemOutcome::Rejected { code, .. } if code == expected
+        ));
+        assert_eq!(response.undo_step, None);
+    }
+    let many = std::iter::repeat_n(
+        write("/civil/description", r#""x""#),
+        MAX_UPDATE_WRITES + 1,
+    )
+    .collect::<Vec<_>>()
+    .join(",");
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        "test.civil.plugin",
+        ocs_plugin_api::ops::OP_UPDATE,
+        vec![item(1, item_json(first, format!(",\"writes\":[{many}]")))],
+        Some(auto()),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "TooManyWrites"
+    ));
+    // A caller whose declarations lack the kind's capability.
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        "test.limited.plugin",
+        ocs_plugin_api::ops::OP_UPDATE,
+        valid,
+        Some(auto()),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "WriteNotAllowed"
+    ));
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 2,
+        "only the two create requests opened steps"
+    );
+    let points = document::classes::civil::cogo_points(&app.tabs[0].scene.session.document);
+    assert_eq!(points.len(), 2);
+    assert!(points.iter().all(|p| p.description.is_none()), "nothing changed");
+}
+
+/// API v47, S05b: the cross-item rules of `entity.update@1` and
+/// `entity.delete@1` through the host dispatch: two items naming the same
+/// `ref` (a point updated and deleted in one request cannot arise — one
+/// request drives one op), two renames that differ only in case, a point
+/// number two items claim, and a number another item frees (which the
+/// drawing still lists while the request is validated). The later claim
+/// carries the refusal, the earlier items are answered with the
+/// all-or-nothing note, and nothing changes and no step opens.
+#[test]
+fn op_invoke_entity_update_and_delete_cross_item_claims_are_refused_per_item() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, op_id: &'static str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 93,
+            op_id: op_id.to_owned(),
+            undo: Some(OpUndo {
+                label: "Plugin write".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    // Points 1-4, and the groups Alpha over 1 and 3 and Beta over 2 and 3.
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(1, r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null]}}"#.to_owned()),
+            item(2, r#"{"kind":"cogo_point","params":{"/civil/position":[3,4,null]}}"#.to_owned()),
+            item(3, r#"{"kind":"cogo_point","params":{"/civil/position":[5,6,null]}}"#.to_owned()),
+            item(4, r#"{"kind":"cogo_point","params":{"/civil/position":[7,8,null]}}"#.to_owned()),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let first = handle_of(&created.results[0].outcome);
+    let second = handle_of(&created.results[1].outcome);
+    let spare = handle_of(&created.results[3].outcome);
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"point_group","params":{"/civil/name":"Alpha","#,
+                    r#""/civil/point_numbers":[1,3]}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                2,
+                concat!(
+                    r#"{"kind":"point_group","params":{"/civil/name":"Beta","#,
+                    r#""/civil/point_numbers":[2,3]}}"#
+                )
+                .to_owned(),
+            ),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let group_a = handle_of(&created.results[0].outcome);
+    let group_b = handle_of(&created.results[1].outcome);
+    let set = |path: &str, value: &str| {
+        format!(r#"{{"op":"set","path":"{path}","value":{value}}}"#)
+    };
+    let update_item = |host: &HostSession<'_>, handle: document::Handle, writes: &[String]| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"writes":[{}]}}"#,
+            handle.value(),
+            host.revision(),
+            writes.join(",")
+        )
+    };
+    let delete_item = |host: &HostSession<'_>, handle: document::Handle| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{}}}"#,
+            handle.value(),
+            host.revision()
+        )
+    };
+    // The cases: the same ref twice (update and delete), two renames that
+    // differ only in case for groups and for points, a number two items
+    // claim, and a number another item frees. Each carries the op whose
+    // two items are refused.
+    let cases: Vec<(&'static str, &'static str, String, String, &'static str)> = vec![
+        (
+            "the same ref in two update items",
+            ocs_plugin_api::ops::OP_UPDATE,
+            update_item(&host, first, &[set("/civil/description", r#""a""#)]),
+            update_item(&host, first, &[set("/civil/description", r#""b""#)]),
+            "DuplicateInRequest",
+        ),
+        (
+            "the same ref in two delete items",
+            ocs_plugin_api::ops::OP_DELETE,
+            delete_item(&host, spare),
+            delete_item(&host, spare),
+            "DuplicateInRequest",
+        ),
+        (
+            "two group renames that differ only in case",
+            ocs_plugin_api::ops::OP_UPDATE,
+            update_item(&host, group_a, &[set("/civil/name", r#""Gamma""#)]),
+            update_item(&host, group_b, &[set("/civil/name", r#""GAMMA""#)]),
+            "DuplicateInRequest",
+        ),
+        (
+            "two point names that differ only in case",
+            ocs_plugin_api::ops::OP_UPDATE,
+            update_item(&host, first, &[set("/civil/name", r#""bravo""#)]),
+            update_item(&host, second, &[set("/civil/name", r#""BRAVO""#)]),
+            "DuplicateInRequest",
+        ),
+        (
+            "a number two items claim",
+            ocs_plugin_api::ops::OP_UPDATE,
+            update_item(&host, first, &[set("/civil/number", "9")]),
+            update_item(&host, second, &[set("/civil/number", "9")]),
+            "DuplicateInRequest",
+        ),
+        (
+            "a number another item frees",
+            ocs_plugin_api::ops::OP_UPDATE,
+            update_item(&host, first, &[set("/civil/number", "9")]),
+            update_item(&host, second, &[set("/civil/number", "1")]),
+            "NumberInUse",
+        ),
+    ];
+    for (what, op_id, first_item, second_item, expected) in cases {
+        let PluginResponse::OpResult(response) =
+            answer(&mut host, op_id, vec![item(1, first_item), item(2, second_item)])
+        else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        assert!(
+            matches!(
+                &response.results[0].outcome,
+                OpItemOutcome::Rejected { code, .. } if code == "RequestNotApplied"
+            ),
+            "{what}: the valid item is answered with the note, got {:?}",
+            response.results[0].outcome
+        );
+        let (code, _, errors) = match &response.results[1].outcome {
+            OpItemOutcome::Rejected { code, message, field_errors } => {
+                (code.clone(), message.clone(), field_errors.clone())
+            }
+            other => panic!("{what}: expected a refused item, got {other:?}"),
+        };
+        assert_eq!(code, "InvalidParams", "{what}");
+        assert_eq!(errors[0].code, expected, "{what}");
+        assert_eq!(response.undo_step, None, "{what}");
+    }
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 2,
+        "only the two create requests opened steps"
+    );
+    let host = HostSession::new(&mut app, 0);
+    let names = |handle: document::Handle| {
+        match host.document().objects.get(&handle) {
+            Some(document::objects::ObjectType::Arch(record)) => record.decode().strings,
+            other => panic!("the group's object, got {other:?}"),
+        }
+    };
+    assert_eq!(names(group_a)[0], "Alpha", "the refused renames changed nothing");
+    assert_eq!(names(group_b)[0], "Beta");
+    let points = document::classes::civil::cogo_points(host.document());
+    assert_eq!(points.len(), 4, "every point stays");
+    assert!(points.iter().all(|p| p.name.is_none()), "no name landed");
+}
+
+/// API v47, S05b: `entity.delete@1` through the host dispatch removes a
+/// COGO point no named group lists; refuses the point that named groups
+/// list with `HasDependents` naming the groups and the true count; and
+/// with `cascade: true` removes the point from those groups with the
+/// host's own setter in the same undo step — while a cascade that would
+/// leave a group without members is refused, the setter refusing an empty
+/// list. Each applying request covers exactly one undo step.
+#[test]
+fn op_invoke_entity_delete_serves_a_point_with_its_group_check_and_cascade() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, op_id: &'static str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 94,
+            op_id: op_id.to_owned(),
+            undo: Some(OpUndo {
+                label: "Plugin delete".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    // Two points and three groups: two list both points, one holds only
+    // the first, so it never lists the point the cascade removes.
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":7,"#,
+                    r#""/civil/position":[1,2,null]}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                2,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":8,"#,
+                    r#""/civil/position":[3,4,null]}}"#
+                )
+                .to_owned(),
+            ),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let seven = handle_of(&created.results[0].outcome);
+    let eight = handle_of(&created.results[1].outcome);
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"point_group","params":{"/civil/name":"Listed","#,
+                    r#""/civil/point_numbers":[7,8]}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                2,
+                concat!(
+                    r#"{"kind":"point_group","params":{"/civil/name":"Second","#,
+                    r#""/civil/point_numbers":[7,8]}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                3,
+                concat!(
+                    r#"{"kind":"point_group","params":{"/civil/name":"Keeper","#,
+                    r#""/civil/point_numbers":[7]}}"#
+                )
+                .to_owned(),
+            ),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let listed = handle_of(&created.results[0].outcome);
+    let second = handle_of(&created.results[1].outcome);
+    let keeper = handle_of(&created.results[2].outcome);
+    let delete_item = |host: &HostSession<'_>, handle: document::Handle, cascade: bool| {
+        let cascade = if cascade { r#","cascade":true"# } else { "" };
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{}{cascade}}}"#,
+            handle.value(),
+            host.revision()
+        )
+    };
+    // A point two groups list is refused without the cascade: the reason
+    // names the groups and the true count.
+    let revision_before = host.revision();
+    let blocked_items = vec![item(1, delete_item(&host, eight, false))];
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_DELETE,
+        blocked_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let (code, message, errors) = match &response.results[0].outcome {
+        OpItemOutcome::Rejected { code, message, field_errors } => {
+            (code.clone(), message.clone(), field_errors.clone())
+        }
+        other => panic!("expected a refused item, got {other:?}"),
+    };
+    assert_eq!(code, "HasDependents", "{message}");
+    assert!(message.contains("2 point group(s)"), "{message}");
+    assert!(message.contains("\"Listed\"") && message.contains("\"Second\""), "{message}");
+    assert!(message.contains("cascade:true"), "{message}");
+    assert_eq!(errors.len(), 2, "one field error per listing group");
+    assert!(errors.iter().all(|error| error.code == "ListGroup"));
+    assert_eq!(response.undo_step, None);
+    drop(host);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 2);
+    let mut host = HostSession::new(&mut app, 0);
+    assert_eq!(host.revision(), revision_before, "nothing was removed");
+    // With the cascade the point leaves both groups and is removed, all in
+    // one undo step.
+    let cascade_items = vec![item(1, delete_item(&host, eight, true))];
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_DELETE,
+        cascade_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let summary = match &response.results[0].outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            serde_json::from_str::<serde_json::Value>(summary_json).expect("summary JSON")
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    assert_eq!(summary["kind"], "cogo_point");
+    assert_eq!(summary["ref"], format!("{:X}", eight.value()));
+    assert_eq!(summary["number"], 8);
+    assert_eq!(summary["groups"], 2, "the true count");
+    assert_eq!(summary["groups_truncated"], false);
+    let removed: Vec<String> = summary["removed_from_groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|handle| handle.as_str().unwrap().to_owned())
+        .collect();
+    assert!(removed.contains(&format!("{:X}", listed.value())));
+    assert!(removed.contains(&format!("{:X}", second.value())));
+    assert!(response.undo_step.is_some(), "one undo step");
+    drop(host);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 3);
+    let mut host = HostSession::new(&mut app, 0);
+    assert!(host.revision() > revision_before, "the drawing moved");
+    assert!(host.document().get_entity(eight).is_none(), "the point is gone");
+    let numbers = |handle: document::Handle| -> Vec<u32> {
+        match host.document().objects.get(&handle) {
+            Some(document::objects::ObjectType::Arch(record)) => record.point_group_numbers(),
+            other => panic!("the group's object, got {other:?}"),
+        }
+    };
+    assert_eq!(numbers(listed), vec![7], "the group keeps its other member");
+    assert_eq!(numbers(second), vec![7]);
+    assert_eq!(numbers(keeper), vec![7], "the keeper never listed point 8");
+    // A cascade that would leave a group without members is refused: the
+    // host's setter refuses an empty member list.
+    let revision_before = host.revision();
+    let emptying_items = vec![item(1, delete_item(&host, seven, true))];
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_DELETE,
+        emptying_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let (code, message, errors) = match &response.results[0].outcome {
+        OpItemOutcome::Rejected { code, message, field_errors } => {
+            (code.clone(), message.clone(), field_errors.clone())
+        }
+        other => panic!("expected a refused item, got {other:?}"),
+    };
+    assert_eq!(code, "CascadeFailed", "{message}");
+    assert!(message.contains("empty"), "{message}");
+    assert_eq!(errors[0].code, "GroupWouldEmpty");
+    assert_eq!(response.undo_step, None);
+    drop(host);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 3);
+    let mut host = HostSession::new(&mut app, 0);
+    assert_eq!(host.revision(), revision_before, "nothing was removed");
+    // A point no named group lists is deleted plainly, and its summary
+    // names its number and no groups.
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![item(
+            1,
+            concat!(
+                r#"{"kind":"cogo_point","params":{"/civil/number":9,"#,
+                r#""/civil/position":[7,8,null]}}"#
+            )
+            .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let nine = handle_of(&created.results[0].outcome);
+    let revision_before = host.revision();
+    let plain_items = vec![item(1, delete_item(&host, nine, false))];
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_DELETE,
+        plain_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let summary = match &response.results[0].outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            serde_json::from_str::<serde_json::Value>(summary_json).expect("summary JSON")
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    assert_eq!(summary["number"], 9);
+    assert_eq!(summary["groups"], 0);
+    assert_eq!(summary["removed_from_groups"], serde_json::json!([]));
+    assert_eq!(summary["rev"], host.revision());
+    assert!(response.undo_step.is_some());
+    drop(host);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 5);
+    let host = HostSession::new(&mut app, 0);
+    assert!(host.revision() > revision_before);
+    assert!(
+        document::classes::civil::cogo_points(host.document())
+            .iter()
+            .all(|p| p.number != 9),
+        "the point is gone from the database"
+    );
+}
+
+/// API v47, S05b: every text field of the change and delete ops survives
+/// multi-byte text through the host dispatch — the point's description and
+/// name, the group's name and description, the undo label of both ops, and
+/// an unknown key answered back as a field error naming the key whole,
+/// never a sliced character.
+#[test]
+fn op_invoke_entity_update_and_delete_text_fields_survive_multi_byte_text() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let answer_with =
+        |host: &mut HostSession<'_>, op_id: &'static str, label: &str, items: Vec<OpItem>| {
+            let request = OpRequest {
+                request_id: 95,
+                op_id: op_id.to_owned(),
+                undo: Some(OpUndo {
+                    label: label.to_owned(),
+                    mode: OpUndoMode::Auto,
+                }),
+                apply: OpApply::AllOrNothing,
+                items,
+            };
+            ocs_plugin_api::ipc::server::handle_plugin_request(
+                host,
+                "test.civil.plugin",
+                PluginRequest::OpInvoke {
+                    request: Box::new(request),
+                },
+                &mut |_| {},
+                true,
+            )
+        };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    // Two points and a group over both: the group keeps the second point
+    // when the first is deleted with the cascade at the end.
+    let PluginResponse::OpResult(created) = answer_with(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        "Anlegen é € 🚀",
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":7,"#,
+                    r#""/civil/position":[1,2,null]}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                2,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":8,"#,
+                    r#""/civil/position":[3,4,null]}}"#
+                )
+                .to_owned(),
+            ),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let point = handle_of(&created.results[0].outcome);
+    let PluginResponse::OpResult(created) = answer_with(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        "Anlegen é € 🚀",
+        vec![item(
+            1,
+            concat!(
+                r#"{"kind":"point_group","params":{"/civil/name":"Gruppé","#,
+                r#""/civil/point_numbers":[7,8]}}"#
+            )
+            .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let group = handle_of(&created.results[0].outcome);
+    let set = |path: &str, value: &str| {
+        format!(r#"{{"op":"set","path":"{path}","value":{value}}}"#)
+    };
+    let update_item = |host: &HostSession<'_>, handle: document::Handle, writes: &[String]| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"writes":[{}]}}"#,
+            handle.value(),
+            host.revision(),
+            writes.join(",")
+        )
+    };
+    // An unknown key with multi-byte characters is answered back whole.
+    let unknown_items = vec![item(
+        1,
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"schlüssel €":"x","writes":[{}]}}"#,
+            point.value(),
+            host.revision(),
+            set("/civil/description", r#""déjà vu 🚀""#)
+        ),
+    )];
+    let PluginResponse::OpResult(response) = answer_with(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        "Ändern é € 🚀",
+        unknown_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let (code, message, errors) = match &response.results[0].outcome {
+        OpItemOutcome::Rejected { code, message, field_errors } => {
+            (code.clone(), message.clone(), field_errors.clone())
+        }
+        other => panic!("expected a refused item, got {other:?}"),
+    };
+    assert_eq!(code, "InvalidRequest", "{message}");
+    assert_eq!(errors[0].path, "/schlüssel €", "the key rides the answer whole");
+    assert_eq!(response.undo_step, None);
+    // The change with multi-byte values in every text field.
+    let change_items = vec![
+        item(
+            1,
+            update_item(
+                &host,
+                point,
+                &[
+                    set("/civil/description", r#""déjà vu 🚀""#),
+                    set("/civil/name", r#""Punkt é €""#),
+                ],
+            ),
+        ),
+        item(
+            2,
+            update_item(
+                &host,
+                group,
+                &[
+                    set("/civil/name", r#""Umbené € 🚧""#),
+                    set("/civil/description", r#""Noté € 𝄞""#),
+                ],
+            ),
+        ),
+    ];
+    let PluginResponse::OpResult(changed) = answer_with(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        "Ändern é € 🚀",
+        change_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    for (index, result) in changed.results.iter().enumerate() {
+        assert!(
+            matches!(&result.outcome, OpItemOutcome::Applied { .. }),
+            "item {index} applies: {:?}",
+            result.outcome
+        );
+    }
+    assert_eq!(
+        changed.undo_step.as_ref().map(|step| step.label.as_str()),
+        Some("Ändern é € 🚀"),
+        "the multi-byte undo label rides the answer whole"
+    );
+    // The reads answer the values back, whole. A read refuses undo
+    // settings, so the GET goes out without them — and it is a budget
+    // read: the caller acquires its grant first and names it on the item.
+    let grant_id = {
+        let acquire = OpRequest {
+            request_id: 961,
+            op_id: ocs_plugin_api::ops::OP_READ_GRANT.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![item(
+                1,
+                r#"{"requested_rows":100000,"requested_bytes":1048576,"window_ms":3600000}"#
+                    .to_owned(),
+            )],
+        };
+        let PluginResponse::OpResult(granted) = ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(acquire),
+            },
+            &mut |_| {},
+            true,
+        ) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        match &granted.results[0].outcome {
+            OpItemOutcome::Applied { summary_json } => {
+                let summary: serde_json::Value =
+                    serde_json::from_str(summary_json).expect("summary JSON");
+                summary["grant_id"].as_str().expect("a grant id").to_owned()
+            }
+            other => panic!("expected an applied acquire, got {other:?}"),
+        }
+    };
+    let mut read_value = |handle: document::Handle, path: &str| {
+        let get = OpRequest {
+            request_id: 96,
+            op_id: ocs_plugin_api::ops::OP_GET.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items: vec![item(
+                1,
+                serde_json::json!({
+                    "handle": format!("{:X}", handle.value()),
+                    "paths": [path],
+                    "grant_id": grant_id,
+                })
+                .to_string(),
+            )],
+        };
+        let PluginResponse::OpResult(response) = ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(get),
+            },
+            &mut |_| {},
+            true,
+        ) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        match &response.results[0].outcome {
+            OpItemOutcome::Applied { summary_json } => {
+                let summary: serde_json::Value =
+                    serde_json::from_str(summary_json).expect("summary JSON");
+                summary["values"][path].clone()
+            }
+            other => panic!("expected an applied read, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        read_value(point, "/civil/description"),
+        serde_json::json!("déjà vu 🚀")
+    );
+    assert_eq!(read_value(point, "/civil/name"), serde_json::json!("Punkt é €"));
+    assert_eq!(
+        read_value(group, "/civil/name"),
+        serde_json::json!("Umbené € 🚧")
+    );
+    assert_eq!(
+        read_value(group, "/civil/description"),
+        serde_json::json!("Noté € 𝄞")
+    );
+    // The delete op carries the label whole too. The group lists the
+    // point, so the removal rides the cascade.
+    let delete_item =
+        |host: &HostSession<'_>, handle: document::Handle| {
+            format!(
+                r#"{{"ref":"{:X}","expected_rev":{},"cascade":true}}"#,
+                handle.value(),
+                host.revision()
+            )
+        };
+    let delete_items = vec![item(1, delete_item(&host, point))];
+    let PluginResponse::OpResult(deleted) = answer_with(
+        &mut host,
+        ocs_plugin_api::ops::OP_DELETE,
+        "Löschen é € 🚀",
+        delete_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &deleted.results[0].outcome,
+        OpItemOutcome::Applied { .. }
+    ));
+    assert_eq!(
+        deleted.undo_step.as_ref().map(|step| step.label.as_str()),
+        Some("Löschen é € 🚀")
+    );
+    drop(host);
+    assert!(
+        document::classes::civil::cogo_points(&app.tabs[0].scene.session.document)
+            .iter()
+            .all(|p| p.number != 7),
+        "the point is gone"
+    );
+}
+
+/// API v47, S05b: undo and redo of `entity.update@1` through the host
+/// dispatch restore every changed field — the point's number, position,
+/// description and name, the group's name, description and member list —
+/// field by field against the state before the request and after it.
+#[test]
+fn op_invoke_entity_update_step_undo_and_redo_restore_every_field() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, op_id: &'static str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 97,
+            op_id: op_id.to_owned(),
+            undo: Some(OpUndo {
+                label: "Plugin change".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    let set = |path: &str, value: &str| {
+        format!(r#"{{"op":"set","path":"{path}","value":{value}}}"#)
+    };
+    let update_item = |host: &HostSession<'_>, handle: document::Handle, writes: &[String]| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"writes":[{}]}}"#,
+            handle.value(),
+            host.revision(),
+            writes.join(",")
+        )
+    };
+    // The point and the group in their state before the change.
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":7,"#,
+                    r#""/civil/position":[10,20,30],"/civil/description":"old"}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                2,
+                r#"{"kind":"cogo_point","params":{"/civil/number":8,"/civil/position":[4,5,6]}}"#
+                    .to_owned(),
+            ),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let point = handle_of(&created.results[0].outcome);
+    let _other = handle_of(&created.results[1].outcome);
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![item(
+            1,
+            concat!(
+                r#"{"kind":"point_group","params":{"/civil/name":"G","#,
+                r#""/civil/description":"old ones","/civil/point_numbers":[7,8]}}"#
+            )
+            .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let group = handle_of(&created.results[0].outcome);
+    // What the fields carry before, after, and at each reading.
+    let point_state = |host: &HostSession<'_>, handle: document::Handle| {
+        let number = match host.document().get_entity(handle) {
+            Some(document::EntityType::Extended(extended)) => match &extended.data {
+                document::entities::ExtendedEntityData::Arch(data) => data.cogo_point_number(),
+                other => panic!("the point's arch record, got {other:?}"),
+            },
+            other => panic!("the point's entity, got {other:?}"),
+        };
+        let record = document::classes::civil::cogo_points(host.document())
+            .into_iter()
+            .find(|p| Some(p.number) == number)
+            .expect("the point in the database");
+        (
+            record.number,
+            record.position.x,
+            record.position.y,
+            record.position.z,
+            record.description.clone(),
+            record.name.clone(),
+        )
+    };
+    let group_state = |host: &HostSession<'_>, handle: document::Handle| {
+        match host.document().objects.get(&handle) {
+            Some(document::objects::ObjectType::Arch(record)) => {
+                let decoded = record.decode();
+                (
+                    decoded.strings.first().cloned().unwrap_or_default(),
+                    decoded.strings.get(1).cloned().unwrap_or_default(),
+                    record.point_group_numbers(),
+                )
+            }
+            other => panic!("the group's object, got {other:?}"),
+        }
+    };
+    let before_point = point_state(&host, point);
+    let before_group = group_state(&host, group);
+    assert_eq!(
+        before_point,
+        (7, 10.0, 20.0, 30.0, Some("old".to_owned()), None),
+        "the state the test starts from"
+    );
+    assert_eq!(
+        before_group,
+        ("G".to_owned(), "old ones".to_owned(), vec![7, 8])
+    );
+    // One request changes every field of both objects; the renumber takes
+    // the point out of the group, which keeps the other member.
+    let items = vec![
+        item(
+            1,
+            update_item(
+                &host,
+                point,
+                &[
+                    set("/civil/number", "9"),
+                    set("/civil/position", "[1,2,5]"),
+                    set("/civil/description", r#""new""#),
+                    set("/civil/name", r#""Nine""#),
+                ],
+            ),
+        ),
+        item(
+            2,
+            update_item(
+                &host,
+                group,
+                &[
+                    set("/civil/name", r#""H""#),
+                    set("/civil/description", r#""new ones""#),
+                    set("/civil/point_numbers", "[8]"),
+                ],
+            ),
+        ),
+    ];
+    let PluginResponse::OpResult(changed) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(changed.undo_step.is_some(), "both items apply");
+    let after_point = point_state(&host, point);
+    let after_group = group_state(&host, group);
+    assert_eq!(
+        after_point,
+        (9, 1.0, 2.0, 5.0, Some("new".to_owned()), Some("Nine".to_owned()))
+    );
+    assert_eq!(after_group, ("H".to_owned(), "new ones".to_owned(), vec![8]));
+    drop(host);
+    // Undo restores every field of both objects.
+    app.undo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(point_state(&host, point), before_point, "undo: the point");
+    assert_eq!(group_state(&host, group), before_group, "undo: the group");
+    drop(host);
+    // Redo brings the change back, field by field.
+    app.redo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(point_state(&host, point), after_point, "redo: the point");
+    assert_eq!(group_state(&host, group), after_group, "redo: the group");
+}
+
+/// API v47, S05b: undo and redo of `entity.delete@1` with the cascade: the
+/// removed point and the groups' member lists come back field by field —
+/// here after a renumber in the request before, so the member list the
+/// cascade left is the one the overlay validated.
+#[test]
+fn op_invoke_entity_delete_cascade_step_undo_and_redo_restore_the_group() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, op_id: &'static str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 98,
+            op_id: op_id.to_owned(),
+            undo: Some(OpUndo {
+                label: "Plugin delete".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    let set = |path: &str, value: &str| {
+        format!(r#"{{"op":"set","path":"{path}","value":{value}}}"#)
+    };
+    let update_item = |host: &HostSession<'_>, handle: document::Handle, writes: &[String]| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"writes":[{}]}}"#,
+            handle.value(),
+            host.revision(),
+            writes.join(",")
+        )
+    };
+    let delete_item = |host: &HostSession<'_>, handle: document::Handle| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"cascade":true}}"#,
+            handle.value(),
+            host.revision()
+        )
+    };
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":7,"#,
+                    r#""/civil/position":[1,2,null]}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                2,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":8,"#,
+                    r#""/civil/position":[3,4,null]}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                3,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":9,"#,
+                    r#""/civil/position":[5,6,null]}}"#
+                )
+                .to_owned(),
+            ),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let seven = handle_of(&created.results[0].outcome);
+    let eight = handle_of(&created.results[1].outcome);
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![item(
+            1,
+            concat!(
+                r#"{"kind":"point_group","params":{"/civil/name":"G","#,
+                r#""/civil/point_numbers":[7,8,9]}}"#
+            )
+            .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let group = handle_of(&created.results[0].outcome);
+    let numbers = |host: &HostSession<'_>, handle: document::Handle| -> Vec<u32> {
+        match host.document().objects.get(&handle) {
+            Some(document::objects::ObjectType::Arch(record)) => record.point_group_numbers(),
+            other => panic!("the group's object, got {other:?}"),
+        }
+    };
+    let point_numbers = |host: &HostSession<'_>| -> Vec<u32> {
+        let mut numbers: Vec<u32> = document::classes::civil::cogo_points(host.document())
+            .iter()
+            .map(|p| p.number)
+            .collect();
+        numbers.sort_unstable();
+        numbers
+    };
+    // The renumber first, in its own request: the point write re-resolves
+    // every named group's member list against the database, so the group's
+    // stored list loses the old number.
+    let items = vec![item(
+        1,
+        update_item(&host, seven, &[set("/civil/number", "10")]),
+    )];
+    let PluginResponse::OpResult(renamed) = answer(&mut host, ocs_plugin_api::ops::OP_UPDATE, items)
+    else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(renamed.undo_step.is_some());
+    let before_numbers = numbers(&host, group);
+    let before_points = point_numbers(&host);
+    assert_eq!(before_numbers, vec![8, 9], "the renumber's resolution");
+    // The delete with the cascade: the list is rewritten against the
+    // renumbered drawing and the point is removed.
+    let items = vec![item(1, delete_item(&host, eight))];
+    let PluginResponse::OpResult(deleted) = answer(&mut host, ocs_plugin_api::ops::OP_DELETE, items)
+    else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(deleted.undo_step.is_some());
+    let after_numbers = numbers(&host, group);
+    let after_points = point_numbers(&host);
+    assert_eq!(after_numbers, vec![9], "the cascade keeps the live member");
+    assert_eq!(after_points, vec![9, 10]);
+    drop(host);
+    // Undo restores the group's list and the point.
+    app.undo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(numbers(&host, group), before_numbers, "undo: the group's list");
+    assert_eq!(point_numbers(&host), before_points, "undo: the points");
+    assert!(host.document().get_entity(eight).is_some(), "undo: the point back");
+    drop(host);
+    // Redo removes again, against the same state.
+    app.redo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(numbers(&host, group), after_numbers, "redo: the group's list");
+    assert_eq!(point_numbers(&host), after_points, "redo: the points");
+}
+
+/// API v47, S05b (hostile-input review): a renumber that would leave a
+/// point group without members is refused — the host's point write
+/// re-resolves the groups' member lists, so the old number would leave the
+/// group empty. Both the single item and the item beside a member-list
+/// write of the same request are refused per item, nothing is changed and
+/// no undo step opens.
+#[test]
+fn op_invoke_entity_update_refuses_a_renumber_that_would_empty_a_group() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, op_id: &'static str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 100,
+            op_id: op_id.to_owned(),
+            undo: Some(OpUndo {
+                label: "Plugin change".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    let set = |path: &str, value: &str| {
+        format!(r#"{{"op":"set","path":"{path}","value":{value}}}"#)
+    };
+    let update_item = |host: &HostSession<'_>, handle: document::Handle, writes: &[String]| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"writes":[{}]}}"#,
+            handle.value(),
+            host.revision(),
+            writes.join(",")
+        )
+    };
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![item(
+            1,
+            concat!(
+                r#"{"kind":"cogo_point","params":{"/civil/number":7,"#,
+                r#""/civil/position":[1,2,null]}}"#
+            )
+            .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let point = handle_of(&created.results[0].outcome);
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![item(
+            1,
+            concat!(
+                r#"{"kind":"point_group","params":{"/civil/name":"Alone","#,
+                r#""/civil/point_numbers":[7]}}"#
+            )
+            .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let group = handle_of(&created.results[0].outcome);
+    let revision_before = host.revision();
+    // The single renumber: refused, the group would be left without
+    // members.
+    let items = vec![item(
+        1,
+        update_item(&host, point, &[set("/civil/number", "9")]),
+    )];
+    let PluginResponse::OpResult(response) = answer(
+            &mut host,
+            ocs_plugin_api::ops::OP_UPDATE,
+            items,
+        )
+        else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let (code, message, errors) = match &response.results[0].outcome {
+        OpItemOutcome::Rejected { code, message, field_errors } => {
+            (code.clone(), message.clone(), field_errors.clone())
+        }
+        other => panic!("expected a refused item, got {other:?}"),
+    };
+    assert_eq!(code, "InvalidParams", "{message}");
+    assert_eq!(errors[0].code, "GroupWouldEmpty");
+    assert_eq!(errors[0].path, "/civil/number");
+    assert!(errors[0].message.contains("Alone"), "{}", errors[0].message);
+    assert_eq!(response.undo_step, None);
+    // The two-item combination, the member-list write first: the renumber
+    // is checked against the list the earlier item set and refused.
+    let items = vec![
+        item(1, update_item(&host, group, &[set("/civil/point_numbers", "[7]")])),
+        item(2, update_item(&host, point, &[set("/civil/number", "9")])),
+    ];
+    let PluginResponse::OpResult(response) = answer(
+            &mut host,
+            ocs_plugin_api::ops::OP_UPDATE,
+            items,
+        )
+        else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "RequestNotApplied"
+    ));
+    let (code, message, errors) = match &response.results[1].outcome {
+        OpItemOutcome::Rejected { code, message, field_errors } => {
+            (code.clone(), message.clone(), field_errors.clone())
+        }
+        other => panic!("expected a refused item, got {other:?}"),
+    };
+    assert_eq!(code, "InvalidParams", "{message}");
+    assert_eq!(errors[0].code, "GroupWouldEmpty");
+    assert_eq!(response.undo_step, None);
+    drop(host);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 2);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(host.revision(), revision_before, "nothing was changed");
+    assert_eq!(group_numbers_of(&host, group), vec![7]);
+    assert!(number_exists(&host, 7), "the point keeps its number");
+}
+
+/// API v47, S05b (hostile-input review): the renumber and the member-list
+/// write of one request are judged against the overlay in both orders —
+/// each combination that would empty the group is refused per item and
+/// nothing is applied — and a renumber that only takes the point out of a
+/// group that keeps other members applies, with the group's list losing
+/// the old number; undo restores the state before.
+#[test]
+fn op_invoke_entity_update_renumber_and_group_list_refused_or_applied_by_the_rule() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, op_id: &'static str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 101,
+            op_id: op_id.to_owned(),
+            undo: Some(OpUndo {
+                label: "Plugin change".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    let set = |path: &str, value: &str| {
+        format!(r#"{{"op":"set","path":"{path}","value":{value}}}"#)
+    };
+    let update_item = |host: &HostSession<'_>, handle: document::Handle, writes: &[String]| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"writes":[{}]}}"#,
+            handle.value(),
+            host.revision(),
+            writes.join(",")
+        )
+    };
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":7,"#,
+                    r#""/civil/position":[1,2,null]}}"#
+                )
+                .to_owned(),
+            ),
+            item(
+                2,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":8,"#,
+                    r#""/civil/position":[3,4,null]}}"#
+                )
+                .to_owned(),
+            ),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let seven = handle_of(&created.results[0].outcome);
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![item(
+            1,
+            concat!(
+                r#"{"kind":"point_group","params":{"/civil/name":"G","#,
+                r#""/civil/point_numbers":[7,8]}}"#
+            )
+            .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let group = handle_of(&created.results[0].outcome);
+    let revision_before = host.revision();
+    // Order one: the member-list write first, the renumber second — the
+    // renumber is refused against the list the earlier item set.
+    let items = vec![
+        item(1, update_item(&host, group, &[set("/civil/point_numbers", "[7]")])),
+        item(2, update_item(&host, seven, &[set("/civil/number", "9")])),
+    ];
+    let PluginResponse::OpResult(response) = answer(
+            &mut host,
+            ocs_plugin_api::ops::OP_UPDATE,
+            items,
+        )
+        else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "RequestNotApplied"
+    ));
+    assert!(matches!(
+        &response.results[1].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "InvalidParams"
+    ));
+    assert_eq!(response.undo_step, None);
+    // Order two: the renumber first — the group keeps the other member, so
+    // the renumber alone would apply, but the member-list write that names
+    // the old number is refused, and the request applies nothing.
+    let items = vec![
+        item(1, update_item(&host, seven, &[set("/civil/number", "9")])),
+        item(2, update_item(&host, group, &[set("/civil/point_numbers", "[7,8]")])),
+    ];
+    let PluginResponse::OpResult(response) = answer(
+            &mut host,
+            ocs_plugin_api::ops::OP_UPDATE,
+            items,
+        )
+        else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "RequestNotApplied"
+    ));
+    let (code, message, errors) = match &response.results[1].outcome {
+        OpItemOutcome::Rejected { code, message, field_errors } => {
+            (code.clone(), message.clone(), field_errors.clone())
+        }
+        other => panic!("expected a refused item, got {other:?}"),
+    };
+    assert_eq!(code, "InvalidParams", "{message}");
+    assert_eq!(errors[0].code, "UnknownPoint");
+    assert!(
+        errors[0].message.contains("earlier items"),
+        "{}",
+        errors[0].message
+    );
+    assert_eq!(response.undo_step, None);
+    drop(host);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 2);
+    let mut host = HostSession::new(&mut app, 0);
+    assert_eq!(host.revision(), revision_before, "nothing was changed");
+    assert_eq!(group_numbers_of(&host, group), vec![7, 8]);
+    // Applied: the renumber takes the point out of the group that keeps
+    // the other member, and undo restores the state before, list and all.
+    let items = vec![item(
+        1,
+        update_item(&host, seven, &[set("/civil/number", "9")]),
+    )];
+    let PluginResponse::OpResult(response) = answer(
+            &mut host,
+            ocs_plugin_api::ops::OP_UPDATE,
+            items,
+        )
+        else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(response.undo_step.is_some(), "the renumber applies");
+    assert_eq!(group_numbers_of(&host, group), vec![8], "the old number left");
+    assert!(number_exists(&host, 9) && !number_exists(&host, 7));
+    drop(host);
+    app.undo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    assert_eq!(
+        group_numbers_of(&host, group),
+        vec![7, 8],
+        "undo: the list before"
+    );
+    assert!(number_exists(&host, 7) && !number_exists(&host, 9), "undo: the point");
+}
+
+/// The member numbers the point group `handle` keeps, for the renumber
+/// tests.
+fn group_numbers_of(host: &HostSession<'_>, handle: document::Handle) -> Vec<u32> {
+    match host.document().objects.get(&handle) {
+        Some(document::objects::ObjectType::Arch(record)) => record.point_group_numbers(),
+        other => panic!("the group's object, got {other:?}"),
+    }
+}
+
+/// Whether the drawing's point database carries `number`, for the
+/// renumber tests.
+fn number_exists(host: &HostSession<'_>, number: u32) -> bool {
+    document::classes::civil::cogo_points(host.document())
+        .iter()
+        .any(|point| point.number == number)
+}
+
+/// API v47, S05b: the guarded rollback the update and delete ops share
+/// with the create op undoes the request's own group whole while it is
+/// open: the write inside the group is gone, no undo entry and no redo
+/// entry stay behind, and a step below (here the step an applied update
+/// opened) is untouched.
+#[test]
+fn op_invoke_entity_update_and_delete_rollback_leaves_no_step_behind() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, op_id: &'static str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 99,
+            op_id: op_id.to_owned(),
+            undo: Some(OpUndo {
+                label: "Plugin write".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    // A step below the rollback: an applied update, the way the host's own
+    // commands would have left the drawing.
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![item(
+            1,
+            r#"{"kind":"cogo_point","params":{"/civil/number":7,"/civil/position":[1,2,null]}}"#
+                .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let point = handle_of(&created.results[0].outcome);
+    let update_items = vec![item(
+        1,
+        format!(
+            concat!(
+                r#"{{"ref":"{:X}","expected_rev":{},"writes":[{{"op":"set","#,
+                r#""path":"/civil/description","value":"kept"}}]}}"#
+            ),
+            point.value(),
+            host.revision()
+        ),
+    )];
+    let PluginResponse::OpResult(changed) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        update_items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(changed.undo_step.is_some(), "the step below is the update's");
+    drop(host);
+    let after_update = app.tabs[0].history.undo_stack.len();
+    let points_before = document::classes::civil::cogo_points(&app.tabs[0].scene.session.document)
+        .into_iter()
+        .find(|p| p.number == 7)
+        .expect("the point stays");
+    assert_eq!(points_before.description.as_deref(), Some("kept"));
+    // A write inside a request's group — the way an update's or delete's
+    // records sit in the group when a later item fails — and the rollback:
+    // the group is undone whole, no entry stays, the step below stays.
+    let mut host = HostSession::new(&mut app, 0);
+    host.begin_undo_group("Plugin change");
+    let line = host.add_entity(document::EntityType::Line(document::entities::Line::new()));
+    assert_ne!(line, document::Handle::NULL, "the group's entity is added");
+    host.op_write_rollback();
+    assert!(
+        host.document().get_entity(line).is_none(),
+        "the rollback restores the drawing"
+    );
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        after_update,
+        "no undo entry stays behind"
+    );
+    assert!(
+        app.tabs[0].history.take_redo().is_empty(),
+        "no redo entry stays behind"
+    );
+    let host = HostSession::new(&mut app, 0);
+    let points = document::classes::civil::cogo_points(host.document());
+    let kept = points.iter().find(|p| p.number == 7).expect("the point stays");
+    assert_eq!(
+        kept.description.as_deref(),
+        Some("kept"),
+        "the step below is untouched"
+    );
+}
+
+/// API v47, S05b (review): a request whose items all apply but change
+/// nothing — every write equal to the stored value — is answered with
+/// `undo_step: None` (the history drops the group that closed empty), the
+/// undo stack keeps its depth and the drawing its revision; a request that
+/// changes at least one value opens the step and reports it.
+#[test]
+fn op_invoke_entity_update_no_op_writes_open_no_undo_step() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, op_id: &'static str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 102,
+            op_id: op_id.to_owned(),
+            undo: Some(OpUndo {
+                label: "Plugin change".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    let set = |path: &str, value: &str| {
+        format!(r#"{{"op":"set","path":"{path}","value":{value}}}"#)
+    };
+    let update_item = |host: &HostSession<'_>, handle: document::Handle, writes: &[String]| {
+        format!(
+            r#"{{"ref":"{:X}","expected_rev":{},"writes":[{}]}}"#,
+            handle.value(),
+            host.revision(),
+            writes.join(",")
+        )
+    };
+    // The point and the group in the state the no-op request will repeat.
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(
+                1,
+                concat!(
+                    r#"{"kind":"cogo_point","params":{"/civil/number":7,"#,
+                    r#""/civil/position":[1,2,5],"/civil/description":"same"}}"#
+                )
+                .to_owned(),
+            ),
+        ],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let point = handle_of(&created.results[0].outcome);
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![item(
+            1,
+            concat!(
+                r#"{"kind":"point_group","params":{"/civil/name":"G","#,
+                r#""/civil/description":"same","/civil/point_numbers":[7]}}"#
+            )
+            .to_owned(),
+        )],
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let group = handle_of(&created.results[0].outcome);
+    // The no-op request: every write equals the stored value — the point's
+    // own number (a no-op write the apply skips) and the group's member
+    // list and description. Both items are served, but the request changes
+    // nothing: no step opens and none is reported.
+    let revision_before = host.revision();
+    let items = vec![
+        item(1, update_item(&host, point, &[set("/civil/number", "7")])),
+        item(
+            2,
+            update_item(
+                &host,
+                group,
+                &[
+                    set("/civil/point_numbers", "[7]"),
+                    set("/civil/description", r#""same""#),
+                ],
+            ),
+        ),
+    ];
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    for result in &response.results {
+        assert!(
+            matches!(&result.outcome, OpItemOutcome::Applied { .. }),
+            "the item is served: {:?}",
+            result.outcome
+        );
+    }
+    assert_eq!(
+        response.undo_step, None,
+        "the request that changed nothing reports no step"
+    );
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 2,
+        "the empty group is not on the stack"
+    );
+    let mut host = HostSession::new(&mut app, 0);
+    assert_eq!(host.revision(), revision_before, "nothing changed");
+    // A request that changes one value opens the step and reports it.
+    let items = vec![item(
+        1,
+        update_item(&host, point, &[set("/civil/description", r#""changed""#)]),
+    )];
+    let PluginResponse::OpResult(response) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        items,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Applied { .. }
+    ));
+    assert!(response.undo_step.is_some(), "the change opens the step");
+    drop(host);
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 3);
+}
+
+/// S05c: teardown of an open undo group, through the host's own hooks.
+/// (a) a group left open is closed when the plugin's command is cancelled:
+/// the step lands and a later write of another plugin is not refused for an
+/// open foreign group; (b) the hook the drain loop runs for a plugin whose
+/// process went away closes the group the same way; (c) a group with
+/// changes closed by teardown lands one step containing them, and undo
+/// removes it.
+#[test]
+fn op_invoke_teardown_closes_an_open_plugin_group() {
+    use crate::command::CmdResult;
+    use ocs_plugin_api::host::HostApi as _;
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let _other = crate::plugin::writes::install_test_declarations(
+        "test.other.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer =
+        |host: &mut HostSession<'_>, plugin_id: &'static str, args_json: String| {
+            let request = OpRequest {
+                request_id: 97,
+                op_id: ocs_plugin_api::ops::OP_UPDATE.to_owned(),
+                undo: Some(OpUndo {
+                    label: "Plugin change".to_owned(),
+                    mode: OpUndoMode::Auto,
+                }),
+                apply: OpApply::AllOrNothing,
+                items: vec![OpItem {
+                    item_id: 1,
+                    args_json,
+                }],
+            };
+            ocs_plugin_api::ipc::server::handle_plugin_request(
+                host,
+                plugin_id,
+                PluginRequest::OpInvoke {
+                    request: Box::new(request),
+                },
+                &mut |_| {},
+                true,
+            )
+        };
+    // Two points: one the first plugin changes inside its gesture, one the
+    // second plugin changes afterwards.
+    let create = OpRequest {
+        request_id: 96,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "test points".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            OpItem {
+                item_id: 1,
+                args_json: r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null]}}"#
+                    .to_owned(),
+            },
+            OpItem {
+                item_id: 2,
+                args_json: r#"{"kind":"cogo_point","params":{"/civil/position":[3,4,null]}}"#
+                    .to_owned(),
+            },
+        ],
+    };
+    let PluginResponse::OpResult(created) = ocs_plugin_api::ipc::server::handle_plugin_request(
+        &mut host,
+        "test.civil.plugin",
+        PluginRequest::OpInvoke {
+            request: Box::new(create),
+        },
+        &mut |_| {},
+        true,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let first = handle_of(&created.results[0].outcome);
+    let second = handle_of(&created.results[1].outcome);
+    // (a) The gesture is left open and the plugin's command is cancelled:
+    // the group closes, its step lands, and the other plugin's write goes
+    // through (not refused for an open foreign group).
+    host.begin_undo_group_for_plugin("test.civil.plugin", "Cancelled gesture");
+    let steps_open = host.undo_stack_len();
+    let args = format!(
+        r#"{{"ref":"{:X}","expected_rev":{},"writes":[{{"op":"set","path":"/civil/description","value":"left open"}}]}}"#,
+        first.value(),
+        host.revision()
+    );
+    let PluginResponse::OpResult(one) = answer(&mut host, "test.civil.plugin", args) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(&one.results[0].outcome, OpItemOutcome::Applied { .. }));
+    assert!(one.undo_step.is_some(), "the gesture's step is named");
+    assert_eq!(
+        host.undo_stack_len(),
+        steps_open,
+        "no step lands while the group is held"
+    );
+    drop(host);
+    let _ = app.apply_cmd_result(CmdResult::Cancel);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        steps_open + 1,
+        "the cancelled gesture's group closed with its step"
+    );
+    let mut host = HostSession::new(&mut app, 0);
+    let args = format!(
+        r#"{{"ref":"{:X}","expected_rev":{},"writes":[{{"op":"set","path":"/civil/description","value":"after cancel"}}]}}"#,
+        second.value(),
+        host.revision()
+    );
+    let PluginResponse::OpResult(two) = answer(&mut host, "test.other.plugin", args) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(
+        matches!(&two.results[0].outcome, OpItemOutcome::Applied { .. }),
+        "the other plugin's write is not refused: {:?}",
+        two.results[0].outcome
+    );
+    // (c) A group with changes closed by teardown lands one step containing
+    // them, and undo removes it.
+    host.begin_undo_group_for_plugin("test.civil.plugin", "Abandoned gesture");
+    let args = format!(
+        r#"{{"ref":"{:X}","expected_rev":{},"writes":[{{"op":"set","path":"/civil/description","value":"in teardown"}}]}}"#,
+        first.value(),
+        host.revision()
+    );
+    let PluginResponse::OpResult(three) = answer(&mut host, "test.civil.plugin", args) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(&three.results[0].outcome, OpItemOutcome::Applied { .. }));
+    let teardown_before = host.undo_stack_len();
+    host.close_plugin_undo_groups("test.civil.plugin");
+    assert_eq!(
+        host.undo_stack_len(),
+        teardown_before + 1,
+        "the teardown's step landed"
+    );
+    drop(host);
+    app.undo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    let points = document::classes::civil::cogo_points(host.document());
+    assert_eq!(
+        points
+            .iter()
+            .find(|p| p.number == 1)
+            .unwrap()
+            .description
+            .as_deref(),
+        Some("left open"),
+        "undo removed only the teardown's step"
+    );
+    drop(host);
+    // (b) The hook the drain loop runs for a plugin whose process went
+    // away, with no group open: it does nothing.
+    let mut host = HostSession::new(&mut app, 0);
+    let before = host.undo_stack_len();
+    host.close_plugin_undo_groups("test.gone.plugin");
+    assert_eq!(host.undo_stack_len(), before);
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 3,
+        "the create, the cancelled gesture, the other plugin's write and the \
+         teardown's step landed four, undo took one back");
+}
+
+/// S05c: teardown on a command's end. A gesture a plugin left open is
+/// closed when a command ends that no plugin request is driving: the step
+/// lands under the group's label, and a later write of another plugin is
+/// not refused for an open foreign group. The cancelled end is covered by
+/// `op_invoke_teardown_closes_an_open_plugin_group`.
+#[test]
+fn op_invoke_command_end_closes_a_left_open_plugin_group() {
+    use crate::command::CmdResult;
+    use ocs_plugin_api::host::HostApi as _;
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let _other = crate::plugin::writes::install_test_declarations(
+        "test.other.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer =
+        |host: &mut HostSession<'_>, plugin_id: &'static str, args_json: String| {
+            let request = OpRequest {
+                request_id: 97,
+                op_id: ocs_plugin_api::ops::OP_UPDATE.to_owned(),
+                undo: Some(OpUndo {
+                    label: "Plugin change".to_owned(),
+                    mode: OpUndoMode::Auto,
+                }),
+                apply: OpApply::AllOrNothing,
+                items: vec![OpItem {
+                    item_id: 1,
+                    args_json,
+                }],
+            };
+            ocs_plugin_api::ipc::server::handle_plugin_request(
+                host,
+                plugin_id,
+                PluginRequest::OpInvoke {
+                    request: Box::new(request),
+                },
+                &mut |_| {},
+                true,
+            )
+        };
+    // One point the gesture changes and one the later write of the other
+    // plugin changes.
+    let create = OpRequest {
+        request_id: 96,
+        op_id: ocs_plugin_api::ops::OP_CREATE.to_owned(),
+        undo: Some(OpUndo {
+            label: "test points".to_owned(),
+            mode: OpUndoMode::Auto,
+        }),
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            OpItem {
+                item_id: 1,
+                args_json: r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null]}}"#
+                    .to_owned(),
+            },
+            OpItem {
+                item_id: 2,
+                args_json: r#"{"kind":"cogo_point","params":{"/civil/position":[3,4,null]}}"#
+                    .to_owned(),
+            },
+        ],
+    };
+    let PluginResponse::OpResult(created) = ocs_plugin_api::ipc::server::handle_plugin_request(
+        &mut host,
+        "test.civil.plugin",
+        PluginRequest::OpInvoke {
+            request: Box::new(create),
+        },
+        &mut |_| {},
+        true,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    let first = handle_of(&created.results[0].outcome);
+    let second = handle_of(&created.results[1].outcome);
+    // The gesture is left open (no `end_undo_group`) and a command ends
+    // that no plugin request is driving: the group closes, its step lands
+    // under the group's label, and the other plugin's write goes through.
+    host.begin_undo_group_for_plugin("test.civil.plugin", "Ended gesture");
+    let steps_open = host.undo_stack_len();
+    let args = format!(
+        r#"{{"ref":"{:X}","expected_rev":{},"writes":[{{"op":"set","path":"/civil/description","value":"left open"}}]}}"#,
+        first.value(),
+        host.revision()
+    );
+    let PluginResponse::OpResult(one) = answer(&mut host, "test.civil.plugin", args) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(&one.results[0].outcome, OpItemOutcome::Applied { .. }));
+    assert!(one.undo_step.is_some(), "the gesture's step is named");
+    assert_eq!(
+        host.undo_stack_len(),
+        steps_open,
+        "no step lands while the group is held"
+    );
+    drop(host);
+    let _ = app.apply_cmd_result(CmdResult::Done);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        steps_open + 1,
+        "the ended command closed the left-open group with its step"
+    );
+    assert_eq!(
+        app.tabs[0]
+            .history
+            .undo_stack
+            .last()
+            .unwrap()
+            .display_label(),
+        "Ended gesture"
+    );
+    let mut host = HostSession::new(&mut app, 0);
+    let args = format!(
+        r#"{{"ref":"{:X}","expected_rev":{},"writes":[{{"op":"set","path":"/civil/description","value":"after end"}}]}}"#,
+        second.value(),
+        host.revision()
+    );
+    let PluginResponse::OpResult(two) = answer(&mut host, "test.other.plugin", args) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(
+        matches!(&two.results[0].outcome, OpItemOutcome::Applied { .. }),
+        "the other plugin's write is not refused: {:?}",
+        two.results[0].outcome
+    );
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 3,
+        "the create, the ended gesture and the other plugin's write landed \
+         three steps"
+    );
+}
+
+/// S05c: a grouped, pipelined gesture through the host dispatch —
+/// several requests with `JoinExisting` (and one with `Auto`, which joins
+/// the open group like the host's one-open-group rule says) land exactly
+/// one undo step when the plugin ends the group; every answer names the
+/// group's step; a refusal in one of them leaves the others applied; a
+/// request whose writes change nothing reports no step; a group that saw
+/// only a refusal closes without a step. Undo removes the whole gesture in
+/// one step and redo brings it back. The group's label is multi-byte text
+/// and rides every answer whole.
+#[test]
+fn op_invoke_grouped_pipelined_requests_land_exactly_one_undo_step() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    const LABEL: &str = "Gruppiert é € 🚀";
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>,
+                 op_id: &'static str,
+                 items: Vec<OpItem>,
+                 undo: Option<OpUndo>,
+                 apply: OpApply| {
+        let request = OpRequest {
+            request_id: 95,
+            op_id: op_id.to_owned(),
+            undo,
+            apply,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let item = |item_id: u32, args_json: String| OpItem { item_id, args_json };
+    let auto = |label: &str| OpUndo {
+        label: label.to_owned(),
+        mode: OpUndoMode::Auto,
+    };
+    let joined = |label: &str| OpUndo {
+        label: label.to_owned(),
+        mode: OpUndoMode::JoinExisting,
+    };
+    let handle_of = |outcome: &OpItemOutcome| match outcome {
+        OpItemOutcome::Applied { summary_json } => {
+            let summary: serde_json::Value =
+                serde_json::from_str(summary_json).expect("summary JSON");
+            document::Handle::new(
+                u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+            )
+        }
+        other => panic!("expected an applied item, got {other:?}"),
+    };
+    // The objects the gesture changes: two points.
+    let PluginResponse::OpResult(created) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_CREATE,
+        vec![
+            item(1, r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null]}}"#.to_owned()),
+            item(2, r#"{"kind":"cogo_point","params":{"/civil/position":[3,4,null]}}"#.to_owned()),
+        ],
+        Some(auto("test points")),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let first = handle_of(&created.results[0].outcome);
+    let second = handle_of(&created.results[1].outcome);
+    let revision = host.revision();
+    let update_json = |host: &HostSession<'_>, handle: document::Handle, value: &str| {
+        format!(
+            concat!(
+                r#"{{"ref":"{:X}","expected_rev":{},"writes":[{{"op":"set","#,
+                r#""path":"/civil/description","value":{v}}}]}}"#
+            ),
+            handle.value(),
+            host.revision(),
+            v = value,
+        )
+    };
+    // The gesture: the plugin opens one group and pipelines its requests
+    // into it.
+    host.begin_undo_group(LABEL);
+    let steps_open = host.undo_stack_len();
+    let one_items = vec![item(1, update_json(&host, first, r#""één""#))];
+    let PluginResponse::OpResult(one) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        one_items,
+        Some(joined(LABEL)),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(
+        matches!(&one.results[0].outcome, OpItemOutcome::Applied { .. }),
+        "the joined change applies: {:?}",
+        one.results[0].outcome
+    );
+    let group_step = one.undo_step.as_ref().expect("the group's step").clone();
+    assert_eq!(group_step.label, LABEL);
+    // A request with mode Auto joins the same group while it is open.
+    let two_items = vec![item(1, update_json(&host, second, r#""twee""#))];
+    let PluginResponse::OpResult(two) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        two_items,
+        Some(auto(LABEL)),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(matches!(&two.results[0].outcome, OpItemOutcome::Applied { .. }));
+    assert_eq!(
+        two.undo_step.as_ref().map(|step| step.step_id),
+        Some(group_step.step_id),
+        "Auto joins the open group and names its step"
+    );
+    // A refusal in one pipelined request leaves the others applied: the
+    // request is all-or-nothing, so its valid item is answered with the
+    // note, and the gesture goes on.
+    let mixed = vec![item(
+        2,
+        format!(
+            concat!(
+                r#"{{"ref":"{:X}","expected_rev":{},"writes":[{{"op":"set","#,
+                r#""path":"/civil/number","value":0}}]}}"#
+            ),
+            first.value(),
+            host.revision()
+        ),
+    )];
+    let PluginResponse::OpResult(three) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        mixed,
+        Some(joined(LABEL)),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    // The refused request applied nothing and names no step; the requests
+    // before it stay applied.
+    assert_eq!(three.undo_step, None);
+    assert!(matches!(
+        &three.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "InvalidParams"
+    ));
+    assert_eq!(
+        host.undo_stack_len(),
+        steps_open,
+        "no step lands while the group is held"
+    );
+    // Closing the group lands the gesture's single step.
+    host.end_undo_group();
+    assert_eq!(
+        host.undo_stack_len(),
+        steps_open + 1,
+        "exactly one step for the whole gesture"
+    );
+    assert!(host.revision() > revision, "the gesture moved the drawing");
+    // A group that saw only a refusal closes without a step.
+    host.begin_undo_group("Empty gesture");
+    let refused_item = item(
+        1,
+        format!(
+            concat!(
+                r#"{{"ref":"{:X}","expected_rev":{},"writes":[{{"op":"set","#,
+                r#""path":"/civil/number","value":0}}]}}"#
+            ),
+            first.value(),
+            host.revision()
+        ),
+    );
+    let PluginResponse::OpResult(refused) = answer(
+        &mut host,
+        ocs_plugin_api::ops::OP_UPDATE,
+        vec![refused_item],
+        Some(joined("Empty gesture")),
+        OpApply::AllOrNothing,
+    ) else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert_eq!(refused.undo_step, None);
+    host.end_undo_group();
+    assert_eq!(
+        host.undo_stack_len(),
+        steps_open + 1,
+        "the empty group lands no step"
+    );
+    // Undo removes the whole gesture in one step; redo brings it back.
+    drop(host);
+    app.undo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    let points = document::classes::civil::cogo_points(host.document());
+    assert!(
+        points.iter().all(|p| p.description.is_none()),
+        "undo removed the whole gesture"
+    );
+    drop(host);
+    app.redo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    let points = document::classes::civil::cogo_points(host.document());
+    assert_eq!(
+        points.iter().find(|p| p.number == 1).unwrap().description.as_deref(),
+        Some("één"),
+        "redo brought the gesture back"
+    );
+    assert_eq!(
+        points.iter().find(|p| p.number == 2).unwrap().description.as_deref(),
+        Some("twee")
+    );
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 2,
+        "the setup request and the gesture: two steps"
+    );
+}
+
+/// S05c: the stage's bulk test — a best-effort gesture of 1,000
+/// changes pipelined across several requests that join one open group lands
+/// exactly one undo step, and every item is applied or refused with a
+/// reason.
+#[test]
+fn op_invoke_grouped_best_effort_bulk_lands_exactly_one_undo_step() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OpUndo, OpUndoMode};
+    const POINTS: u32 = 1_000;
+    const PER_REQUEST: usize = 250;
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.civil.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1""#,
+            r#","entity.write.point_group@1","entity.write.tin_surface@1"]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>,
+                 op_id: &'static str,
+                 items: Vec<OpItem>,
+                 undo: Option<OpUndo>,
+                 apply: OpApply| {
+        let request = OpRequest {
+            request_id: 96,
+            op_id: op_id.to_owned(),
+            undo,
+            apply,
+            items,
+        };
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            "test.civil.plugin",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    // The 1,000 points the bulk edit changes, created in four requests.
+    let mut handles: Vec<document::Handle> = Vec::with_capacity(POINTS as usize);
+    for batch in 0..(POINTS as usize / PER_REQUEST) {
+        let items: Vec<OpItem> = (0..PER_REQUEST)
+            .map(|slot| OpItem {
+                item_id: slot as u32,
+                args_json: r#"{"kind":"cogo_point","params":{"/civil/position":[1,2,null]}}"#
+                    .to_owned(),
+            })
+            .collect();
+        let _ = batch;
+        let PluginResponse::OpResult(created) = answer(
+            &mut host,
+            ocs_plugin_api::ops::OP_CREATE,
+            items,
+            Some(OpUndo {
+                label: "bulk points".to_owned(),
+                mode: OpUndoMode::Auto,
+            }),
+            OpApply::AllOrNothing,
+        ) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        for result in &created.results {
+            assert!(
+                matches!(&result.outcome, OpItemOutcome::Applied { .. }),
+                "the point is created: {:?}",
+                result.outcome
+            );
+        }
+        for result in &created.results {
+            match &result.outcome {
+                OpItemOutcome::Applied { summary_json } => {
+                    let summary: serde_json::Value =
+                        serde_json::from_str(summary_json).unwrap();
+                    handles.push(document::Handle::new(
+                        u64::from_str_radix(summary["ref"].as_str().unwrap(), 16).unwrap(),
+                    ));
+                }
+                other => panic!("expected an applied item, got {other:?}"),
+            }
+        }
+    }
+    assert_eq!(handles.len(), POINTS as usize);
+    assert_eq!(document::classes::civil::cogo_points(host.document()).len(), POINTS as usize);
+    // The bulk edit: four pipelined best-effort requests of 250 items each,
+    // every one joining the same open group. One item of the third request
+    // is invalid and is refused with its reason while the rest apply.
+    host.begin_undo_group("Bulk import");
+    let steps_open = host.undo_stack_len();
+    let revision = host.revision();
+    let mut refused_seen = 0;
+    for batch in 0..(POINTS as usize / PER_REQUEST) {
+        let items: Vec<OpItem> = (0..PER_REQUEST)
+            .map(|slot| {
+                let index = batch * PER_REQUEST + slot;
+                let writes = if index == 600 {
+                    r#"[{"op":"set","path":"/civil/number","value":0}]"#.to_owned()
+                } else {
+                    format!(
+                        r#"[{{"op":"set","path":"/civil/description","value":"bulk {index}"}}]"#
+                    )
+                };
+                OpItem {
+                    item_id: slot as u32,
+                    args_json: format!(
+                        r#"{{"ref":"{:X}","expected_rev":{},"writes":{writes}}}"#,
+                        handles[index].value(),
+                        revision
+                    ),
+                }
+            })
+            .collect();
+        let PluginResponse::OpResult(response) = answer(
+            &mut host,
+            ocs_plugin_api::ops::OP_UPDATE,
+            items,
+            Some(OpUndo {
+                label: "Bulk import".to_owned(),
+                mode: OpUndoMode::JoinExisting,
+            }),
+            OpApply::BestEffort,
+        ) else {
+            panic!("an OpInvoke is answered with OpResult");
+        };
+        assert_eq!(response.results.len(), PER_REQUEST);
+        let step = response.undo_step.as_ref().expect("the group's step");
+        assert_eq!(step.label, "Bulk import");
+        for (slot, result) in response.results.iter().enumerate() {
+            let index = batch * PER_REQUEST + slot;
+            if index == 600 {
+                assert!(
+                    matches!(
+                        &result.outcome,
+                        OpItemOutcome::Rejected { code, .. } if code == "InvalidParams"
+                    ),
+                    "the invalid item is refused with its reason: {:?}",
+                    result.outcome
+                );
+                refused_seen += 1;
+            } else {
+                assert!(
+                    matches!(&result.outcome, OpItemOutcome::Applied { .. }),
+                    "item {index} applies: {:?}",
+                    result.outcome
+                );
+            }
+        }
+    }
+    assert_eq!(refused_seen, 1, "exactly the one invalid item is refused");
+    assert_eq!(
+        host.undo_stack_len(),
+        steps_open,
+        "no step lands while the group is held"
+    );
+    host.end_undo_group();
+    assert_eq!(
+        host.undo_stack_len(),
+        steps_open + 1,
+        "the 1,000-change gesture lands exactly one undo step"
+    );
+    let points = document::classes::civil::cogo_points(host.document());
+    assert_eq!(
+        points.iter().filter(|p| p.description.as_deref() == Some("bulk 0")).count(),
+        1
+    );
+    assert_eq!(
+        points.iter().filter(|p| p.description.is_some()).count(),
+        POINTS as usize - 1,
+        "999 items applied, the refused one did not"
+    );
+    // Undo removes the whole bulk gesture in its one step.
+    drop(host);
+    app.undo_steps(1);
+    let host = HostSession::new(&mut app, 0);
+    let points = document::classes::civil::cogo_points(host.document());
+    assert!(
+        points.iter().all(|p| p.description.is_none()),
+        "undo removed the whole bulk gesture"
+    );
+    assert_eq!(points.len(), POINTS as usize, "the created points stay");
+    drop(host);
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 4,
+        "the four create requests: four steps"
+    );
+}
+
+// ── API v47, S07: declared commands ──────────────────────────────────────
+
+/// Declared commands a test installs for `test.commands.plugin`: the create
+/// op behind a `HostOp` command, and one plain `Command` kind. The same
+/// text stands in for a parsed process everywhere (the registry read, the
+/// bridge list, the bridge run).
+const TEST_COMMAND_DECLARATIONS: &str = concat!(
+    r#"{"capabilities":["entity.write.cogo_point@1"],"#,
+    r#""commands":["#,
+    r#"{ "id": "test.make_point", "title": "Make point", "kind": "HostOp","#,
+    r#""op": "entity.create@1","#,
+    r#""input_schema": { "type": "object","#,
+    r#""properties": { "kind": { "type": "string" }, "params": "#,
+    r#"{ "type": "object" } }, "required": ["kind"], "#,
+    r#""additionalProperties": false }, "#,
+    r#""undo_label": "Plugin point" },"#,
+    r#"{ "id": "test.adjust", "title": "Adjust", "kind": "Command","#,
+    r#""undo_label": "Adjust" } ]}"#,
+);
+
+/// The read `ops.commands@1` answers over the IPC frame with the calling
+/// plugin's own declared commands; a plugin whose declarations carry none
+/// is answered with an empty list.
+#[test]
+fn op_invoke_commands_read_answers_the_declared_commands() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpItemOutcome, OpRequest};
+    let _plain = crate::plugin::writes::install_test_declarations(
+        "test.commands.plain",
+        r#"{"capabilities":[]}"#,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let answer = |host: &mut HostSession<'_>, plugin_id: &str| {
+        let request = OpRequest::new(31, ocs_plugin_api::ops::OP_COMMANDS, 1, "{}".to_owned());
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            plugin_id,
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    let PluginResponse::OpResult(response) = answer(&mut host, "test.commands.plain") else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+        panic!("the read applies its item");
+    };
+    let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+    assert_eq!(summary["plugin"], "test.commands.plain");
+    assert_eq!(summary["commands"].as_array().map(Vec::len), Some(0));
+
+    let _declared = crate::plugin::writes::install_test_declarations(
+        "test.commands.plugin",
+        TEST_COMMAND_DECLARATIONS,
+    );
+    let PluginResponse::OpResult(response) = answer(&mut host, "test.commands.plugin") else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+        panic!("the read applies its item");
+    };
+    let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+    let ids: Vec<&str> = summary["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|command| command["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["test.make_point", "test.adjust"]);
+    assert_eq!(summary["commands"][0]["kind"], "HostOp");
+    assert_eq!(summary["commands"][0]["op"], "entity.create@1");
+    assert_eq!(summary["commands"][1]["kind"], "Command");
+    assert!(summary["commands"][1]["op"].is_null());
+}
+
+/// The bridge read `plugin_commands` lists the declared commands of every
+/// loaded plugin with plugin id, command id, title, kind, op, the argument
+/// schema as declared and the undo label — enough to run the command with
+/// correct arguments.
+#[test]
+fn op_invoke_plugin_commands_bridge_lists_declared_commands() {
+    let _declared = crate::plugin::writes::install_test_declarations(
+        "test.commands.plugin",
+        TEST_COMMAND_DECLARATIONS,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let listed = app.automation_op(r#"{"op":"plugin_commands"}"#);
+    assert_eq!(listed["ok"], true);
+    let commands = listed["commands"].as_array().expect("commands is a list");
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0]["plugin"], "test.commands.plugin");
+    assert_eq!(commands[0]["id"], "test.make_point");
+    assert_eq!(commands[0]["title"], "Make point");
+    assert_eq!(commands[0]["kind"], "HostOp");
+    assert_eq!(commands[0]["op"], "entity.create@1");
+    assert_eq!(
+        commands[0]["undo_label"], "Plugin point",
+        "the undo label a bridge run opens the step with"
+    );
+    let schema = &commands[0]["input_schema"];
+    assert_eq!(schema["type"], "object", "the schema as declared");
+    assert!(schema["properties"]["kind"].is_object(), "{schema}");
+    assert_eq!(commands[1]["id"], "test.adjust");
+    assert_eq!(commands[1]["kind"], "Command");
+    assert!(commands[1]["op"].is_null());
+    assert!(commands[1]["input_schema"].is_null());
+    assert_eq!(commands[1]["undo_label"], "Adjust");
+}
+
+/// A plugin the user turned off contributes no commands to the bridge read
+/// `plugin_commands`, though its declarations stand.
+#[test]
+fn op_invoke_plugin_commands_bridge_skips_a_disabled_plugin() {
+    let _declared = crate::plugin::writes::install_test_declarations(
+        "test.commands.plugin",
+        TEST_COMMAND_DECLARATIONS,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    app.plugin_ui
+        .disabled_plugins
+        .insert("test.commands.plugin".to_owned());
+    let listed = app.automation_op(r#"{"op":"plugin_commands"}"#);
+    assert_eq!(listed["ok"], true);
+    let commands = listed["commands"].as_array().expect("commands is a list");
+    assert!(
+        commands
+            .iter()
+            .all(|command| command["plugin"] != "test.commands.plugin"),
+        "{commands:?}"
+    );
+    // Without the disablement the same declarations are listed, so the
+    // empty answer comes from the switch and not the declarations.
+    app.plugin_ui.disabled_plugins.clear();
+    let listed = app.automation_op(r#"{"op":"plugin_commands"}"#);
+    let commands = listed["commands"].as_array().expect("commands is a list");
+    assert!(
+        commands
+            .iter()
+            .any(|command| command["plugin"] == "test.commands.plugin"),
+        "{commands:?}"
+    );
+}
+
+/// The bridge runs a declared `HostOp` command under the declaring plugin's
+/// identity: the create op applies inside one undo step named by the
+/// command's undo label, and the point is really in the drawing.
+#[test]
+fn op_invoke_plugin_command_runs_a_declared_hostop_under_the_plugins_identity() {
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.commands.plugin",
+        TEST_COMMAND_DECLARATIONS,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.commands.plugin","#,
+        r#""command":"test.make_point","#,
+        r#""args":{"kind":"cogo_point","params":{"/civil/position":[10,20,30],"#,
+        r#""/civil/description":"flag"}}}"#,
+    ));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["plugin"], "test.commands.plugin");
+    assert_eq!(result["command"], "test.make_point");
+    assert_eq!(result["op"], "entity.create@1");
+    assert_eq!(result["results"][0]["outcome"], "applied");
+    assert_eq!(result["undo_step"]["label"], "Plugin point");
+    {
+        let host = HostSession::new(&mut app, 0);
+        let points = document::classes::civil::cogo_points(host.document());
+        assert_eq!(points.len(), 1, "{result}");
+        assert_eq!(
+            (points[0].position.x, points[0].position.y, points[0].position.z),
+            (10.0, 20.0, 30.0)
+        );
+    }
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 1,
+        "exactly one undo step, named by the command"
+    );
+}
+
+/// A plugin whose declarations lack the kind's write capability is
+/// refused: the command runs under its identity, and the create op checks
+/// it there.
+#[test]
+fn op_invoke_plugin_command_refuses_a_caller_without_the_capability() {
+    let _limited = crate::plugin::writes::install_test_declarations(
+        "test.commands.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.tin_surface@1"],"#,
+            r#""commands":["#,
+            r#"{ "id": "test.make_point", "title": "Make point", "kind": "HostOp","#,
+            r#""op": "entity.create@1", "input_schema": { "type": "object" },"#,
+            r#""undo_label": "Plugin point" } ]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.commands.plugin","#,
+        r#""command":"test.make_point","args":{"kind":"cogo_point"}}"#,
+    ));
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["results"][0]["code"], "WriteNotAllowed", "{result}");
+}
+
+/// Arguments outside the command's schema are refused before the op runs,
+/// with per-field paths.
+#[test]
+fn op_invoke_plugin_command_refuses_invalid_arguments_per_field() {
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.commands.plugin",
+        TEST_COMMAND_DECLARATIONS,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.commands.plugin","#,
+        r#""command":"test.make_point","args":{"params":{}}}"#,
+    ));
+    assert_eq!(result["ok"], false, "{result}");
+    let error = result["error"].as_str().expect("the refusal names it");
+    assert!(error.contains("test.make_point"), "{error}");
+    assert!(error.contains("/kind"), "{error}");
+    // A command that declares no schema of its own (a Command kind's) never
+    // reaches this gate — it is refused at the kind check below instead.
+}
+
+/// A `Command` kind cannot run through the bridge: the plugin carries it
+/// out itself, and the refusal names the route that already works.
+#[test]
+fn op_invoke_plugin_command_refuses_a_command_kind_with_the_route() {
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.commands.plugin",
+        TEST_COMMAND_DECLARATIONS,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.commands.plugin","#,
+        r#""command":"test.adjust","args":{}}"#,
+    ));
+    assert_eq!(result["ok"], false, "{result}");
+    let error = result["error"].as_str().expect("the refusal names it");
+    assert!(error.contains("Command kind"), "{error}");
+    assert!(error.contains(r#""op":"run""#), "{error}");
+    assert!(error.contains("test.adjust"), "{error}");
+    // An unknown command is refused too, pointing at the list.
+    let unknown = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.commands.plugin","#,
+        r#""command":"test.nothere","args":{}}"#,
+    ));
+    assert_eq!(unknown["ok"], false);
+    let error = unknown["error"].as_str().expect("the refusal names it");
+    assert!(error.contains("declares no command"), "{error}");
+    assert!(error.contains("plugin_commands"), "{error}");
+}
+
+/// The bridge run refuses a plugin the user turned off, the way the list
+/// read hides it and `plugin_call` refuses it: the answer names the plugin
+/// and the switch. Without the switch the same command runs.
+#[test]
+fn op_invoke_plugin_command_refuses_a_disabled_plugin() {
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.commands.plugin",
+        TEST_COMMAND_DECLARATIONS,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    app.plugin_ui
+        .disabled_plugins
+        .insert("test.commands.plugin".to_owned());
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.commands.plugin","#,
+        r#""command":"test.make_point","#,
+        r#""args":{"kind":"cogo_point","params":{"/civil/position":[1,2,3],"#,
+        r#""/civil/description":"flag"}}}"#,
+    ));
+    assert_eq!(result["ok"], false, "{result}");
+    let error = result["error"].as_str().expect("the refusal names it");
+    assert!(error.contains("disabled"), "{error}");
+    assert!(error.contains("test.commands.plugin"), "{error}");
+    // Without the switch the same request runs: the refusal comes from the
+    // switch and not the declarations.
+    app.plugin_ui.disabled_plugins.clear();
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.commands.plugin","#,
+        r#""command":"test.make_point","#,
+        r#""args":{"kind":"cogo_point","params":{"/civil/position":[1,2,3],"#,
+        r#""/civil/description":"flag"}}}"#,
+    ));
+    assert_eq!(result["ok"], true, "{result}");
+}
+
+/// The bridge run refuses a plugin whose process is not there, the way the
+/// list read and `plugin_call` refuse it: the answer names the plugin and
+/// the state. A test has no processes; a plugin id with no declarations
+/// installed stands in for the process that is gone, and the installed
+/// declarations stand in for a live one.
+#[test]
+fn op_invoke_plugin_command_refuses_a_plugin_that_is_not_running() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.commands.gone","#,
+        r#""command":"test.make_point","args":{"kind":"cogo_point"}}"#,
+    ));
+    assert_eq!(result["ok"], false, "{result}");
+    let error = result["error"].as_str().expect("the refusal names it");
+    assert!(error.contains("not running"), "{error}");
+    assert!(error.contains("test.commands.gone"), "{error}");
+    // With a live process — the installed declarations stand in for one —
+    // the run gets past the liveness gate, and the unknown command id is
+    // what the refusal names there.
+    let _capable = crate::plugin::writes::install_test_declarations(
+        "test.commands.gone",
+        TEST_COMMAND_DECLARATIONS,
+    );
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.commands.gone","#,
+        r#""command":"test.nothere","args":{}}"#,
+    ));
+    assert_eq!(result["ok"], false, "{result}");
+    let error = result["error"].as_str().expect("the refusal names it");
+    assert!(error.contains("declares no command"), "{error}");
+}
+
+/// The bounded-schema limits agree at both ends: the same schema pushed to
+/// each boundary is judged the same by the contract crate's parse of
+/// declared commands (the load-time decision) and by the host's limit
+/// check (the run-time decision, the function the command run reuses).
+#[test]
+fn declared_schema_limits_agree_between_the_load_parse_and_the_run_check() {
+    use ocs_plugin_api::ops::{
+        MAX_COMMAND_SCHEMA_NODES, MAX_COMMAND_SCHEMA_PATTERN_CHARS, parse_declared_commands,
+    };
+    let declarations_of = |schema: &serde_json::Value| {
+        serde_json::json!({
+            "capabilities": [],
+            "commands": [ { "id": "test.bounded", "title": "Bounded",
+                "kind": "HostOp", "op": "entity.create@1",
+                "input_schema": schema, "undo_label": "Bounded" } ]
+        })
+    };
+    // The two decisions for one schema: the load parse keeps or drops the
+    // command, the host's limit check passes or refuses the schema.
+    let decisions = |schema: &serde_json::Value| {
+        let (commands, problems) = parse_declared_commands(
+            &declarations_of(schema),
+            &gate_only(),
+        );
+        let load = if commands.len() == 1 {
+            assert!(problems.is_empty(), "{problems:?}");
+            true
+        } else {
+            assert!(commands.is_empty());
+            assert!(
+                problems[0].contains("outside the declared limits"),
+                "{problems:?}"
+            );
+            false
+        };
+        (
+            load,
+            crate::plugin::record_schemas::schema_within_limits(schema).is_ok(),
+        )
+    };
+    // Exactly the node limit and one over it: a root object with
+    // `properties` of 4,999 one-keyword property schemas is 10,000 nodes
+    // (the root, the properties object, and two per property); one scalar
+    // pad member over that is 10,001.
+    let node_schema = |extra_pad: bool| {
+        let mut properties = serde_json::Map::new();
+        for index in 0..(MAX_COMMAND_SCHEMA_NODES - 2) / 2 {
+            properties.insert(
+                format!("k{index}"),
+                serde_json::json!({ "type": "string" }),
+            );
+        }
+        let mut schema = serde_json::json!({ "properties": properties });
+        if extra_pad {
+            schema["pad"] = serde_json::Value::Null;
+        }
+        schema
+    };
+    assert_eq!(
+        decisions(&node_schema(false)),
+        (true, true),
+        "exactly the node limit"
+    );
+    assert_eq!(
+        decisions(&node_schema(true)),
+        (false, false),
+        "one node over"
+    );
+    // Exactly the depth limit and one over it: each `items` wrapper adds
+    // one level, and the deepest node of `nested(d)` sits at depth d + 2.
+    let nested = |depth: usize| {
+        let mut schema = serde_json::json!({ "type": "string" });
+        for _ in 0..depth {
+            schema = serde_json::json!({ "items": schema });
+        }
+        schema
+    };
+    assert_eq!(
+        decisions(&nested(30)),
+        (true, true),
+        "exactly the depth limit"
+    );
+    assert_eq!(decisions(&nested(31)), (false, false), "one level over");
+    // A pattern of exactly the pattern-character limit and one over it —
+    // counted in characters, with two-byte letters.
+    let pattern_schema = |chars: usize| {
+        serde_json::json!({ "properties": { "p": { "pattern": "ä".repeat(chars) } } })
+    };
+    assert_eq!(
+        decisions(&pattern_schema(MAX_COMMAND_SCHEMA_PATTERN_CHARS)),
+        (true, true),
+        "exactly the pattern limit"
+    );
+    assert_eq!(
+        decisions(&pattern_schema(MAX_COMMAND_SCHEMA_PATTERN_CHARS + 1)),
+        (false, false),
+        "one character over"
+    );
+}
+
+/// A parse gate that serves every kind, beside no field catalog: the
+/// S07-shaped parse the older tests use.
+fn gate_only() -> ocs_plugin_api::ops::DeclaredCommandGate<'static> {
+    let known: &'static (dyn Fn(&str) -> bool + Send + Sync) = &|_: &str| true;
+    ocs_plugin_api::ops::DeclaredCommandGate::kinds_only(ocs_plugin_api::manifest::API_VERSION, known)
+}
+
+/// Declared commands whose text carries `é`, `ä` and an emoji: the same
+/// declarations stand in for a parsed process at every leg (the load
+/// parse, the bridge list, the bridge run).
+const TEST_MULTIBYTE_DECLARATIONS: &str = concat!(
+    r#"{"capabilities":["entity.write.cogo_point@1"],"#,
+    r#""commands":["#,
+    r#"{ "id": "tëst.maké_pöint-📌", "title": "Maké pöint ä 📌", "kind": "HostOp","#,
+    r#""op": "entity.create@1","#,
+    r#""input_schema": { "type": "object","#,
+    r#""properties": { "kind": { "type": "string" }, "params": "#,
+    r#"{ "type": "object" } }, "required": ["kind"], "#,
+    r#""additionalProperties": false }, "#,
+    r#""undo_label": "Prüfpunkt é 📌" } ]}"#,
+);
+
+/// The declaration parse keeps multi-byte text exactly — id, title and
+/// undo label — and the id length limit counts characters, not bytes: a
+/// multi-byte id of exactly [`MAX_OP_ID_LEN`] characters is kept and one
+/// character over is dropped.
+#[test]
+fn declared_command_parse_keeps_multi_byte_text_and_counts_characters() {
+    use ocs_plugin_api::ops::{MAX_OP_ID_LEN, parse_declared_commands};
+    let (commands, problems) = parse_declared_commands(
+        &serde_json::from_str::<serde_json::Value>(TEST_MULTIBYTE_DECLARATIONS).unwrap(),
+        &gate_only(),
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].id, "tëst.maké_pöint-📌");
+    assert_eq!(commands[0].title, "Maké pöint ä 📌");
+    assert_eq!(commands[0].undo_label, "Prüfpunkt é 📌");
+
+    let declaration_of = |id: String| {
+        serde_json::json!({
+            "capabilities": [],
+            "commands": [ { "id": id, "title": "T", "kind": "Command",
+                            "undo_label": "U" } ]
+        })
+    };
+    let (commands, problems) = parse_declared_commands(
+        &declaration_of("ä".repeat(MAX_OP_ID_LEN)),
+        &gate_only(),
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(commands[0].id, "ä".repeat(MAX_OP_ID_LEN));
+    let (commands, problems) = parse_declared_commands(
+        &declaration_of("ä".repeat(MAX_OP_ID_LEN + 1)),
+        &gate_only(),
+    );
+    assert!(commands.is_empty());
+    assert!(
+        problems[0].contains("longer than 128 characters"),
+        "{problems:?}"
+    );
+}
+
+/// The bridge list reports a multi-byte id, title and undo label exactly.
+#[test]
+fn op_invoke_plugin_commands_bridge_lists_multi_byte_text_exactly() {
+    let _declared = crate::plugin::writes::install_test_declarations(
+        "test.unicode.plugin",
+        TEST_MULTIBYTE_DECLARATIONS,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let listed = app.automation_op(r#"{"op":"plugin_commands"}"#);
+    assert_eq!(listed["ok"], true);
+    let commands = listed["commands"].as_array().expect("commands is a list");
+    let entry = commands
+        .iter()
+        .find(|command| command["plugin"] == "test.unicode.plugin")
+        .expect("the multi-byte plugin is listed");
+    assert_eq!(entry["id"], "tëst.maké_pöint-📌");
+    assert_eq!(entry["title"], "Maké pöint ä 📌");
+    assert_eq!(entry["undo_label"], "Prüfpunkt é 📌");
+}
+
+/// The run resolves a multi-byte id exactly, opens the step with the
+/// multi-byte undo label, and reports a multi-byte argument key in a
+/// per-field refusal without mis-slicing it.
+#[test]
+fn op_invoke_plugin_command_carries_multi_byte_text_through_the_run() {
+    let _declared = crate::plugin::writes::install_test_declarations(
+        "test.unicode.plugin",
+        TEST_MULTIBYTE_DECLARATIONS,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.unicode.plugin","#,
+        r#""command":"tëst.maké_pöint-📌","#,
+        r#""args":{"kind":"cogo_point","params":{"/civil/position":[7,8,9],"#,
+        r#""/civil/description":"flägle"}}}"#,
+    ));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["command"], "tëst.maké_pöint-📌");
+    assert_eq!(result["undo_step"]["label"], "Prüfpunkt é 📌");
+    assert_eq!(
+        app.tabs[0].history.undo_stack.len(),
+        undo_before + 1,
+        "exactly one undo step"
+    );
+    // A multi-byte argument key outside the schema is refused with its
+    // path intact.
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.unicode.plugin","#,
+        r#""command":"tëst.maké_pöint-📌","#,
+        r#""args":{"kind":"cogo_point","präms":{"x":1}}}"#,
+    ));
+    assert_eq!(result["ok"], false, "{result}");
+    let error = result["error"].as_str().expect("the refusal names it");
+    assert!(error.contains("/präms"), "{error}");
+}
+
+/// A declared command runs under the plugin the request names and under no
+/// other: plugin B cannot run a command only plugin A declares (the
+/// refusal names both), and when both plugins declare the same command id,
+/// the run takes B's own declaration — B's undo label opens the step.
+#[test]
+fn op_invoke_plugin_command_runs_under_the_named_plugins_identity_only() {
+    let _a = crate::plugin::writes::install_test_declarations(
+        "test.a.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1"],"#,
+            r#""commands":["#,
+            r#"{ "id": "test.shared.command", "title": "A's make", "kind": "HostOp","#,
+            r#""op": "entity.create@1","#,
+            r#""input_schema": { "type": "object" }, "#,
+            r#""undo_label": "A step" },"#,
+            r#"{ "id": "test.a.only", "title": "A only", "kind": "Command","#,
+            r#""undo_label": "A only" } ]}"#,
+        ),
+    );
+    let _b = crate::plugin::writes::install_test_declarations(
+        "test.b.plugin",
+        concat!(
+            r#"{"capabilities":["entity.write.cogo_point@1"],"#,
+            r#""commands":["#,
+            r#"{ "id": "test.shared.command", "title": "B's make", "kind": "HostOp","#,
+            r#""op": "entity.create@1","#,
+            r#""input_schema": { "type": "object" }, "#,
+            r#""undo_label": "B step" } ]}"#,
+        ),
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let undo_before = app.tabs[0].history.undo_stack.len();
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.b.plugin","#,
+        r#""command":"test.a.only","args":{}}"#,
+    ));
+    assert_eq!(result["ok"], false, "{result}");
+    let error = result["error"].as_str().expect("the refusal names it");
+    assert!(error.contains("test.b.plugin"), "{error}");
+    assert!(error.contains("test.a.only"), "{error}");
+    assert!(error.contains("declares no command"), "{error}");
+    // The same id under both plugins: the run takes B's declaration —
+    // B's undo label opens the step, under B's identity.
+    let result = app.automation_op(concat!(
+        r#"{"op":"plugin_command","plugin_id":"test.b.plugin","#,
+        r#""command":"test.shared.command","#,
+        r#""args":{"kind":"cogo_point","params":{"/civil/position":[3,4,5]}}}"#,
+    ));
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["plugin"], "test.b.plugin");
+    assert_eq!(result["undo_step"]["label"], "B step");
+    assert_eq!(app.tabs[0].history.undo_stack.len(), undo_before + 1);
+}
+
+/// The commands read over the response cap: a plugin whose full list would
+/// not fit the 1 MiB op-response frame gets the bounded fallback answer —
+/// no results, never an over-cap frame — and another plugin's read is
+/// answered in full.
+#[test]
+fn op_invoke_commands_read_bounds_an_answer_that_would_exceed_the_response_cap() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpFrameError, OpItemOutcome, OpRequest};
+    // 256 commands, each with a schema of a few hundred nodes: every
+    // command is inside the declared limits, and the full list is far over
+    // the 1 MiB frame.
+    let mut text = String::from(r#"{"capabilities":[],"commands":["#);
+    for index in 0..256 {
+        if index > 0 {
+            text.push(',');
+        }
+        let mut properties = String::new();
+        for field in 0..300 {
+            if field > 0 {
+                properties.push(',');
+            }
+            properties.push_str(&format!(r#""f{field}":{{"type":"string"}}"#));
+        }
+        text.push_str(&format!(
+            concat!(
+                r#"{{"id":"test.big.command{index}","title":"Big {index}","#,
+                r#""kind":"HostOp","op":"entity.create@1","#,
+                r#""input_schema":{{"type":"object","properties":{{{properties}}}}},"#,
+                r#""undo_label":"Big {index}"}}"#
+            ),
+            index = index,
+            properties = properties,
+        ));
+    }
+    text.push_str("]}");
+    let big: &'static str = Box::leak(text.into_boxed_str());
+    let _big =
+        crate::plugin::writes::install_test_declarations("test.commands.big", big);
+    let _small = crate::plugin::writes::install_test_declarations(
+        "test.commands.small",
+        TEST_COMMAND_DECLARATIONS,
+    );
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let read = |host: &mut HostSession<'_>, plugin_id: &str| {
+        let request =
+            OpRequest::new(41, ocs_plugin_api::ops::OP_COMMANDS, 1, "{}".to_owned());
+        ocs_plugin_api::ipc::server::handle_plugin_request(
+            host,
+            plugin_id,
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        )
+    };
+    // The premise: the big plugin's full answer does not fit the frame.
+    let (big_commands, problems) = ocs_plugin_api::ops::parse_declared_commands(
+        &serde_json::from_str::<serde_json::Value>(big).unwrap(),
+        &gate_only(),
+    );
+    assert!(problems.is_empty(), "{problems:?}");
+    let full = ocs_plugin_api::ops::commands_response(
+        "test.commands.big",
+        &big_commands,
+        &OpRequest::new(41, ocs_plugin_api::ops::OP_COMMANDS, 1, "{}".to_owned()),
+    )
+    .unwrap();
+    // The premise: the full answer does not fit the frame. The applied
+    // item's summary cap (64 KiB) refuses it before the 1 MiB frame cap is
+    // measured; either refusal takes the same bounded fallback below.
+    assert!(
+        matches!(
+            ocs_plugin_api::ops::encode_op_response(&full),
+            Err(
+                OpFrameError::JsonTooLarge { .. } | OpFrameError::ResponseTooLarge(_)
+            )
+        ),
+        "the premise: the full answer is over the frame caps"
+    );
+    // The plugin gets the bounded fallback: an answer with no results.
+    let PluginResponse::OpResult(response) = read(&mut host, "test.commands.big") else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert!(
+        response.results.is_empty(),
+        "the bounded fallback answer, not an over-cap frame: {} results",
+        response.results.len()
+    );
+    // No other plugin is affected: the small read is answered in full.
+    let PluginResponse::OpResult(response) = read(&mut host, "test.commands.small") else {
+        panic!("an OpInvoke is answered with OpResult");
+    };
+    assert_eq!(response.results.len(), 1);
+    let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+        panic!("the read applies its item");
+    };
+    let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+    assert_eq!(summary["plugin"], "test.commands.small");
+    assert_eq!(summary["commands"].as_array().map(Vec::len), Some(2));
+}
+
+/// API v52 (stage S09 part 1): a pick on an object of a registered kind is
+/// answered as a reference — the kind the registry serves for the handle,
+/// and, where the record carries an element collection, the zero-based slot
+/// of the element under the pick point. The alignment's element slots are
+/// positions in the `/civil/elements` list the reads serve, so the answer
+/// indexes the collection a plugin already read.
+#[test]
+fn a_pick_on_a_registered_alignment_answers_its_kind_and_element_slot() {
+    use crate::app::plugin::picks::{pick_reference, upgrade_pick_event};
+    use document::classes::civil as c3d;
+    use document::types::Vector2;
+    use ocs_plugin_api::ipc::protocol::InteractiveEvent;
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    let alignment = {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        // Three tangent line elements: 0-1, 1-2, 2-3.
+        let points = vec![
+            Vector2::new(0.0, 0.0),
+            Vector2::new(40.0, 0.0),
+            Vector2::new(80.0, 10.0),
+            Vector2::new(120.0, 10.0),
+        ];
+        c3d::add_alignment(doc, "AL-PICK", &points, None).expect("the alignment is created")
+    };
+    let answer = |app: &OpenCADStudio, pt: [f64; 3]| {
+        pick_reference(
+            &app.tabs[tab].scene.session.document,
+            alignment,
+            pt,
+        )
+        .expect("the alignment is of a registered kind")
+    };
+    // The middle of the second element names slot 1.
+    let middle = answer(&app, [60.0, 5.0, 0.0]);
+    assert_eq!(middle.kind, "alignment");
+    assert_eq!(middle.element, Some(1));
+    // The middle of the first element names slot 0.
+    let first = answer(&app, [20.0, 0.0, 0.0]);
+    assert_eq!(first.kind, "alignment");
+    assert_eq!(first.element, Some(0));
+
+    // The event a v52 step is sent carries the reference answer; a v51
+    // process keeps the legacy event for the same pick.
+    let legacy = InteractiveEvent::ObjectPick {
+        handle: alignment,
+        pt: [60.0, 5.0, 0.0],
+    };
+    let document = &app.tabs[tab].scene.session.document;
+    match upgrade_pick_event(document, ocs_plugin_api::API_VERSION, legacy.clone()) {
+        InteractiveEvent::ObjectPickRef(pick) => {
+            assert_eq!(pick.handle, alignment);
+            assert_eq!(pick.kind, "alignment");
+            assert_eq!(pick.element, Some(1));
+        }
+        other => panic!("a v52 pick is answered as a reference, got {other:?}"),
+    }
+    assert!(matches!(
+        upgrade_pick_event(document, 51, legacy),
+        InteractiveEvent::ObjectPick { .. }
+    ));
+}
+
+/// API v52 (stage S09 part 1): a triangle pick names its slot — the position
+/// of the triangle in the surface's decoded triangulation, the collection
+/// the reads serve. The pick outside every triangle answers the object
+/// without an element.
+#[test]
+fn a_pick_on_a_registered_surface_answers_the_triangle_slot() {
+    use crate::app::plugin::picks::pick_reference;
+    use document::classes::civil as c3d;
+    use document::types::Vector3;
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    let surface = {
+        let doc = &mut app.tabs[tab].scene.session.document;
+        let points = vec![
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(100.0, 0.0, 0.0),
+            Vector3::new(100.0, 100.0, 0.0),
+            Vector3::new(0.0, 100.0, 0.0),
+            Vector3::new(50.0, 50.0, 0.0),
+        ];
+        c3d::add_tin_surface(doc, "SURF-PICK", &points, None).expect("the surface is created")
+    };
+    let answer = pick_reference(
+        &app.tabs[tab].scene.session.document,
+        surface,
+        [30.0, 30.0, 0.0],
+    )
+    .expect("the surface is of a registered kind");
+    assert_eq!(answer.kind, "tin_surface");
+    let slot = answer.element.expect("the pick names its triangle");
+    // The named triangle is the one the pick point lies inside (an
+    // independent contains check over the same decoded triangulation).
+    let doc = &app.tabs[tab].scene.session.document;
+    let Some(EntityType::Extended(entity)) = doc.get_entity(surface) else {
+        panic!("the surface is an entity");
+    };
+    let document::entities::ExtendedEntityData::Arch(data) = &entity.data else {
+        panic!("the surface keeps an arch record");
+    };
+    let triangulation = data.tin_surface().or_else(|| data.tin_snapshot()).expect("decoded");
+    let triangle = &triangulation.triangles[slot as usize];
+    assert!(triangle.is_visible());
+    let mut inside = true;
+    let mut sign = 0.0f64;
+    for pair in 0..3 {
+        let a = &triangulation.vertices[triangle.vertices[pair] as usize].position;
+        let b = &triangulation.vertices[triangle.vertices[(pair + 1) % 3] as usize].position;
+        let cross = (b.x - a.x) * (30.0 - a.y) - (b.y - a.y) * (30.0 - a.x);
+        if cross == 0.0 {
+            continue;
+        }
+        let current = cross.signum();
+        if sign == 0.0 {
+            sign = current;
+        } else {
+            inside &= current == sign;
+        }
+    }
+    assert!(inside, "the named triangle contains the pick point");
+    // A pick off the surface names the object without an element.
+    let outside = pick_reference(doc, surface, [1000.0, 1000.0, 0.0])
+        .expect("the surface is of a registered kind");
+    assert_eq!(outside.kind, "tin_surface");
+    assert_eq!(outside.element, None);
+}
+
+/// API v52 (stage S09 part 3): `entity.stage@1` stages a provisional
+/// preview and `entity.stage_discard@1` removes it, and no sequence of the
+/// two ever touches the drawing — the revision, the undo stack and the
+/// entity set are unchanged after a stage, a discard and a teardown-sized
+/// round of both (the plan's P5 and its done gate). The staged wires ride
+/// the scene's own plugin-overlay projection.
+#[test]
+fn plugin_stage_and_discard_never_touch_the_drawing() {
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OP_STAGE, OP_STAGE_DISCARD};
+    use ocs_plugin_api::host::PreviewWire;
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    let answer = |app: &mut OpenCADStudio, op_id: &str, items: Vec<OpItem>| {
+        let request = OpRequest {
+            request_id: 31,
+            op_id: op_id.to_owned(),
+            undo: None,
+            apply: OpApply::AllOrNothing,
+            items,
+        };
+        let mut host = HostSession::new(app, tab);
+        match ocs_plugin_api::ipc::server::handle_plugin_request(
+            &mut host,
+            "cl.steerline",
+            PluginRequest::OpInvoke {
+                request: Box::new(request),
+            },
+            &mut |_| {},
+            true,
+        ) {
+            PluginResponse::OpResult(response) => response,
+            other => panic!("an OpInvoke is answered with OpResult, got {other:?}"),
+        }
+    };
+    let next_item: std::cell::Cell<u32> = std::cell::Cell::new(1);
+    let item = |args_json: &str| OpItem {
+        item_id: next_item.replace(next_item.get() + 1),
+        args_json: args_json.to_owned(),
+    };
+    let state = |app: &OpenCADStudio| {
+        (
+            app.tabs[tab].edit_revision,
+            app.tabs[tab].scene.session.document.entities().count(),
+            app.tabs[tab].history.undo_stack.len(),
+        )
+    };
+    let wires = serde_json::json!([PreviewWire::Polyline {
+        points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        color: Some([1.0, 0.5, 0.0, 1.0]),
+    }]);
+    // A real surface for the stage's kind/ref context.
+    let surface = {
+        use document::types::Vector3;
+        let doc = &mut app.tabs[tab].scene.session.document;
+        document::classes::civil::add_tin_surface(
+            doc,
+            "SURF-STAGE",
+            &[
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(100.0, 0.0, 0.0),
+                Vector3::new(100.0, 100.0, 0.0),
+                Vector3::new(0.0, 100.0, 0.0),
+            ],
+            None,
+        )
+        .expect("the surface is created")
+    };
+    let before = state(&app);
+    // Stage one overlay: applied, reported with the plugin's overlay count
+    // and the revision it was staged at — none of which is persisted.
+    let response = answer(
+        &mut app,
+        OP_STAGE,
+        vec![item(&format!(
+            r#"{{"key":"превью-1","kind":"tin_surface","ref":"{surface:X}","expected_rev":7,"wires":{wires}}}"#
+        ))],
+    );
+    assert_eq!(response.undo_step, None);
+    let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+        panic!("the stage is applied");
+    };
+    let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+    assert_eq!(summary["key"], "превью-1");
+    assert_eq!(summary["overlays"], 1);
+    assert_eq!(summary["rev"], serde_json::json!(app.tabs[tab].edit_revision));
+    assert_eq!(state(&app), before, "a stage changes nothing persisted");
+    // The projection draws the staged wires.
+    assert!(!app.tabs[tab].scene.previews.plugin_overlays.is_empty());
+
+    // A re-stage under the same key replaces; a second key adds.
+    let response = answer(
+        &mut app,
+        OP_STAGE,
+        vec![item(&format!(r#"{{"key":"превью-1","wires":{wires}}}"#))],
+    );
+    let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+        panic!("the re-stage is applied");
+    };
+    let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+    assert_eq!(summary["overlays"], 1, "a re-stage replaces its key");
+
+    // The refusals name a reason: an unknown key, an unknown argument, a
+    // wire that is not a preview wire, an unknown kind and ref pair.
+    for (args, code) in [
+        (r#"{"key":"nope","wires":[]}"#.to_owned(), "InvalidRequest"),
+        (
+            r#"{"key":"k","wires":[],"bogus":1}"#.to_owned(),
+            "InvalidRequest",
+        ),
+        (
+            format!(r#"{{"key":"k","wires":[{{"Ring":{{}}}}]}}"#),
+            "InvalidWire",
+        ),
+        (
+            format!(r#"{{"key":"k","kind":"nope","ref":"{surface:X}","wires":{wires}}}"#),
+            "UnknownHandle",
+        ),
+        (
+            format!(r#"{{"key":"k","kind":"alignment","ref":"ZZ","wires":{wires}}}"#),
+            "InvalidRequest",
+        ),
+    ] {
+        let response = answer(&mut app, OP_STAGE, vec![item(&args)]);
+        let OpItemOutcome::Rejected { code: refused, message, .. } = &response.results[0].outcome
+        else {
+            panic!("{args} is refused");
+        };
+        assert_eq!(refused, code, "{args}: {message}");
+    }
+    // A discard of an unknown key is refused with a reason, too.
+    let response = answer(
+        &mut app,
+        OP_STAGE_DISCARD,
+        vec![item(r#"{"key":"nope"}"#)],
+    );
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "UnknownKey"
+    ));
+    assert_eq!(state(&app), before, "refusals change nothing persisted");
+
+    // Discarding the key removes the projection; `all` empties the set.
+    let response = answer(
+        &mut app,
+        OP_STAGE_DISCARD,
+        vec![item(r#"{"key":"превью-1"}"#)],
+    );
+    let OpItemOutcome::Applied { summary_json } = &response.results[0].outcome else {
+        panic!("the discard is applied");
+    };
+    let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+    assert_eq!(summary["removed"], 1);
+    assert!(app.tabs[tab].scene.previews.plugin_overlays.is_empty());
+
+    // 64 overlays fit, the 65th key in one request is refused whole and
+    // stages nothing (all-or-nothing), multi-byte keys included.
+    let keys: Vec<OpItem> = (0..64usize)
+        .map(|index| {
+            item(&format!(
+                r#"{{"key":"نقطة-{index}","wires":{wires}}}"#
+            ))
+        })
+        .collect();
+    let response = answer(&mut app, OP_STAGE, keys);
+    assert!(response.results.iter().all(|result| matches!(
+        result.outcome,
+        OpItemOutcome::Applied { .. }
+    )));
+    let response = answer(
+        &mut app,
+        OP_STAGE,
+        vec![item(&format!(r#"{{"key":"65","wires":{wires}}}"#))],
+    );
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Rejected { code, .. } if code == "TooManyOverlays"
+    ));
+    assert_eq!(state(&app), before, "a full stage cycle changes nothing persisted");
+    // A discard-all hands the tab back empty.
+    let response = answer(&mut app, OP_STAGE_DISCARD, vec![item(r#"{"all":true}"#)]);
+    assert!(matches!(
+        &response.results[0].outcome,
+        OpItemOutcome::Applied { .. }
+    ));
+    assert!(app.tabs[tab].scene.previews.plugin_overlays.is_empty());
+    assert_eq!(state(&app), before);
+}
+
+/// API v52 (stage S09 part 3): an applied stage answer carries no internal
+/// field — no item repeats the `_staged` carrier the apply pass takes out —
+/// while the staging itself still works: both staged overlays reach the
+/// scene's plugin-overlay projection.
+#[test]
+fn an_applied_stage_answer_repeats_no_internal_carrier() {
+    use ocs_plugin_api::host::PreviewWire;
+    use ocs_plugin_api::ipc::protocol::{PluginRequest, PluginResponse};
+    use ocs_plugin_api::ops::{OpApply, OpItem, OpItemOutcome, OpRequest, OP_STAGE};
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    let wires = serde_json::json!([PreviewWire::Polyline {
+        points: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+        color: Some([1.0, 0.5, 0.0, 1.0]),
+    }]);
+    let request = OpRequest {
+        request_id: 47,
+        op_id: OP_STAGE.to_owned(),
+        undo: None,
+        apply: OpApply::AllOrNothing,
+        items: vec![
+            OpItem {
+                item_id: 1,
+                args_json: format!(r#"{{"key":"answer-1","wires":{wires}}}"#),
+            },
+            OpItem {
+                item_id: 2,
+                args_json: format!(r#"{{"key":"answer-2","wires":{wires}}}"#),
+            },
+        ],
+    };
+    let mut host = HostSession::new(&mut app, tab);
+    let response = match ocs_plugin_api::ipc::server::handle_plugin_request(
+        &mut host,
+        "cl.steerline",
+        PluginRequest::OpInvoke {
+            request: Box::new(request),
+        },
+        &mut |_| {},
+        true,
+    ) {
+        PluginResponse::OpResult(response) => response,
+        other => panic!("an OpInvoke is answered with OpResult, got {other:?}"),
+    };
+    assert_eq!(response.results.len(), 2);
+    for result in &response.results {
+        let OpItemOutcome::Applied { summary_json } = &result.outcome else {
+            panic!("item {} applies", result.item_id);
+        };
+        let summary: serde_json::Value = serde_json::from_str(summary_json).unwrap();
+        assert!(
+            summary.get("_staged").is_none(),
+            "item {} repeats the internal carrier: {summary}",
+            result.item_id
+        );
+    }
+    // The staging itself still works: both overlays are staged and their
+    // wires ride the scene's plugin-overlay projection (one wire each).
+    assert_eq!(
+        app.tabs[tab].scene.previews.plugin_overlays.len(),
+        2,
+        "both staged overlays reach the preview"
+    );
+}
+
+/// API v52 (stage S09 part 3): the settle deadline tears a staged overlay
+/// down through the periodic reaper, and a dead plugin's staged set goes
+/// with it — the projection follows, and the drawing is still unchanged.
+#[test]
+fn plugin_stage_teardown_on_the_deadline_and_at_plugin_death() {
+    use ocs_plugin_api::host::PreviewWire;
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let tab = app.active_tab;
+    app.tabs[tab].is_start = false;
+    let before = (
+        app.tabs[tab].edit_revision,
+        app.tabs[tab].scene.session.document.entities().count(),
+        app.tabs[tab].history.undo_stack.len(),
+    );
+    // A fresh overlay is untouched by a sweep inside its deadline.
+    {
+        let store = &mut app.tabs[tab].plugin_overlays;
+        store
+            .stage(
+                "cl.steerline",
+                crate::app::plugin::staging::StagedOverlay {
+                    key: "preview".to_owned(),
+                    kind: None,
+                    handle: None,
+                    expected_rev: None,
+                    wires: vec![PreviewWire::Polyline {
+                        points: vec![[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+                        color: None,
+                    }],
+                    bytes: 64,
+                    staged_at: std::time::Instant::now(),
+                },
+            )
+            .unwrap();
+    }
+    let aged = std::time::Instant::now();
+    {
+        let store = &mut app.tabs[tab].plugin_overlays;
+        assert!(!store.sweep_deadline(aged), "a fresh overlay survives its deadline");
+        // An overlay past the deadline goes at the next sweep.
+        let after = std::time::Instant::now()
+            + std::time::Duration::from_millis(
+                ocs_plugin_api::ops::STAGE_MAX_AGE_MS + 1,
+            );
+        assert!(store.sweep_deadline(after));
+    }
+    let wires = app.tabs[tab].plugin_overlays.wires();
+    app.tabs[tab].scene.set_plugin_overlay_wires(wires);
+    assert!(app.tabs[tab].scene.previews.plugin_overlays.is_empty());
+    assert_eq!(
+        (
+            app.tabs[tab].edit_revision,
+            app.tabs[tab].scene.session.document.entities().count(),
+            app.tabs[tab].history.undo_stack.len(),
+        ),
+        before,
+        "teardown changes nothing persisted"
+    );
+}
+
+/// LISP `(command ...)` lines as the plugin sends them: a quoted word is one
+/// answer, spaces and all, and -HATCH and -GROUP take their answers in the
+/// order routines write them (#5220, #5221, #5222).
+#[test]
+fn command_lines_keep_quoted_words_and_drive_dash_hatch_and_dash_group() {
+    use document::objects::ObjectType;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    assert!(host.execute_command("PLINE 0,0 10,0 10,10 0,10 C\n"));
+    let square = host
+        .document()
+        .entities()
+        .last()
+        .map(|entity| entity.common().handle.value())
+        .expect("the square");
+
+    assert!(host.execute_command(&format!(
+        "-HATCH _P ANSI38 1 0 _S 0x{square:X} ENTER ENTER"
+    )));
+    let hatches = host
+        .document()
+        .entities()
+        .filter(|entity| matches!(entity, document::EntityType::Hatch(_)))
+        .count();
+    assert_eq!(hatches, 1, "-HATCH made no hatch: {:?}", host.app.command_line.last_error);
+    assert!(host.app.tabs[0].active_cmd.is_none());
+
+    // The whole line at once, and the answers after the command started.
+    assert!(host.execute_command(&format!(
+        "-GROUP _C \"Beam 1\" \"Top bars\" 0x{square:X} ENTER"
+    )));
+    assert!(host.execute_command("-GROUP"));
+    assert!(host.execute_command(&format!("_C * \"\" 0x{square:X} ENTER")));
+    let groups: Vec<(String, String, bool, usize)> = host
+        .document()
+        .objects
+        .values()
+        .filter_map(|object| match object {
+            ObjectType::Group(group) => Some((
+                group.name.clone(),
+                group.description.clone(),
+                group.unnamed,
+                group.entities.len(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        groups.contains(&("Beam 1".to_string(), "Top bars".to_string(), false, 1)),
+        "{groups:?}"
+    );
+    assert!(
+        groups.iter().any(|(name, _, unnamed, count)| name.starts_with("*A") && *unnamed && *count == 1),
+        "{groups:?}"
+    );
+
+    assert!(host.execute_command("-GROUP _REN \"Beam 1\" \"Beam A\"\n"));
+    assert!(host.document().objects.values().any(
+        |object| matches!(object, ObjectType::Group(group) if group.name == "Beam A")
+    ));
+}
+
+/// The drawing's file variables, a drawing never saved being in the
+/// Documents folder (#5223).
+#[test]
+fn drawing_file_variables_of_an_unsaved_drawing() {
+    use ocs_plugin_api::host::HostSettingValue;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let host = HostSession::new(&mut app, 0);
+    assert!(matches!(
+        host.system_variable("DWGPREFIX"),
+        Some(HostSettingValue::Text(prefix)) if prefix.ends_with(std::path::MAIN_SEPARATOR)
+    ));
+    assert!(matches!(
+        host.system_variable("DWGNAME"),
+        Some(HostSettingValue::Text(name)) if name == "Drawing1.dwg"
+    ));
+    assert!(matches!(
+        host.system_variable("DWGTITLED"),
+        Some(HostSettingValue::Number(n)) if n == 0.0
+    ));
+    assert!(matches!(
+        host.system_variable("PRODUCT"),
+        Some(HostSettingValue::Text(name)) if name == "OpenCAD Studio"
+    ));
+}

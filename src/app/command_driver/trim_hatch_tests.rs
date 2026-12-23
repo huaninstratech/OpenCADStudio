@@ -9,6 +9,7 @@ use document::tables::layer::Layer;
 use document::types::{Color, Transparency, Vector2, Vector3};
 use document::{EntityType, Handle};
 use serde_json::{json, Value};
+use crate::command::result::DocumentEdit;
 
 const FILL_LAYER: &str = "TRIM_HATCH_FILL";
 const BOUNDARY_LAYER: &str = "TRIM_HATCH_BOUNDARY";
@@ -22,7 +23,7 @@ struct Fixture {
 }
 
 fn hatch(app: &OpenCADStudio, handle: Handle) -> &Hatch {
-    match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+    match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
         Some(EntityType::Hatch(hatch)) => hatch,
         other => panic!("expected HATCH at its original handle {handle:?}, got {other:?}"),
     }
@@ -35,7 +36,7 @@ fn add_protected(
 ) -> Handle {
     let scene = &mut app.tabs[app.active_tab].scene;
     let handle = scene.add_entity(entity);
-    protected.push(scene.document.get_entity(handle).unwrap().clone());
+    protected.push(scene.session.document.get_entity(handle).unwrap().clone());
     handle
 }
 
@@ -50,7 +51,7 @@ fn fixture() -> (OpenCADStudio, Fixture) {
     assert_eq!(app.automation_op(r#"{"op":"new"}"#)["ok"], true);
     let scene = &mut app.tabs[app.active_tab].scene;
     for layer in [FILL_LAYER, BOUNDARY_LAYER] {
-        scene.document.layers.add_or_replace(Layer::new(layer));
+        scene.session.document.layers.add_or_replace(Layer::new(layer));
     }
 
     let mut outline = LwPolyline::new();
@@ -120,7 +121,7 @@ fn fixture() -> (OpenCADStudio, Fixture) {
 fn all_entities(app: &OpenCADStudio) -> Vec<EntityType> {
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .entities()
         .cloned()
         .collect()
@@ -154,18 +155,18 @@ fn assert_region(app: &OpenCADStudio, fixture: &Fixture, min_x: f64, max_x: f64)
     let scene = &app.tabs[app.active_tab].scene;
     for entity in &fixture.protected {
         assert_eq!(
-            scene.document.get_entity(entity.common().handle),
+            scene.session.document.get_entity(entity.common().handle),
             Some(entity),
             "TRIM must not edit/replace the outline or cutting lines"
         );
     }
     assert_eq!(
-        scene.document.entities().count(),
+        scene.session.document.entities().count(),
         fixture.protected.len() + 1
     );
     let fill = hatch(app, fixture.hatch);
     let members = &scene
-        .document
+        .session.document
         .block_records
         .get("*Model_Space")
         .unwrap()
@@ -175,7 +176,7 @@ fn assert_region(app: &OpenCADStudio, fixture: &Fixture, min_x: f64, max_x: f64)
         fixture.protected.len() + 1,
         "flat storage can hide duplicate owning-block membership"
     );
-    for entity in scene.document.entities() {
+    for entity in scene.session.document.entities() {
         assert_eq!(
             members
                 .iter()
@@ -227,7 +228,7 @@ fn request(app: &mut OpenCADStudio, id: &str, mut req: Value) -> Value {
 fn install_trim(app: &mut OpenCADStudio, command: TrimCommand) {
     assert!(command.needs_entity_pick());
     assert!(
-        command.entity_pick_includes_fills(),
+        command.entity_pick_options().is_some_and(|c| c.entity_pick_includes_fills()),
         "HATCH interior picks must not require hitting a pattern stroke"
     );
     app.tabs[app.active_tab].active_cmd = Some(Box::new(command));
@@ -239,7 +240,7 @@ fn apply_trim_pick(app: &mut OpenCADStudio, fixture: &Fixture, x: f64) {
         .as_mut()
         .unwrap()
         .on_entity_pick(fixture.hatch, glam::DVec3::new(x, 5.0, 0.0));
-    let CmdResult::ReplaceEntity(handle, entities) = &result else {
+    let CmdResult::Edit(DocumentEdit::ReplaceEntity(handle, entities)) = &result else {
         panic!("an interior HATCH trim must use the ReplaceEntity contract");
     };
     assert_eq!(*handle, fixture.hatch);
@@ -269,7 +270,7 @@ fn trim_hatch_quick_interior_pick_preserves_metadata_and_undo_redo() {
         "waiting_input"
     );
     let command = app.tabs[app.active_tab].active_cmd.as_ref().unwrap();
-    assert!(command.entity_pick_includes_fills());
+    assert!(command.entity_pick_options().is_some_and(|c| c.entity_pick_includes_fills()));
     assert!(!command.options().iter().any(|option| option.keyword == "E"));
     assert_eq!(
         request(
@@ -297,7 +298,7 @@ fn trim_hatch_quick_interior_pick_preserves_metadata_and_undo_redo() {
 }
 
 fn assert_saved_hatch_once(app: &OpenCADStudio, fixture: &Fixture) {
-    let doc = &app.tabs[app.active_tab].scene.document;
+    let doc = &app.tabs[app.active_tab].scene.session.document;
     let bytes = crate::io::save_to_bytes(doc, "dxf", doc.version).unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     let lines: Vec<_> = text.lines().collect();

@@ -2,10 +2,13 @@ name: Tests
 
 # Runs the workspace tests on every push to main and on every pull request,
 # on Linux and Windows; macOS runs on pushes to main only, since its 7 GB
-# runner swaps through the main crate's test build (#3059). A separate lint job reports rustfmt and clippy
-# results without blocking merges until the existing tree has been cleaned up,
-# and a health job reports what each pull request does to the code-health
-# measures (docs/architecture/HEALTH.md) the same way.
+# runner swaps through the main crate's test build (#3059). A separate lint job
+# reports rustfmt and clippy results without blocking merges, a health job
+# reports code-health deltas, the architecture job blocks new upward layer
+# dependencies (docs/architecture/RULES.md), an audit job reports advisories,
+# licences and dependency sources (informational: a new advisory upstream must
+# not turn every pull request red) and a scripts job runs the release and site
+# check scripts.
 
 on:
   push:
@@ -63,12 +66,11 @@ jobs:
         run: sysctl hw.memsize vm.swapusage
 
   lint:
-    name: lint (informational)
+    name: lint
     runs-on: ubuntu-22.04
-    # Non-blocking until the existing tree is cleaned up. The tree currently has
-    # thousands of rustfmt diffs and several clippy warnings and errors, so
-    # these checks report in the log without failing the job: a job-level
-    # continue-on-error still shows a red check on every pull request.
+    # Non-blocking: the tree is not rustfmt-clean and a touched file carries
+    # its old diffs, so a blocking check would fail pull requests for lines
+    # they never changed. The checks report in the log and the summary.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -115,6 +117,69 @@ jobs:
           cargo fmt --all -- --check -l > "$RUNNER_TEMP/fmt.txt" || true
           git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed.txt"
           python3 scripts/health.py lint "$RUNNER_TEMP/clippy.json" "$RUNNER_TEMP/fmt.txt" "$RUNNER_TEMP/changed.txt" --markdown >> "$GITHUB_STEP_SUMMARY"
+
+  audit:
+    name: security audit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: cargo audit
+        continue-on-error: true
+        run: cargo audit
+      # Checks advisories, licences, duplicate crates and git sources against
+      # deny.toml, which lists, with a reason, each advisory that cannot be
+      # fixed yet. Informational for now: a failure does not block.
+      - name: cargo deny
+        continue-on-error: true
+        run: cargo deny --locked check
+
+  scripts:
+    name: check scripts
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      # `scripts/test_site.py` already invokes `scripts/test_site.cjs` against
+      # its freshly assembled site directory.
+      - name: Run repository script checks
+        run: |
+          python3 scripts/test_release.py
+          python3 scripts/test_site.py
+
+      # Informational until pre-existing duplicate keys / missing entries in
+      # src/locale_catalog.rs are regenerated and cleaned up.
+      - name: Locale catalog check (informational)
+        continue-on-error: true
+        run: python3 scripts/test_locales.py
+
+  architecture:
+    name: architecture
+    runs-on: ubuntu-22.04
+    # Fails when a change adds an upward dependency between the module layers
+    # (docs/architecture/RULES.md): the existing ones are left to be removed,
+    # but no new one gets in. The base is the merge commit's first parent for
+    # a pull request and the previous commit for a push to main.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+
+      - name: Tool tests
+        run: python3 scripts/test_arch_check.py
+
+      - name: No new upward dependency
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+          python3 scripts/arch_check.py diff "$RUNNER_TEMP/base" --markdown >> "$GITHUB_STEP_SUMMARY" || true
+          python3 scripts/arch_check.py diff "$RUNNER_TEMP/base"
 
   health:
     name: health (informational)

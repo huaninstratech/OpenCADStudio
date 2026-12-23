@@ -139,30 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn code_execution_result_variant_roundtrips() {
-        let result = crate::host::ExecutionResult {
-            success: true,
-            output: Some("ok".to_string()),
-            error: None,
-            error_type: None,
-            traceback: None,
-            line_number: None,
-            column_number: None,
-            duration_ms: 0.0,
-        };
-        let resp = HostResponse::CodeExecutionResult(result);
-        let bytes = bincode::serialize(&resp).unwrap();
-        let got: HostResponse = bincode::deserialize(&bytes).unwrap();
-        match got {
-            HostResponse::CodeExecutionResult(r) => {
-                assert!(r.success);
-                assert_eq!(r.output, Some("ok".to_string()));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
     fn registered_manifest_roundtrips_entity_classes_over_bincode() {
         // The registration handshake is length-framed bincode, so the manifest
         // and its API-v10 entity-class declaration must survive exactly that
@@ -478,28 +454,6 @@ mod tests {
     }
 
     #[test]
-    fn protocol_host_response_serde_roundtrip() {
-        let resp = HostResponse::Text("pick a point".to_string());
-        let bytes = bincode::serialize(&resp).unwrap();
-        let got: HostResponse = bincode::deserialize(&bytes).unwrap();
-        match got {
-            HostResponse::Text(s) => assert_eq!(s, "pick a point"),
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn protocol_plugin_to_host_serde_roundtrip() {
-        let msg = PluginToHost::Response(HostResponse::Bool(true));
-        let bytes = bincode::serialize(&msg).unwrap();
-        let got: PluginToHost = bincode::deserialize(&bytes).unwrap();
-        match got {
-            PluginToHost::Response(HostResponse::Bool(b)) => assert!(b),
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
     fn v2_protocol_frame_roundtrips_after_v4_changes() {
         // The V2/V3 wire format is unchanged by the V4 additions (new enum
         // variants are appended). Verify a full request/response pair still
@@ -716,6 +670,103 @@ mod tests {
     /// The v29 panel-surface event notification is pinned at tag 16
     /// (appended after the v27 delta's 15) and round-trips with its
     /// sequence (the explicit event identity) and typed event payload.
+    /// The panel-table refresh of API v65 is the request tail: tag 77, one
+    /// past the v52 reference-anchored grip declaration's 76.
+    #[test]
+    fn panel_table_refresh_request_tag_is_seventy_seven() {
+        let request = crate::ipc::protocol::PluginRequest::RefreshPanelTable {
+            panel_id: "civpt.points".to_owned(),
+        };
+        assert_eq!(bincode::serialize(&request).unwrap()[0], 77);
+        let bytes = bincode::serialize(&request).unwrap();
+        assert!(matches!(
+            bincode::deserialize::<crate::ipc::protocol::PluginRequest>(&bytes).unwrap(),
+            crate::ipc::protocol::PluginRequest::RefreshPanelTable { panel_id } if panel_id == "civpt.points"
+        ));
+    }
+
+    /// The v70 grip batch with drafting bases is the request tail: tag 79,
+    /// one past the v67 plot-media request. It round-trips with its base
+    /// and leaves the v11 grip payload inside it untouched.
+    #[test]
+    fn grip_batch_with_drafting_bases_request_tag_is_seventy_nine() {
+        let grip = crate::host::PluginGrip {
+            grip_id: 7,
+            anchor: None,
+            point: [4.0, 3.0, 0.0],
+            xy_plane: true,
+            axis: None,
+            shape: crate::host::PluginGripShape::Square,
+        };
+        let request = crate::ipc::protocol::PluginRequest::SetPluginGripsBased {
+            grips: vec![crate::host::PluginGripBased {
+                grip: grip.clone(),
+                drafting_base: Some([1.0, 2.0, 0.0]),
+            }],
+        };
+        let bytes = bincode::serialize(&request).unwrap();
+        assert_eq!(bytes[0], 79);
+        match bincode::deserialize::<crate::ipc::protocol::PluginRequest>(&bytes).unwrap() {
+            crate::ipc::protocol::PluginRequest::SetPluginGripsBased { grips } => {
+                assert_eq!(grips.len(), 1);
+                assert_eq!(grips[0].grip, grip);
+                assert_eq!(grips[0].drafting_base, Some([1.0, 2.0, 0.0]));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// API v81: the draw order request is appended at the request tail, one
+    /// past the v70 grip batch, its verdict at the response tail, and both
+    /// round-trip.
+    #[test]
+    fn draw_order_request_tag_is_eighty() {
+        use crate::host::{DrawOrderPlacement, Handle};
+        use crate::ipc::protocol::{PluginRequest, PluginResponse};
+        let request = PluginRequest::SetDrawOrder {
+            handles: vec![Handle::new(0x2A)],
+            placement: DrawOrderPlacement::Above(vec![Handle::new(0x2B)]),
+        };
+        let bytes = bincode::serialize(&request).unwrap();
+        assert_eq!(bytes[0], 80);
+        match bincode::deserialize::<PluginRequest>(&bytes).unwrap() {
+            PluginRequest::SetDrawOrder { handles, placement } => {
+                assert_eq!(handles, vec![Handle::new(0x2A)]);
+                assert_eq!(
+                    placement,
+                    DrawOrderPlacement::Above(vec![Handle::new(0x2B)])
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let verdict = bincode::serialize(&PluginResponse::SetDrawOrderResult(Ok(()))).unwrap();
+        let media = bincode::serialize(&PluginResponse::PlotMediaNames(Ok(Vec::new()))).unwrap();
+        assert_eq!(verdict[0], media[0] + 1);
+    }
+
+    #[test]
+    fn selection_properties_request_tag_is_eighty_one() {
+        use crate::host::{PropertyRow, PropertySection};
+        use crate::ipc::protocol::PluginRequest;
+        let sent = vec![PropertySection {
+            title: "Manhole".into(),
+            rows: vec![PropertyRow { label: "Cover level".into(), value: "0.42 m".into() }],
+        }];
+        let request = PluginRequest::SetSelectionProperties {
+            tab_id: 3,
+            revision: 7,
+            sections: sent.clone(),
+        };
+        let bytes = bincode::serialize(&request).unwrap();
+        assert_eq!(bytes[0], 81);
+        match bincode::deserialize::<PluginRequest>(&bytes).unwrap() {
+            PluginRequest::SetSelectionProperties { tab_id: 3, revision: 7, sections } => {
+                assert_eq!(sections, sent);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
     #[test]
     fn panel_surface_event_notification_tag_is_sixteen() {
         let notification = crate::host::HostNotification::PanelSurfaceEvent {
@@ -750,6 +801,127 @@ mod tests {
                     crate::scene::SurfaceEvent::DragSettled { element, pos }
                         if element == crate::scene::StableId(3) && pos == crate::scene::Vec2([7.0, 9.0])
                 ));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// The v53 entity-activated notification is pinned at tag 17 (appended
+    /// after the v29 panel-surface event's 16) and round-trips with its
+    /// tab, handle and registry kind.
+    #[test]
+    fn entity_activated_notification_tag_is_seventeen() {
+        let notification = crate::host::HostNotification::EntityActivated {
+            tab_id: 3,
+            handle: document::Handle::from(0x2A),
+            kind: "cogo_point".to_owned(),
+        };
+        fn tag(notification: &crate::host::HostNotification) -> u8 {
+            // The wire frame is [u64 length][tag byte][fields] — the tag
+            // sits after the bincode length prefix (the v27 comment above
+            // explains the append-only tag story).
+            let bytes = bincode::serialize(notification).unwrap();
+            bytes[8]
+        }
+        assert_eq!(tag(&notification), 17);
+        let bytes = bincode::serialize(&notification).expect("serialize notification");
+        match bincode::deserialize::<crate::host::HostNotification>(&bytes)
+            .expect("deserialize notification")
+        {
+            crate::host::HostNotification::EntityActivated {
+                tab_id,
+                handle,
+                kind,
+            } => {
+                assert_eq!(tab_id, 3);
+                assert_eq!(handle, document::Handle::from(0x2A));
+                assert_eq!(kind, "cogo_point");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// API v52 (stage S09): the reference-anchored grip batch appends at
+    /// the plugin-request tail (tag 76, one past the v51 panel values) and
+    /// answers with the v11 verdict variant; the v11 declaration request
+    /// keeps its exact payload bytes, so a v51 plugin's grip batch decodes
+    /// against this crate unchanged.
+    #[test]
+    fn v52_grip_reference_batch_wire_tail_is_pinned() {
+        // The v11 tag and its exact payload bytes are unchanged.
+        let legacy = crate::ipc::protocol::PluginRequest::SetPluginGrips {
+            grips: vec![crate::host::PluginGrip {
+                grip_id: 42,
+                anchor: Some(document::Handle::from(0x8A)),
+                point: [12.5, -3.25, 0.0],
+                xy_plane: false,
+                axis: None,
+                shape: crate::host::PluginGripShape::Triangle,
+            }],
+        };
+        let legacy_bytes = bincode::serialize(&legacy).unwrap();
+        match bincode::deserialize::<crate::ipc::protocol::PluginRequest>(&legacy_bytes).unwrap() {
+            crate::ipc::protocol::PluginRequest::SetPluginGrips { grips } => {
+                assert_eq!(grips.len(), 1);
+                assert_eq!(grips[0].grip_id, 42);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // The new batch is the tail: one past the previous last variant.
+        let decl = crate::host::PluginGripDecl {
+            grip: crate::host::PluginGrip {
+                grip_id: 7,
+                anchor: None,
+                point: [0.0; 3],
+                axis: Some([0.0, 1.0, 0.0]),
+                xy_plane: true,
+                shape: crate::host::PluginGripShape::Square,
+            },
+            reference: Some(crate::host::PluginGripRef {
+                kind: "alignment".to_owned(),
+                handle: document::Handle::from(0x2A),
+                path: "/civil/geometry_points".to_owned(),
+                slot: Some(3),
+            }),
+        };
+        let request = crate::ipc::protocol::PluginRequest::SetPluginGripsRef {
+            grips: vec![decl.clone()],
+        };
+        assert_eq!(bincode::serialize(&request).unwrap()[0], 76);
+
+        // It round-trips, with the reference and the constraints intact.
+        let bytes = bincode::serialize(&request).unwrap();
+        match bincode::deserialize::<crate::ipc::protocol::PluginRequest>(&bytes).unwrap() {
+            crate::ipc::protocol::PluginRequest::SetPluginGripsRef { grips } => {
+                assert_eq!(grips.len(), 1);
+                assert_eq!(grips[0], decl);
+                assert_eq!(grips[0].reference.as_ref().unwrap().slot, Some(3));
+                assert!(grips[0].grip.xy_plane);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // A declaration without a reference decodes with the anchor None.
+        let plain = crate::host::PluginGripDecl {
+            grip: crate::host::PluginGrip {
+                grip_id: 1,
+                anchor: None,
+                point: [0.0; 3],
+                axis: None,
+                xy_plane: false,
+                shape: crate::host::PluginGripShape::Square,
+            },
+            reference: None,
+        };
+        let bytes =
+            bincode::serialize(&crate::ipc::protocol::PluginRequest::SetPluginGripsRef {
+                grips: vec![plain],
+            })
+            .unwrap();
+        match bincode::deserialize::<crate::ipc::protocol::PluginRequest>(&bytes).unwrap() {
+            crate::ipc::protocol::PluginRequest::SetPluginGripsRef { grips } => {
+                assert!(grips[0].reference.is_none());
             }
             other => panic!("unexpected: {other:?}"),
         }

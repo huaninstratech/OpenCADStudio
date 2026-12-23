@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::command::{PromptAnswers, PromptFlow, PromptStep, ScriptPromptCommand};
+use crate::entities::prompt_values;
 
 /// A translated line without Fluent's isolation marks around its values.
 macro_rules! trp {
@@ -14,6 +15,7 @@ macro_rules! trp {
     };
 }
 use crate::io::xref_model::wildcard_match;
+use crate::ui::messages::LayoutMsg;
 
 /// Run a flow written as straight-line prompts (`?` returns the step).
 fn flow(
@@ -30,10 +32,16 @@ fn run(name: &str, args: &[&str]) -> Result<PromptStep, PromptStep> {
     )))
 }
 
+/// A typed factor, such as a percentage or a width factor: arithmetic works
+/// (`=100/4`), a unit name does not.
+fn factor(text: &str) -> Option<f64> {
+    crate::entities::entry::parse_entry(text, crate::entities::entry::EntryKind::Scalar).ok()
+}
+
 /// A `.lin`-style list of lengths, such as `1.5,-0.25,0,-0.75`.
 fn parse_linetype_pattern(text: &str) -> Option<Vec<f64>> {
     text.split(',')
-        .map(|length| length.trim().parse::<f64>().ok())
+        .map(crate::entities::common::parse_length)
         .collect()
 }
 
@@ -87,8 +95,22 @@ fn linetype_flow() -> PromptFlow {
             None,
             &LINETYPE_OPTIONS,
         )?;
-        if matches!(option, "?" | "LOAD" | "RELOAD") {
+        if matches!(option, "?" | "RELOAD") {
             return run("-LINETYPE", &[option]);
+        }
+        // Typed answers, as a script or a LISP `command` call gives them:
+        // the names, then the file; Enter keeps the program's library.
+        if option == "LOAD" {
+            let names = q.text(
+                crate::t!("-LINETYPE  Enter linetype(s) to load:").into_owned(),
+                None,
+            )?;
+            let file = q.text(
+                crate::t!("-LINETYPE  Enter name of linetype file <program library>:")
+                    .into_owned(),
+                Some(String::new()),
+            )?;
+            return run("-LINETYPE", &[option, &names, &file]);
         }
         if option == "EXPORT" {
             let names = q.text(
@@ -248,16 +270,12 @@ fn layer_flow(current: String) -> PromptFlow {
                     crate::t!("-LAYER  Enter transparency value (0-100):").into_owned(),
                     None,
                 )?;
-                if value
-                    .trim()
-                    .parse::<f64>()
-                    .map(|percent| (0.0..=100.0).contains(&percent))
-                    != Ok(true)
-                {
+                // A percentage is a factor (`=100/4`): handed on as the number.
+                let Some(percent) = factor(&value).filter(|p| (0.0..=100.0).contains(p)) else {
                     return Err(PromptStep::Retry("Invalid input."));
-                }
+                };
                 let names = current_list(q)?;
-                run("-LAYER", &[option, &value, &names])
+                run("-LAYER", &[option, &percent.to_string(), &names])
             }
             "DESCRIPTION" => {
                 let description = q.text(
@@ -368,8 +386,7 @@ struct StyleDefaults {
     true_type: bool,
 }
 
-/// What -STYLE knows before it asks: the styles, the fonts it can find and
-/// the drawing's precisions.
+/// What -STYLE knows before it asks: the styles and the fonts it can find.
 #[derive(Clone)]
 struct StyleFlowContext {
     current: String,
@@ -377,7 +394,6 @@ struct StyleFlowContext {
     /// The fonts a typed name is looked up in (lower case): stroke font
     /// stems and TrueType families.
     fonts: Vec<String>,
-    angle_places: usize,
 }
 
 /// `name` names a font -STYLE can use: a known stroke font (with or without
@@ -453,7 +469,11 @@ fn style_flow(context: StyleFlowContext) -> PromptFlow {
         let mut orientation = base.orientation;
         let height = loop {
             let answer = q.text(
-                trp!("text-style", "cmd-height", value = format!("{:.4}", base.height)),
+                trp!(
+                    "text-style",
+                    "cmd-height",
+                    value = prompt_values::length(base.height)
+                ),
                 Some(base.height.to_string()),
             )?;
             let answer = answer.trim();
@@ -463,7 +483,7 @@ fn style_flow(context: StyleFlowContext) -> PromptFlow {
                     && style_yes_no(q, trp!("text-style", "cmd-orientation"), false)?;
                 continue;
             }
-            match answer.parse::<f64>().ok().filter(|v| v.is_finite()) {
+            match crate::entities::common::parse_typed_length(answer) {
                 None => {
                     return Err(PromptStep::Retry(
                         "Requires numeric distance, two points, or option keyword.",
@@ -476,10 +496,14 @@ fn style_flow(context: StyleFlowContext) -> PromptFlow {
             }
         };
         let width = q.text(
-            trp!("text-style", "cmd-width", value = format!("{:.4}", base.width)),
+            trp!(
+                "text-style",
+                "cmd-width",
+                value = prompt_values::decimal(base.width)
+            ),
             Some(base.width.to_string()),
         )?;
-        let width = match width.trim().parse::<f64>().ok().filter(|v| v.is_finite()) {
+        let width = match factor(&width) {
             None => return Err(PromptStep::Retry("Requires numeric value.")),
             Some(value) if value <= 0.0 => {
                 return Err(PromptStep::Retry("Value must be positive and nonzero."))
@@ -493,11 +517,13 @@ fn style_flow(context: StyleFlowContext) -> PromptFlow {
             trp!(
                 "text-style",
                 "cmd-oblique",
-                value = format!("{:.*}", context.angle_places, base.oblique)
+                value = prompt_values::angle(base.oblique.to_radians())
             ),
-            Some(base.oblique.to_string()),
+            // In degrees whatever the drawing's angle unit, as Enter takes it.
+            Some(format!("{}d", base.oblique)),
         )?;
-        let oblique = match oblique.trim().parse::<f64>().ok().filter(|v| v.is_finite()) {
+        let oblique = crate::entities::common::parse_typed_angle(&oblique).map(f64::to_degrees);
+        let oblique = match oblique {
             None => return Err(PromptStep::Retry("Requires valid numeric angle or two points.")),
             Some(value) if value.abs() > 85.0 => {
                 return Err(PromptStep::Retry("Obliquing angle too large."))
@@ -525,7 +551,8 @@ fn style_flow(context: StyleFlowContext) -> PromptFlow {
                 &font,
                 &height.to_string(),
                 &width.to_string(),
-                &oblique.to_string(),
+                // Degrees, marked so the drawing's angle unit cannot change it.
+                &format!("{oblique}d"),
                 flag(backwards),
                 flag(upside_down),
                 flag(vertical),
@@ -708,13 +735,16 @@ fn dimstyle_flow(current: String, existing: Vec<String>) -> PromptFlow {
 fn layout_flow(current: String, next: String) -> PromptFlow {
     flow(move |q| {
         let option = q.keyword(
-            crate::t!("-LAYOUT  Enter layout option [Copy/Delete/New/Rename/Set/?] <Set>:")
-                .into_owned(),
+            crate::t!(
+                "-LAYOUT  Enter layout option [Copy/Delete/New/Template/Rename/Set/?] <Set>:"
+            )
+            .into_owned(),
             Some("SET"),
             &[
                 ("Copy", "COPY"),
                 ("Delete", "DELETE"),
                 ("New", "NEW"),
+                ("Template", "TEMPLATE"),
                 ("Rename", "RENAME"),
                 ("Set", "SET"),
                 ("?", "?"),
@@ -751,6 +781,21 @@ fn layout_flow(current: String, next: String) -> PromptFlow {
                     Some(next.clone()),
                 )?;
                 run("-LAYOUT", &[option, &name])
+            }
+            "TEMPLATE" => {
+                // An empty name picks the drawing in a file dialog.
+                let file = q.text(
+                    crate::t!("-LAYOUT  Enter template file name <select a file>:").into_owned(),
+                    Some(String::new()),
+                )?;
+                if file.trim().is_empty() {
+                    return run("-LAYOUT", &[option]);
+                }
+                let layouts = q.text(
+                    crate::t!("-LAYOUT  Enter layout(s) to insert <*>:").into_owned(),
+                    Some("*".into()),
+                )?;
+                run("-LAYOUT", &[option, file.trim().trim_matches('"'), &layouts])
             }
             "RENAME" => {
                 let old = named(q, "-LAYOUT  Enter layout to rename <%{name}>:")?;
@@ -1031,7 +1076,7 @@ impl OpenCADStudio {
                 // -LAYER keeps asking for options until an empty Enter.
                 let current = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .header
                     .current_layer_name
                     .clone();
@@ -1040,131 +1085,148 @@ impl OpenCADStudio {
                     ScriptPromptCommand::new("-LAYER", layer_flow(current)),
                 );
             }
-            "-LINETYPE" if rest.is_empty() => {
-                start(self, ScriptPromptCommand::new("-LINETYPE", linetype_flow()))
-            }
             "-LINETYPE" => {
-                // A prompt run arrives as a JSON array, a typed line as words.
-                let args: Vec<String> =
-                    serde_json::from_str(rest).unwrap_or_else(|_| split_quoted(rest));
-                task = self.dash_linetype(i, &args);
-            }
-            "-PURGE" if rest.is_empty() => {
-                start(self, ScriptPromptCommand::new("-PURGE", purge_flow()))
+                if rest.is_empty() {
+                    start(self, ScriptPromptCommand::new("-LINETYPE", linetype_flow()))
+                } else {
+                    // A prompt run arrives as a JSON array, a typed line as words.
+                    let args: Vec<String> =
+                        serde_json::from_str(rest).unwrap_or_else(|_| split_quoted(rest));
+                    task = self.dash_linetype(i, &args);
+                }
             }
             "-PURGE" => {
-                if matches!(
-                    arg(0),
-                    "ALL"
-                        | "BLOCKS"
-                        | "LAYERS"
-                        | "LINETYPES"
-                        | "STYLES"
-                        | "DIMSTYLES"
-                        | "MLEADERSTYLES"
-                        | "TABLESTYLES"
-                        | "MLINESTYLES"
-                        | "GROUPS"
-                        | "MATERIALS"
-                        | "REGAPPS"
-                        | "ZEROLENGTH"
-                        | "EMPTYTEXT"
-                ) {
-                    return Some(self.dispatch_command(&format!("PURGE {} {}", arg(0), arg(1))));
+                if rest.is_empty() {
+                    start(self, ScriptPromptCommand::new("-PURGE", purge_flow()))
+                } else {
+                    if matches!(
+                        arg(0),
+                        "ALL"
+                            | "BLOCKS"
+                            | "LAYERS"
+                            | "LINETYPES"
+                            | "STYLES"
+                            | "DIMSTYLES"
+                            | "MLEADERSTYLES"
+                            | "TABLESTYLES"
+                            | "MLINESTYLES"
+                            | "GROUPS"
+                            | "MATERIALS"
+                            | "REGAPPS"
+                            | "ZEROLENGTH"
+                            | "EMPTYTEXT"
+                            | "ORPHANED"
+                    ) {
+                        return Some(self.dispatch_command(&format!("PURGE {} {}", arg(0), arg(1))));
+                    }
+                    // ponytail: detail view, plot and visual styles
+                    // and shapes are not purged: their users are
+                    // not all known to the drawing model (raw passthrough data
+                    // can name them), so removing one could break the file. They
+                    // answer so a script keeps going.
+                    self.command_line
+                        .push_output(crate::tf!("PURGE: {} are not purged yet.", arg(0)).as_ref());
                 }
-                // ponytail: detail view, plot and visual styles,
-                // shapes and orphaned data are not purged: their users are
-                // not all known to the drawing model (raw passthrough data
-                // can name them), so removing one could break the file. They
-                // answer so a script keeps going.
-                self.command_line
-                    .push_output(crate::tf!("PURGE: {} are not purged yet.", arg(0)).as_ref());
             }
-            "-STYLE" if rest.is_empty() => {
-                let doc = &self.tabs[i].scene.document;
-                let styles = doc
-                    .text_styles
-                    .iter()
-                    .filter(|style| !style.name.is_empty())
-                    .map(|style| StyleDefaults {
-                        name: style.name.clone(),
-                        font: if !style.true_type_font.trim().is_empty() {
-                            style.true_type_font.trim().to_string()
-                        } else if style.big_font_file.trim().is_empty() {
-                            style.font_file.clone()
-                        } else {
-                            format!("{},{}", style.font_file, style.big_font_file)
-                        },
-                        height: style.height,
-                        width: style.width_factor,
-                        oblique: style.oblique_angle.to_degrees(),
-                        annotative: style.annotative,
-                        true_type: !style.true_type_font.trim().is_empty(),
-                        orientation: crate::scene::annotative::text_style_orientation(
-                            doc,
-                            style.handle,
-                        ),
-                    })
-                    .collect();
-                let fonts = crate::ui::font_picker::catalogue(doc, false)
-                    .into_iter()
-                    .filter(|entry| entry.missing.is_none())
-                    .map(|entry| match entry.choice {
-                        crate::ui::font_picker::FontChoice::Stroke(file) => {
-                            let file = file.to_ascii_lowercase();
-                            file.strip_suffix(".shx").unwrap_or(&file).to_string()
-                        }
-                        crate::ui::font_picker::FontChoice::TrueType(family) => {
-                            family.to_ascii_lowercase()
-                        }
-                        crate::ui::font_picker::FontChoice::StyleDefault => String::new(),
-                    })
-                    .filter(|name| !name.is_empty())
-                    .collect();
-                let context = StyleFlowContext {
-                    current: doc.header.current_text_style_name.clone(),
-                    styles,
-                    fonts,
-                    angle_places: doc.header.angular_unit_precision.clamp(0, 8) as usize,
-                };
-                start(
-                    self,
-                    ScriptPromptCommand::new("-STYLE", style_flow(context)),
-                );
-            }
-            "-STYLE" => self.dash_style(i, &args),
-            "-DIMSTYLE" if rest.is_empty() => {
-                self.push_current_dimstyle(i);
-                let doc = &self.tabs[i].scene.document;
-                let current = doc.header.current_dimstyle_name.clone();
-                let existing = doc.dim_styles.iter().map(|s| s.name.clone()).collect();
-                let flow = dimstyle_flow(current, existing);
-                start(self, ScriptPromptCommand::new("-DIMSTYLE", flow));
+            "-STYLE" => {
+                if rest.is_empty() {
+                    let doc = &self.tabs[i].scene.session.document;
+                    let styles = doc
+                        .text_styles
+                        .iter()
+                        .filter(|style| !style.name.is_empty())
+                        .map(|style| StyleDefaults {
+                            name: style.name.clone(),
+                            font: if !style.true_type_font.trim().is_empty() {
+                                style.true_type_font.trim().to_string()
+                            } else if style.big_font_file.trim().is_empty() {
+                                style.font_file.clone()
+                            } else {
+                                format!("{},{}", style.font_file, style.big_font_file)
+                            },
+                            height: style.height,
+                            width: style.width_factor,
+                            oblique: style.oblique_angle.to_degrees(),
+                            annotative: style.annotative,
+                            true_type: !style.true_type_font.trim().is_empty(),
+                            orientation: crate::scene::annotative::text_style_orientation(
+                                doc,
+                                style.handle,
+                            ),
+                        })
+                        .collect();
+                    let fonts = crate::ui::font_picker::catalogue(doc, false)
+                        .into_iter()
+                        .filter(|entry| entry.missing.is_none())
+                        .map(|entry| match entry.choice {
+                            crate::ui::font_picker::FontChoice::Stroke(file) => {
+                                let file = file.to_ascii_lowercase();
+                                file.strip_suffix(".shx").unwrap_or(&file).to_string()
+                            }
+                            crate::ui::font_picker::FontChoice::TrueType(family) => {
+                                family.to_ascii_lowercase()
+                            }
+                            crate::ui::font_picker::FontChoice::StyleDefault => String::new(),
+                        })
+                        .filter(|name| !name.is_empty())
+                        .collect();
+                    let context = StyleFlowContext {
+                        current: doc.header.current_text_style_name.clone(),
+                        styles,
+                        fonts,
+                    };
+                    start(
+                        self,
+                        ScriptPromptCommand::new("-STYLE", style_flow(context)),
+                    );
+                } else {
+                    self.dash_style(i, &args);
+                }
             }
             "-DIMSTYLE" => {
-                self.dash_dimstyle(i, &args);
-                // After a new style from ANnotative the options come again.
-                if arg(0) == "ANNOTATIVE" {
+                if rest.is_empty() {
                     self.push_current_dimstyle(i);
-                    let doc = &self.tabs[i].scene.document;
+                    let doc = &self.tabs[i].scene.session.document;
                     let current = doc.header.current_dimstyle_name.clone();
                     let existing = doc.dim_styles.iter().map(|s| s.name.clone()).collect();
                     let flow = dimstyle_flow(current, existing);
                     start(self, ScriptPromptCommand::new("-DIMSTYLE", flow));
+                } else {
+                    self.dash_dimstyle(i, &args);
+                    // After a new style from ANnotative the options come again.
+                    if arg(0) == "ANNOTATIVE" {
+                        self.push_current_dimstyle(i);
+                        let doc = &self.tabs[i].scene.session.document;
+                        let current = doc.header.current_dimstyle_name.clone();
+                        let existing = doc.dim_styles.iter().map(|s| s.name.clone()).collect();
+                        let flow = dimstyle_flow(current, existing);
+                        start(self, ScriptPromptCommand::new("-DIMSTYLE", flow));
+                    }
                 }
             }
-            "-LAYOUT" if rest.is_empty() => {
-                let current = self.tabs[i].scene.current_layout.clone();
-                let next = Self::next_layout_name(&self.tabs[i].scene.layout_names());
-                start(
-                    self,
-                    ScriptPromptCommand::new("-LAYOUT", layout_flow(current, next)),
-                );
+            "-LAYOUT" | "LAYOUT" => {
+                if rest.is_empty() {
+                    let current = self.tabs[i].scene.session.current_layout.clone();
+                    let next = Self::next_layout_name(&self.tabs[i].scene.layout_names());
+                    start(
+                        self,
+                        ScriptPromptCommand::new("-LAYOUT", layout_flow(current, next)),
+                    );
+                } else {
+                    // A prompt run arrives as a JSON array, a typed line (the
+                    // menu's LAYOUT T) as words.
+                    let args: Vec<String> =
+                        serde_json::from_str(rest).unwrap_or_else(|_| split_quoted(rest));
+                    return Some(self.dash_layout(i, &args));
+                }
             }
-            "-LAYOUT" => return Some(self.dash_layout(i, &args)),
             // The web plots through the PLOT dialog's download.
             #[cfg(target_arch = "wasm32")]
-            "-PLOT" => return Some(Task::done(Message::PlotDialogOpen)),
+            "-PLOT" => {
+                return Some(Task::done(Message::Plot(
+                    crate::ui::window::plot::PlotMsg::DialogOpen,
+                )))
+            }
             #[cfg(not(target_arch = "wasm32"))]
             "-PLOT" if rest.is_empty() => {
                 let stem = self.tabs[i]
@@ -1173,11 +1235,11 @@ impl OpenCADStudio {
                     .map(|path| path.with_extension("").to_string_lossy().into_owned())
                     .unwrap_or_else(|| self.tabs[i].tab_title.clone());
                 let defaults = PlotDefaults {
-                    layout: self.tabs[i].scene.current_layout.clone(),
+                    layout: self.tabs[i].scene.session.current_layout.clone(),
                     stem,
-                    paper: self.plot_dialog.paper.clone(),
-                    orientation: self.plot_dialog.orientation.clone(),
-                    style: self.plot_dialog.style_name.clone(),
+                    paper: self.plot_ui.plot_dialog.paper.clone(),
+                    orientation: self.plot_ui.plot_dialog.orientation.clone(),
+                    style: self.plot_ui.plot_dialog.style_name.clone(),
                 };
                 start(self, ScriptPromptCommand::new("-PLOT", plot_flow(defaults)));
             }
@@ -1191,10 +1253,10 @@ impl OpenCADStudio {
 
     /// The document's layers named by a comma-separated, wildcard list;
     /// a plain name that matches nothing is reported.
-    fn listed_layers(&mut self, i: usize, list: &str) -> Vec<String> {
+    pub(in crate::app) fn listed_layers(&mut self, i: usize, list: &str) -> Vec<String> {
         let names = crate::app::layer_filters::expand_layer_list(
-            self.tabs[i].scene.document.layers.iter(),
-            &self.layer_filters,
+            self.tabs[i].scene.session.document.layers.iter(),
+            &self.layer_manager.layer_filters,
             list,
         );
         if names.is_empty() {
@@ -1217,7 +1279,7 @@ impl OpenCADStudio {
         }
         let undo = self.begin_layer_undo(i, label, names);
         for name in names {
-            if let Some(layer) = self.tabs[i].scene.document.layers.get_mut(name) {
+            if let Some(layer) = self.tabs[i].scene.session.document.layers.get_mut(name) {
                 edit(layer);
             }
         }
@@ -1228,15 +1290,48 @@ impl OpenCADStudio {
         self.refresh_layer_panel();
     }
 
+    /// Give the layers `names` the named plot style `style`, adding the
+    /// name to the drawing's plot style names when it lacks it (one undo
+    /// step). A drawing that plots by colour has no named styles to give.
+    pub(in crate::app) fn set_layers_plot_style(&mut self, i: usize, names: &[String], style: &str) {
+        let doc = &mut self.tabs[i].scene.session.document;
+        if doc.header.plotstyle_mode {
+            self.command_line.push_error(
+                crate::t!("This drawing uses color-dependent plot styles.").as_ref(),
+            );
+            return;
+        }
+        let Some(handle) = crate::app::properties::ensure_plot_style_entry(doc, style) else {
+            return;
+        };
+        let stored = if style.eq_ignore_ascii_case("Normal") {
+            String::new()
+        } else {
+            style.to_string()
+        };
+        self.edit_layers(i, "LAYER PLOTSTYLE", names, move |layer| {
+            layer.plotstyle_handle = handle;
+            layer.plot_style.clone_from(&stored);
+        });
+    }
+
     /// Add the layers in `list` that do not exist yet (one undo step).
     fn create_layers(&mut self, i: usize, list: &str) {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
+        let mut refused = Vec::new();
         let new: Vec<String> = list
             .split(',')
             .map(str::trim)
             .filter(|name| !name.is_empty() && !doc.layers.contains(name))
-            .map(str::to_string)
+            .filter_map(|name| {
+                crate::app::symbol_names::validated_layer_name(name)
+                    .map_err(|reason| refused.push(reason))
+                    .ok()
+            })
             .collect();
+        for reason in refused {
+            self.command_line.push_error(&format!("LAYER: {reason}."));
+        }
         if new.is_empty() {
             return;
         }
@@ -1244,8 +1339,8 @@ impl OpenCADStudio {
         for name in &new {
             let mut layer = document::tables::Layer::new(name);
             // A layer needs a real handle or a DWG save drops it (#67).
-            layer.handle = self.tabs[i].scene.document.allocate_handle();
-            let _ = self.tabs[i].scene.document.layers.add(layer);
+            layer.handle = self.tabs[i].scene.session.document.allocate_handle();
+            let _ = self.tabs[i].scene.session.document.layers.add(layer);
             self.command_line
                 .push_output(crate::tf!("LAYER: '{}' created.", name).as_ref());
         }
@@ -1259,8 +1354,8 @@ impl OpenCADStudio {
     fn dash_linetype(&mut self, i: usize, args: &[String]) -> Task<Message> {
         use crate::scene::linetype_service as service;
         let usage = |app: &mut Self| {
-            app.command_line.push_info(
-                crate::t!("Usage: -LINETYPE CREATE <name> [description] <pattern> | RENAME <old> <new> | DELETE <name> | EXPORT <names> <file> | SAVE <name> | RELOAD | LIST | LOAD | SET <name>").as_ref(),
+            app.command_line.push_error(
+                crate::t!("Usage: -LINETYPE CREATE <name> [description] <pattern> | RENAME <old> <new> | DELETE <name> | EXPORT <names> <file> | SAVE <name> | RELOAD | LIST | LOAD [<names> [file]] | SET <name>").as_ref(),
             );
         };
         let option = args.first().map(|s| s.to_uppercase()).unwrap_or_default();
@@ -1271,6 +1366,7 @@ impl OpenCADStudio {
         match (option.as_str(), args.len()) {
             ("?" | "LIST", 1) => return self.dispatch_command("LINETYPE LIST"),
             ("L" | "LOAD", 1) => return self.dispatch_command("LINETYPE LOAD"),
+            ("L" | "LOAD", 2 | 3) => self.dash_linetype_load(i, arg(1), arg(2)),
             ("E" | "EXPORT", 3) => self.dash_linetype_export(i, arg(1), arg(2), false),
             ("SA" | "SAVE", 2) => self.dash_linetype_save(i, arg(1)),
             ("REL" | "RELOAD", 1) => self.dash_linetype_reload(),
@@ -1290,13 +1386,13 @@ impl OpenCADStudio {
                     );
                     return Task::none();
                 };
-                let document = &self.tabs[i].scene.document;
+                let document = &self.tabs[i].scene.session.document;
                 match service::plan_create(document, arg(1), description, &pattern) {
                     Err(error) => report(self, error),
                     Ok(linetype) => {
                         let name = linetype.name.clone();
                         self.push_undo_snapshot(i, "LINETYPE");
-                        match service::apply_create(&mut self.tabs[i].scene.document, linetype) {
+                        match service::apply_create(&mut self.tabs[i].scene.session.document, linetype) {
                             Err(error) => {
                                 self.discard_last_undo_entry(i);
                                 report(self, error);
@@ -1312,12 +1408,12 @@ impl OpenCADStudio {
                 }
             }
             ("R" | "RENAME", 3) => {
-                let document = &self.tabs[i].scene.document;
+                let document = &self.tabs[i].scene.session.document;
                 match service::plan_rename(document, arg(1), arg(2)) {
                     Err(error) => report(self, error),
                     Ok(rename) => {
                         self.push_undo_snapshot(i, "LINETYPE");
-                        match service::apply_rename(&mut self.tabs[i].scene.document, &rename) {
+                        match service::apply_rename(&mut self.tabs[i].scene.session.document, &rename) {
                             Err(error) => {
                                 self.discard_last_undo_entry(i);
                                 report(self, error);
@@ -1334,12 +1430,12 @@ impl OpenCADStudio {
                 }
             }
             ("D" | "DELETE", 2) => {
-                let document = &self.tabs[i].scene.document;
+                let document = &self.tabs[i].scene.session.document;
                 match service::plan_delete(document, arg(1)) {
                     Err(error) => report(self, error),
                     Ok(linetype) => {
                         self.push_undo_snapshot(i, "LINETYPE");
-                        service::apply_delete(&mut self.tabs[i].scene.document, &linetype);
+                        service::apply_delete(&mut self.tabs[i].scene.session.document, &linetype);
                         let name = linetype.name;
                         self.command_line
                             .push_output(crate::tf!("Linetype \"{name}\" deleted.").as_ref());
@@ -1350,6 +1446,92 @@ impl OpenCADStudio {
             _ => usage(self),
         }
         Task::none()
+    }
+
+    /// `-LINETYPE LOAD <names> [file]`: add the linetypes `names` (a comma
+    /// list, wildcards allowed) from a `.lin` file without a file dialog, so
+    /// scripts and LISP `command` calls can load them. A file that is not
+    /// found (or none given) reads the program's own linetype library. A
+    /// linetype the drawing has already keeps its definition.
+    fn dash_linetype_load(&mut self, i: usize, names: &str, file: &str) {
+        use crate::io::linetypes;
+        let file = file.trim().trim_matches('"');
+        let mut source = None;
+        let mut lin_dir = None;
+        if !file.is_empty() && !cfg!(target_arch = "wasm32") {
+            let mut path = std::path::PathBuf::from(file);
+            if path.extension().is_none() {
+                path.set_extension("lin");
+            }
+            let mut candidates = vec![path.clone()];
+            if path.is_relative() {
+                if let Some(dir) = self.tabs[i].current_path.as_ref().and_then(|p| p.parent()) {
+                    candidates.insert(0, dir.join(&path));
+                }
+            }
+            for candidate in candidates {
+                if let Ok(text) = std::fs::read_to_string(&candidate) {
+                    lin_dir = candidate.parent().map(std::path::Path::to_path_buf);
+                    source = Some(text);
+                    break;
+                }
+            }
+            if source.is_none() {
+                self.command_line.push_info(
+                    crate::tf!("-LINETYPE: \"{file}\" not found; using the program's linetype library.")
+                        .as_ref(),
+                );
+            }
+        }
+        let source = source.unwrap_or_else(linetypes::catalog_source);
+        let patterns: Vec<&str> = names
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .collect();
+        let offered: Vec<String> = linetypes::source_entries(&source)
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+        let document = &self.tabs[i].scene.session.document;
+        let mut wanted = Vec::new();
+        for pattern in &patterns {
+            let found: Vec<&String> = offered
+                .iter()
+                .filter(|name| crate::wildcard::wildcard_match(name, pattern))
+                .collect();
+            if found.is_empty() {
+                self.command_line.push_error(
+                    crate::tf!("-LINETYPE: linetype \"{pattern}\" not found in the file.").as_ref(),
+                );
+            }
+            for name in found {
+                if document.line_types.contains(name) {
+                    self.command_line.push_info(
+                        crate::tf!("Linetype \"{name}\" is already loaded.").as_ref(),
+                    );
+                } else if !wanted.contains(name) {
+                    wanted.push(name.clone());
+                }
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        self.push_undo_snapshot(i, "LINETYPE");
+        let added = linetypes::populate_document_named(
+            &mut self.tabs[i].scene.session.document,
+            &source,
+            lin_dir.as_deref(),
+            &wanted,
+        );
+        if added == 0 {
+            self.discard_last_undo_entry(i);
+        } else {
+            self.finish_linetype_change(i, &wanted);
+        }
+        self.command_line
+            .push_output(crate::tf!("{added} linetype(s) loaded.").as_ref());
     }
 
     /// Whether this build can reach a folder; says so when it cannot.
@@ -1416,7 +1598,7 @@ impl OpenCADStudio {
             );
             return;
         }
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let wanted: Vec<_> = document
             .line_types
             .iter()
@@ -1453,7 +1635,7 @@ impl OpenCADStudio {
             );
             return;
         };
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         match writer::save_definition(&path, document, name, catalog_has) {
             Ok(output) => {
                 self.report_lin_output(&output);
@@ -1512,7 +1694,7 @@ impl OpenCADStudio {
         let arg = |n: usize| args.get(n).cloned().unwrap_or_default();
         let current = self.tabs[i]
             .scene
-            .document
+            .session.document
             .header
             .current_layer_name
             .clone();
@@ -1520,7 +1702,7 @@ impl OpenCADStudio {
             "?" => {
                 let info: Vec<String> = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .layers
                     .iter()
                     .filter(|layer| listed(&layer.name, &arg(1)))
@@ -1547,7 +1729,7 @@ impl OpenCADStudio {
                 }
             }
             "SET" => {
-                if self.tabs[i].scene.document.layers.contains(&arg(1)) {
+                if self.tabs[i].scene.session.document.layers.contains(&arg(1)) {
                     let _ = self.set_current_layer_name(i, &arg(1));
                 } else {
                     self.command_line
@@ -1572,7 +1754,7 @@ impl OpenCADStudio {
             "LTYPE" => {
                 let linetype = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .line_types
                     .iter()
                     .find(|lt| lt.name.eq_ignore_ascii_case(&arg(1)))
@@ -1602,7 +1784,7 @@ impl OpenCADStudio {
             }
             "TRANSPARENCY" => {
                 let value = arg(1);
-                let Ok(percent) = value.trim().parse::<f64>() else {
+                let Some(percent) = factor(&value) else {
                     self.command_line
                         .push_error(crate::t!("LAYER: transparency must be 0-100.").as_ref());
                     return Task::none();
@@ -1631,7 +1813,7 @@ impl OpenCADStudio {
                     if name.is_empty() || name.eq_ignore_ascii_case("BYLAYER") {
                         document::Handle::NULL
                     } else {
-                        let found = self.tabs[i].scene.document.objects.iter().find_map(
+                        let found = self.tabs[i].scene.session.document.objects.iter().find_map(
                             |(handle, object)| match object {
                                 document::objects::ObjectType::Material(m)
                                     if m.name.eq_ignore_ascii_case(&name) =>
@@ -1662,9 +1844,8 @@ impl OpenCADStudio {
                     style
                 };
                 let names = self.listed_layers(i, &arg(2));
-                self.edit_layers(i, "LAYER PLOTSTYLE", &names, move |layer| {
-                    layer.plot_style = style.clone()
-                });
+                let style = if style.is_empty() { "Normal".to_string() } else { style };
+                self.set_layers_plot_style(i, &names, &style);
             }
             "PLOT" => {
                 let names = self.listed_layers(i, &arg(2));
@@ -1717,12 +1898,12 @@ impl OpenCADStudio {
             _ => {}
         }
         let [name, font, height, width, oblique, backwards, upside_down, vertical, annotative, orientation] =
-            std::array::from_fn(|n| arg(n));
+            std::array::from_fn(arg);
         // The style, its orientation flag and the current style are one undo
         // step.
         let before = self.capture_style_state(false);
         let dirty_before = self.tabs[i].dirty;
-        let doc = &mut self.tabs[i].scene.document;
+        let doc = &mut self.tabs[i].scene.session.document;
         if doc.text_styles.get(&name).is_none() {
             let mut style = document::tables::TextStyle::new(&name);
             style.handle = doc.allocate_handle();
@@ -1757,9 +1938,10 @@ impl OpenCADStudio {
             }
             *style = draft.resolved();
             style.is_shape_file = false;
-            style.height = height.parse().unwrap_or(0.0);
-            style.width_factor = width.parse().unwrap_or(1.0);
-            style.oblique_angle = oblique.parse::<f64>().unwrap_or(0.0).to_radians();
+            style.height = crate::entities::common::parse_typed_length(&height).unwrap_or(0.0);
+            style.width_factor = factor(&width).unwrap_or(1.0);
+            style.oblique_angle =
+                crate::entities::common::parse_typed_angle(&oblique).unwrap_or(0.0);
             style.flags.backward = backwards == "Y";
             style.flags.upside_down = upside_down == "Y";
             style.is_vertical = vertical == "Y";
@@ -1775,7 +1957,7 @@ impl OpenCADStudio {
         self.tabs[i].scene.invalidate_text_style_dependencies(&name);
         let after = self.capture_style_state(false);
         self.commit_style_undo(i, before, after, Vec::new(), dirty_before, None);
-        let _ = self.on_ribbon_style_changed(crate::modules::StyleKey::TextStyle, name.clone());
+        let _ = self.apply_ribbon_style_changed(crate::modules::StyleKey::TextStyle, name.clone());
         self.command_line
             .push_output(&trp!("text-style", "now-current", name = name));
     }
@@ -1784,7 +1966,7 @@ impl OpenCADStudio {
     /// from line `from` on. The list stops every 22 lines (even inside a
     /// style's lines) at "Press ENTER to continue:", whose answer lists on.
     fn list_text_styles(&mut self, i: usize, pattern: &str, from: usize) {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let mut styles: Vec<&document::tables::TextStyle> = doc
             .text_styles
             .iter()
@@ -1810,13 +1992,12 @@ impl OpenCADStudio {
                 )
             };
             lines.push(format!("{head}{}{font}", " ".repeat(pad)));
-            let places = doc.header.angular_unit_precision.clamp(0, 8) as usize;
             lines.push(trp!(
                 "text-style",
                 "list-values",
-                height = format!("{:.4}", style.height),
-                width = format!("{:.4}", style.width_factor),
-                oblique = format!("{:.*}", places, style.oblique_angle.to_degrees())
+                height = prompt_values::length(style.height),
+                width = prompt_values::decimal(style.width_factor),
+                oblique = prompt_values::angle(style.oblique_angle)
             ));
             let mut generation = Vec::new();
             if style.flags.backward {
@@ -1865,7 +2046,7 @@ impl OpenCADStudio {
 
     /// "Current dimension style: X   Annotative: No".
     fn push_current_dimstyle(&mut self, i: usize) {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let current = doc.header.current_dimstyle_name.clone();
         let annotative = crate::scene::annotative::dim_style_is_annotative(doc, &current);
         let yes_no = if annotative {
@@ -1891,7 +2072,7 @@ impl OpenCADStudio {
             // annotative setting asked for, and made current.
             "ANNOTATIVE" => {
                 self.dash_dimstyle(i, &["SAVE".to_string(), name.clone()]);
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 if let Some(style) = doc.dim_styles.get_mut(&name) {
                     style.annotative = arg(2) == "1";
                     self.tabs[i].scene.invalidate_dim_style_dependencies(&name);
@@ -1923,10 +2104,10 @@ impl OpenCADStudio {
                 if handles.is_empty() {
                     return;
                 }
-                let current = scene.document.header.current_dimstyle_name.clone();
+                let current = scene.session.document.header.current_dimstyle_name.clone();
                 self.push_undo_snapshot(i, "DIMSTYLE APPLY");
                 for &handle in &handles {
-                    let doc = &mut self.tabs[i].scene.document;
+                    let doc = &mut self.tabs[i].scene.session.document;
                     if let Some(document::EntityType::Dimension(dimension)) =
                         doc.get_entity_mut(handle)
                     {
@@ -1935,7 +2116,7 @@ impl OpenCADStudio {
                     crate::entities::dim_override::replace(doc, handle, Vec::new());
                 }
                 self.invalidate_property_targets(i, &handles);
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 self.tabs[i].dirty = true;
                 self.refresh_properties();
             }
@@ -1961,13 +2142,13 @@ impl OpenCADStudio {
                         }
                         _ => None,
                     });
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 if let Some(style) = style {
                     self.dash_dimstyle(i, &["RESTORE".to_string(), style]);
                 }
             }
             "SAVE" => {
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let current = doc.header.current_dimstyle_name.clone();
                 let Some(mut style) = doc.dim_styles.get(&current).cloned() else {
                     self.command_line
@@ -1976,7 +2157,7 @@ impl OpenCADStudio {
                 };
                 let undo =
                     self.begin_dim_style_undo(i, "DIMSTYLE SAVE", std::slice::from_ref(&name));
-                let doc = &mut self.tabs[i].scene.document;
+                let doc = &mut self.tabs[i].scene.session.document;
                 match doc.dim_styles.get_mut(&name) {
                     Some(existing) => {
                         style.name = existing.name.clone();
@@ -1992,12 +2173,12 @@ impl OpenCADStudio {
                 self.tabs[i].dirty = true;
                 self.tabs[i].scene.invalidate_dim_style_dependencies(&name);
                 self.commit_dim_style_undo(i, undo);
-                let _ = self.on_ribbon_style_changed(crate::modules::StyleKey::DimStyle, name);
+                let _ = self.apply_ribbon_style_changed(crate::modules::StyleKey::DimStyle, name);
             }
             "RESTORE" => {
                 let found = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .dim_styles
                     .iter()
                     .find(|style| style.name.eq_ignore_ascii_case(&name))
@@ -2016,7 +2197,7 @@ impl OpenCADStudio {
             "RENAME" => {
                 let new_name = arg(2);
                 if new_name.trim().is_empty() {
-                    self.command_line.push_info(
+                    self.command_line.push_error(
                         crate::t!("Usage: -DIMSTYLE RENAME <old> <new>").as_ref(),
                     );
                     return;
@@ -2024,7 +2205,7 @@ impl OpenCADStudio {
                 let Some(old_name) = self
                     .tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .dim_styles
                     .iter()
                     .find(|style| style.name.eq_ignore_ascii_case(&name))
@@ -2038,7 +2219,7 @@ impl OpenCADStudio {
                 if self
                     .tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .dim_styles
                     .iter()
                     .any(|style| style.name.eq_ignore_ascii_case(&new_name))
@@ -2054,14 +2235,14 @@ impl OpenCADStudio {
                 match self
                     .tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .dim_styles
                     .rename(&old_name, new_name.clone())
                 {
                     Ok(()) => {
                         let restyle: Vec<document::Handle> = self.tabs[i]
                             .scene
-                            .document
+                            .session.document
                             .entities()
                             .filter_map(|entity| match entity {
                                 document::EntityType::Dimension(dimension)
@@ -2075,7 +2256,7 @@ impl OpenCADStudio {
                         let mut restyled = 0usize;
                         for handle in &restyle {
                             if let Some(document::EntityType::Dimension(dimension)) =
-                                self.tabs[i].scene.document.get_entity_mut(*handle)
+                                self.tabs[i].scene.session.document.get_entity_mut(*handle)
                             {
                                 dimension.base_mut().style_name = new_name.clone();
                                 restyled += 1;
@@ -2084,12 +2265,12 @@ impl OpenCADStudio {
                         }
                         if self.tabs[i]
                             .scene
-                            .document
+                            .session.document
                             .header
                             .current_dimstyle_name
                             .eq_ignore_ascii_case(&old_name)
                         {
-                            let _ = self.on_ribbon_style_changed(
+                            let _ = self.apply_ribbon_style_changed(
                                 crate::modules::StyleKey::DimStyle,
                                 new_name.clone(),
                             );
@@ -2117,13 +2298,12 @@ impl OpenCADStudio {
                         );
                     }
                 }
-                return;
             }
             "DELETE" => {
                 let Some(style_name) = self
                     .tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .dim_styles
                     .iter()
                     .find(|style| style.name.eq_ignore_ascii_case(&name))
@@ -2136,7 +2316,7 @@ impl OpenCADStudio {
                 };
                 let current = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .header
                     .current_dimstyle_name
                     .clone();
@@ -2152,7 +2332,7 @@ impl OpenCADStudio {
                 }
                 let in_use = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .entities()
                     .filter(|entity| {
                         matches!(entity, document::EntityType::Dimension(dimension)
@@ -2175,16 +2355,15 @@ impl OpenCADStudio {
                     "DIMSTYLE DELETE",
                     std::slice::from_ref(&style_name),
                 );
-                let _ = self.tabs[i].scene.document.dim_styles.remove(&style_name);
+                let _ = self.tabs[i].scene.session.document.dim_styles.remove(&style_name);
                 self.commit_dim_style_undo(i, pending);
                 self.tabs[i].dirty = true;
                 self.tabs[i].scene.invalidate_dim_style_dependencies(&style_name);
                 let _ =
-                    self.on_ribbon_style_changed(crate::modules::StyleKey::DimStyle, current);
+                    self.apply_ribbon_style_changed(crate::modules::StyleKey::DimStyle, current);
                 self.command_line.push_output(
                     crate::tf!("DIMSTYLE: '{}' deleted.", style_name).as_ref(),
                 );
-                return;
             }
             "VARIABLES" => {
                 if args.len() >= 4 {
@@ -2195,7 +2374,7 @@ impl OpenCADStudio {
                     let Some(style_name) = self
                         .tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .dim_styles
                         .iter()
                         .find(|s| s.name.eq_ignore_ascii_case(&name))
@@ -2212,7 +2391,7 @@ impl OpenCADStudio {
                         std::slice::from_ref(&style_name),
                     );
                     let result = {
-                        let doc = &mut self.tabs[i].scene.document;
+                        let doc = &mut self.tabs[i].scene.session.document;
                         // Owned lookup tables: the closures that resolve block
                         // and text-style names hold nothing borrowed from the
                         // document, so the style table can be borrowed mutably.
@@ -2228,23 +2407,25 @@ impl OpenCADStudio {
                                 .collect();
                         let resolve_block = move |text: &str| block_names.get(&text.to_lowercase()).cloned();
                         let resolve_style = move |text: &str| text_style_names.get(&text.to_lowercase()).cloned();
-                        match doc.dim_styles.get_mut(&style_name) {
-                            Some(s) => Some(crate::app::dim_variables::set(
+                        let spacing = doc.dim_styles.get(&style_name).map(|s| s.dimdli);
+                        let set = doc.dim_styles.get_mut(&style_name).map(|s| crate::app::dim_variables::set(
                                 s,
                                 &variable,
                                 arg(3).trim(),
                                 &resolve_block,
                                 &resolve_style,
-                            )),
-                            None => None,
+                            ));
+                        if let Some(was) = spacing {
+                            crate::scene::creation_style::follow_style_dimdli(doc, &style_name, was);
                         }
+                        set
                     };
                     match result {
                         Some(Ok((_old, new_value))) => {
                             self.commit_dim_style_undo(i, pending);
                             self.tabs[i].dirty = true;
                             self.tabs[i].scene.invalidate_dim_style_dependencies(&style_name);
-                            let _ = self.on_ribbon_style_changed(
+                            let _ = self.apply_ribbon_style_changed(
                                 crate::modules::StyleKey::DimStyle,
                                 style_name.clone(),
                             );
@@ -2273,7 +2454,7 @@ impl OpenCADStudio {
                     }
                     return;
                 }
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let Some(s) = doc.dim_styles.get(&name) else {
                     self.command_line
                         .push_error(crate::tf!("DIMSTYLE: '{}' not found.", name).as_ref());
@@ -2288,12 +2469,12 @@ impl OpenCADStudio {
                 let first_name = name.clone();
                 let second_name = arg(2);
                 if second_name.is_empty() {
-                    self.command_line.push_info(
+                    self.command_line.push_error(
                         crate::t!("Usage: -DIMSTYLE COMPARE <first> <second>").as_ref(),
                     );
                     return;
                 }
-                let doc = &self.tabs[i].scene.document;
+                let doc = &self.tabs[i].scene.session.document;
                 let Some(first) = doc
                     .dim_styles
                     .iter()
@@ -2316,21 +2497,12 @@ impl OpenCADStudio {
                     );
                     return;
                 };
-                let fields: Vec<(&str, String, String)> = crate::app::dim_variables::DIM_VARIABLES
-                    .iter()
-                    .map(|variable| {
-                        (
-                            variable.name,
-                            crate::app::dim_variables::get(&first, variable.name)
-                                .unwrap_or_default(),
-                            crate::app::dim_variables::get(&second, variable.name)
-                                .unwrap_or_default(),
-                        )
-                    })
-                    .collect();
                 let mut differences = 0;
-                for (var, first, second) in fields {
-                    if first != second {
+                for variable in crate::app::dim_variables::DIM_VARIABLES {
+                    let var = variable.name;
+                    if let Some((first, second)) =
+                        crate::app::dim_variables::difference(&first, &second, var)
+                    {
                         differences += 1;
                         self.command_line.push_output(
                             crate::tf!(
@@ -2353,18 +2525,17 @@ impl OpenCADStudio {
                         .as_ref(),
                     );
                 }
-                return;
             }
             _ => {
                 let current = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .header
                     .current_dimstyle_name
                     .clone();
                 let names: Vec<String> = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .dim_styles
                     .iter()
                     .filter(|style| listed(&style.name, &name))
@@ -2397,19 +2568,46 @@ impl OpenCADStudio {
                 .push_error(crate::tf!("Layout '{}' does not exist", name).as_ref());
             Task::none()
         };
-        match arg(0).as_str() {
+        let option = match arg(0).to_ascii_uppercase().as_str() {
+            "C" => "COPY".to_string(),
+            "D" => "DELETE".to_string(),
+            "N" => "NEW".to_string(),
+            "T" => "TEMPLATE".to_string(),
+            "R" => "RENAME".to_string(),
+            "S" => "SET".to_string(),
+            other => other.to_string(),
+        };
+        match option.as_str() {
+            "TEMPLATE" if arg(1).is_empty() => Task::perform(
+                async {
+                    let handle = crate::sys::file_dialog()
+                        .set_title(crate::t!("Select Template").as_ref())
+                        .add_filter(crate::t!("Drawing").as_ref(), &["dwt", "dwg", "dxf"])
+                        .pick_file()
+                        .await?;
+                    Some(crate::sys::handle_path(&handle))
+                },
+                |path| match path {
+                    Some(path) => Message::Command(format!(
+                        "-LAYOUT {}",
+                        serde_json::json!(["TEMPLATE", path.to_string_lossy(), "*"])
+                    )),
+                    None => Message::Noop,
+                },
+            ),
+            "TEMPLATE" => self.insert_template_layouts(&arg(1), &arg(2)),
             "COPY" => match find(&arg(1)) {
                 Some(source) => self.copy_layout_named(source, Some(arg(2))),
                 None => missing(self, &arg(1)),
             },
             "DELETE" => match find(&arg(1)).filter(|name| name != "Model") {
-                Some(name) => self.update(Message::LayoutDelete(name)),
+                Some(name) => self.update(Message::Layout(LayoutMsg::Delete(name))),
                 None => missing(self, &arg(1)),
             },
-            "NEW" => self.create_layout_named(Some(arg(1))),
+            "NEW" => self.create_layout_named(Some(arg(1)).filter(|name| !name.is_empty())),
             "RENAME" => match find(&arg(1)).filter(|name| name != "Model") {
                 Some(old) => {
-                    self.layout_rename_state = Some((old, arg(2)));
+                    self.layout_ui.layout_rename_state = Some((old, arg(2)));
                     self.on_layout_rename_commit()
                 }
                 None => missing(self, &arg(1)),
@@ -2450,6 +2648,11 @@ impl OpenCADStudio {
     }
 }
 
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 110,
+    dispatch: |app, cmd, i| app.dispatch_dash(cmd, i),
+});
+
 #[cfg(test)]
 mod tests {
     use crate::app::{Message, OpenCADStudio};
@@ -2466,13 +2669,13 @@ mod tests {
             "-STYLE ROMANS romans.shx 0 1 0 N N N",
             "-RENAME LA TMP1 KEEP",
         ] {
-            let _ = app.update(Message::ScriptLine(line.into()));
+            let _ = app.update(Message::Script(crate::ui::messages::ScriptMsg::Line(line.into())));
             assert!(
                 app.tabs[app.active_tab].active_cmd.is_none(),
                 "{line} still asks"
             );
         }
-        let doc = &app.tabs[app.active_tab].scene.document;
+        let doc = &app.tabs[app.active_tab].scene.session.document;
         let layer = doc.layers.get("SCANTEST").expect("-LAYER Make");
         assert_eq!(layer.color, document::types::Color::Index(1));
         assert_eq!(doc.header.current_layer_name, "SCANTEST");
@@ -2483,5 +2686,117 @@ mod tests {
             "romans.shx"
         );
         assert_eq!(doc.header.current_text_style_name, "ROMANS");
+    }
+}
+
+#[cfg(test)]
+mod typed_unit_tests {
+    use super::*;
+
+    #[test]
+    fn a_linetype_pattern_and_a_factor_read_with_units() {
+        let saved = crate::entities::common::unit_context();
+        crate::entities::common::set_unit_context(crate::entities::common::UnitContext {
+            insunits: 4,
+            ..saved
+        });
+        let pattern = parse_linetype_pattern("1cm,-2.5mm,0");
+        crate::entities::common::set_unit_context(saved);
+        assert_eq!(pattern, Some(vec![10.0, -2.5, 0.0]));
+        assert_eq!(factor("=100/4"), Some(25.0));
+        assert_eq!(factor("2m"), None);
+    }
+
+    /// Architectural lengths to 1/4", angles in gradians.
+    fn architectural() -> crate::entities::common::UnitContext {
+        crate::entities::common::UnitContext {
+            lunits: 4,
+            luprec: 2,
+            aunits: 2,
+            auprec: 0,
+            dimzin: 0,
+            ..crate::entities::common::unit_context()
+        }
+    }
+
+    /// -STYLE offers the height as a length, the width as a plain factor and
+    /// the obliquing angle in the drawing's angle unit. Enter keeps the
+    /// stored values, whatever the prompts show.
+    #[test]
+    fn style_defaults_follow_the_drawing_units() {
+        use crate::command::CadCommand;
+        let saved = crate::entities::common::unit_context();
+        crate::entities::common::set_unit_context(architectural());
+        let mut command = ScriptPromptCommand::new(
+            "-STYLE",
+            style_flow(StyleFlowContext {
+                current: "NOTES".into(),
+                styles: vec![StyleDefaults {
+                    name: "NOTES".into(),
+                    font: "txt".into(),
+                    height: 18.0,
+                    width: 1.5,
+                    oblique: 9.0,
+                    annotative: false,
+                    orientation: false,
+                    true_type: false,
+                }],
+                fonts: vec!["txt".into()],
+            }),
+        );
+        command.on_enter();
+        command.on_enter();
+        let mut prompts = Vec::new();
+        for _ in 0..3 {
+            prompts.push(command.prompt());
+            command.on_enter();
+        }
+        command.on_enter();
+        command.on_enter();
+        let last = command.on_enter();
+        crate::entities::common::set_unit_context(saved);
+        assert_eq!(
+            prompts,
+            [
+                "-STYLE  Specify height of text or [Annotative] <1'-6\">:",
+                "-STYLE  Specify width factor <1.50>:",
+                "-STYLE  Specify obliquing angle <10g>:",
+            ]
+        );
+        let crate::command::CmdResult::Dispatch(line) = last else {
+            panic!("the last answer runs -STYLE");
+        };
+        assert!(
+            line.starts_with(r#"-STYLE ["NOTES","txt","18","1.5","9"#),
+            "{line}"
+        );
+    }
+
+    /// The `?` list shows a style's values the way the prompts do.
+    #[test]
+    fn the_style_list_follows_the_drawing_units() {
+        let mut app = OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let i = app.active_tab;
+        let doc = &mut app.tabs[i].scene.session.document;
+        let style = doc.text_styles.get_mut("Standard").expect("Standard");
+        style.height = 18.0;
+        style.width_factor = 1.5;
+        style.oblique_angle = 9f64.to_radians();
+        let saved = crate::entities::common::unit_context();
+        crate::entities::common::set_unit_context(architectural());
+        app.list_text_styles(i, "Standard", 0);
+        crate::entities::common::set_unit_context(saved);
+        assert!(
+            app.command_line.history.iter().any(|entry| entry
+                .text
+                .contains("Height: 1'-6\"  Width factor: 1.50  Obliquing angle: 10g")),
+            "{:?}",
+            app.command_line
+                .history
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>()
+        );
     }
 }

@@ -64,23 +64,23 @@ impl OpenCADStudio {
         }
         bar = bar.push(
             row![
-                touch_button(OPEN, Some(Message::OpenFile)),
+                touch_button(OPEN, Some(Message::FileOpen(crate::ui::messages::FileOpenMsg::OpenFile))),
                 touch_button(
                     UNDO,
                     drawing
-                        .then_some(Message::Undo)
+                        .then_some(Message::History(crate::ui::messages::HistoryMsg::Undo))
                         .filter(|_| !tab.history.undo_stack.is_empty()),
                 ),
                 touch_button(
                     REDO,
                     drawing
-                        .then_some(Message::Redo)
+                        .then_some(Message::History(crate::ui::messages::HistoryMsg::Redo))
                         .filter(|_| !tab.history.redo_stack.is_empty()),
                 ),
                 touch_button(ZOOM_OUT, command("ZOOM OUT")),
                 touch_button(ZOOM_IN, command("ZOOM IN")),
                 touch_button(ZOOM_EXTENTS, command("ZOOM EXTENTS")),
-                touch_button(VIEWS, Some(Message::TogglePhoneViews)),
+                touch_button(VIEWS, Some(Message::Panels(crate::ui::messages::PanelsMsg::TogglePhoneViews))),
             ]
             .spacing(GAP)
             .padding([0.0, PAD]),
@@ -247,7 +247,7 @@ mod tests {
             }
             assert!(matches!(
                 tap(&mut app, button_centre(0, 0), "Open"),
-                Message::OpenFile
+                Message::FileOpen(crate::ui::messages::FileOpenMsg::OpenFile)
             ));
             // Nothing to undo or redo yet, either side of Zoom.
             assert!(click(&mut app, button_centre(1, 0)).is_empty(), "Undo");
@@ -262,9 +262,9 @@ mod tests {
             // The last button shows the views, a row above the first.
             assert!(matches!(
                 tap(&mut app, button_centre(6, 0), "Views"),
-                Message::TogglePhoneViews
+                Message::Panels(crate::ui::messages::PanelsMsg::TogglePhoneViews)
             ));
-            let _ = app.update(Message::TogglePhoneViews);
+            let _ = app.update(Message::Panels(crate::ui::messages::PanelsMsg::TogglePhoneViews));
             {
                 let mut ui = Simulator::with_size(Settings::default(), PHONE, app.view_main());
                 captures(&mut ui, "phone-views");
@@ -278,7 +278,7 @@ mod tests {
             // The first row is still where it was.
             assert!(matches!(
                 tap(&mut app, button_centre(0, 0), "Open again"),
-                Message::OpenFile
+                Message::FileOpen(crate::ui::messages::FileOpenMsg::OpenFile)
             ));
             set_for_this_thread(None);
         });
@@ -301,7 +301,7 @@ mod tests {
             let bottom_corner = click(&mut app, button_centre(0, 0));
             assert!(bottom_corner
                 .iter()
-                .all(|message| !matches!(message, Message::OpenFile | Message::TogglePhoneViews)));
+                .all(|message| !matches!(message, Message::FileOpen(crate::ui::messages::FileOpenMsg::OpenFile) | Message::Panels(crate::ui::messages::PanelsMsg::TogglePhoneViews))));
 
             set_for_this_thread(Some(Chrome::Full));
             assert!(offers(&app, Size::new(1280.0, 720.0), "Model"));

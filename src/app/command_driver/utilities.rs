@@ -1,4 +1,6 @@
 use super::*;
+use crate::command::result::DocumentEdit;
+use crate::ui::command_line::CommandLineMsg;
 
 /// Whether a command's first point may align the UCS to a solid face. Commands
 /// that only pick points to measure a displacement or locate an edit have no
@@ -39,7 +41,7 @@ impl OpenCADStudio {
             );
             return true;
         }
-        let Some(layer) = self.tabs[i].scene.locked_layer_name(handle) else {
+        let Some(layer) = self.tabs[i].scene.session.locked_layer_name(handle) else {
             return false;
         };
         self.command_line.push_info(
@@ -50,10 +52,31 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn refresh_area_preview(&mut self, i: usize) {
+        // HATCHEDIT Remove boundaries: the hatch shows without the picked
+        // loops before Enter commits them (#5372).
+        let removal = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .and_then(|command| command.hatch_panel())
+            .and_then(|panel| panel.hatch_removal())
+            .map(|(handle, points)| (handle, points.to_vec()));
+        if let Some((handle, points)) = removal {
+            if let Some(document::EntityType::Hatch(mut hatch)) =
+                self.tabs[i].scene.session.document.get_entity(handle).cloned()
+            {
+                crate::modules::draw::draw::hatchedit::remove_hatch_paths_near(&mut hatch, &points);
+                let models = self.tabs[i]
+                    .scene
+                    .edited_hatch_preview(handle, &document::EntityType::Hatch(hatch));
+                self.tabs[i].scene.set_command_preview_hidden(&[handle]);
+                self.tabs[i].scene.set_command_preview_hatches(models);
+                return;
+            }
+        }
         let hatches = self.tabs[i]
             .active_cmd
             .as_ref()
-            .and_then(|command| command.hatch_preview_models());
+            .and_then(|command| command.hatch_panel().and_then(|c| c.hatch_preview_models()));
         if let Some(hatches) = hatches {
             self.tabs[i].scene.set_command_preview_hatches(hatches);
             return;
@@ -61,7 +84,7 @@ impl OpenCADStudio {
         let regions = self.tabs[i]
             .active_cmd
             .as_ref()
-            .and_then(|command| command.area_preview_regions());
+            .and_then(|command| command.host_display().and_then(|c| c.area_preview_regions()));
         if let Some(regions) = regions {
             self.tabs[i].scene.set_area_preview_regions(&regions);
         }
@@ -100,7 +123,7 @@ impl OpenCADStudio {
 
         if let Some(handle) = tab.last_draw_anchor {
             if tab.scene.entity_belongs_to_active_space(handle) {
-                if let Some(point) = tab.scene.document.get_entity(handle).and_then(endpoint) {
+                if let Some(point) = tab.scene.session.document.get_entity(handle).and_then(endpoint) {
                     return point;
                 }
             }
@@ -108,7 +131,7 @@ impl OpenCADStudio {
 
         let recovered = tab
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| {
                 let handle = entity.common().handle;
@@ -130,30 +153,30 @@ impl OpenCADStudio {
         let i = self.active_tab;
         self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].snap_result = None;
-        self.last_point = None;
+        self.point_input.last_point = None;
         // Points collected in the space being left are meaningless in the new
         // one.
         self.clear_accepted_snaps();
-        self.pending_click_snap = None;
+        self.pending.pending_click_snap = None;
         self.snapper.from_point = None;
         self.snapper.clear_tracking();
-        self.otrack_active = None;
-        self.otrack_cross = None;
-        self.otrack_kind = None;
-        self.axis_lock_dir = None;
-        self.angle_override = None;
-        self.dyn_user_reshaped = false;
-        self.dyn_coord_absolute = self.dyn_pointer_absolute;
-        self.dyn_coord_wcs = false;
-        self.grip_hover = None;
-        self.grip_popup = None;
-        self.grip_pending = None;
-        self.visibility_popup = None;
-        self.table_popup = None;
-        self.hover_dwell = None;
-        self.ucs_grip_drag = None;
-        self.ucs_icon_selected = false;
-        self.ucs_icon_hover = false;
+        self.otrack.otrack_active = None;
+        self.otrack.otrack_cross = None;
+        self.otrack.otrack_kind = None;
+        self.keys.axis_lock_dir = None;
+        self.keys.angle_override = None;
+        self.dyn_ui.dyn_user_reshaped = false;
+        self.dyn_ui.dyn_coord_absolute = self.prefs.dyn_pointer_absolute;
+        self.dyn_ui.dyn_coord_wcs = false;
+        self.grip_edit.grip_hover = None;
+        self.grip_edit.grip_popup = None;
+        self.grip_edit.grip_pending = None;
+        self.block_dialogs.visibility_popup = None;
+        self.table_edit_ui.table_popup = None;
+        self.pointer_pulses.hover_dwell = None;
+        self.ucs_icon_ui.ucs_grip_drag = None;
+        self.ucs_icon_ui.ucs_icon_selected = false;
+        self.ucs_icon_ui.ucs_icon_hover = false;
         self.tabs[i].pan_mode = false;
         self.tabs[i].orbit_mode = false;
         self.tabs[i].zoom_dynamic_mode = false;
@@ -194,18 +217,18 @@ impl OpenCADStudio {
         );
         for handle in connected {
             if !self
-                .grip_originals
+                .grip_edit.grip_originals
                 .iter()
                 .any(|(original, _)| *original == handle)
             {
-                if let Some(entity) = self.tabs[i].scene.document.get_entity(handle).cloned() {
-                    self.grip_originals.push((handle, entity));
+                if let Some(entity) = self.tabs[i].scene.session.document.get_entity(handle).cloned() {
+                    self.grip_edit.grip_originals.push((handle, entity));
                 }
             }
-            if !self.grip_preview_handles.contains(&handle) {
-                self.grip_preview_handles.push(handle);
-                if !self.tabs[i].scene.meshes.contains_key(&handle) {
-                    self.tabs[i].scene.preview_hidden.insert(handle);
+            if !self.grip_edit.grip_preview_handles.contains(&handle) {
+                self.grip_edit.grip_preview_handles.push(handle);
+                if !self.tabs[i].scene.models.meshes.contains_key(&handle) {
+                    self.tabs[i].scene.previews.preview_hidden.insert(handle);
                 }
             }
         }
@@ -215,7 +238,7 @@ impl OpenCADStudio {
             .flat_map(|target| {
                 self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(target.handle)
                     .map(|entity| {
                         crate::scene::parametric_constraints::grip_solve_anchor_refs(
@@ -227,7 +250,7 @@ impl OpenCADStudio {
                     .unwrap_or_default()
             })
             .collect();
-        let retain_size = self.constraint_solve_mode
+        let retain_size = self.prefs.constraint_solve_mode
             && !driven_refs.is_empty()
             && driven_refs
                 .iter()
@@ -236,30 +259,30 @@ impl OpenCADStudio {
             &touched,
             &driven_refs,
             retain_size,
-            &self.grip_originals,
+            &self.grip_edit.grip_originals,
         );
         for (handle, entity) in solved {
-            if let Some(slot) = self.tabs[i].scene.document.get_entity_mut(handle) {
+            if let Some(slot) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
                 *slot = entity;
             }
         }
     }
 
     pub(in crate::app) fn capture_grip_history_originals(&mut self, i: usize, handles: &[Handle]) {
-        if !self.grip_history_originals.is_empty() {
+        if !self.grip_edit.grip_history_originals.is_empty() {
             return;
         }
-        self.grip_history_originals = handles
+        self.grip_edit.grip_history_originals = handles
             .iter()
             .filter_map(|&handle| {
-                let mut objects = self.tabs[i].scene.solid_history_objects(handle);
+                let mut objects = self.tabs[i].scene.session.solid_history_objects(handle);
                 // An annotative object's per-scale context records follow the
                 // grip too (INSERT attributes, a dimension's points), so the
                 // undo has to put them back with the entity (#3102).
-                if let Some(entity) = self.tabs[i].scene.document.get_entity(handle) {
+                if let Some(entity) = self.tabs[i].scene.session.document.get_entity(handle) {
                     objects.extend(
                         crate::scene::annotative::annotation_context_objects_for_entity(
-                            &self.tabs[i].scene.document,
+                            &self.tabs[i].scene.session.document,
                             entity,
                         ),
                     );
@@ -269,10 +292,42 @@ impl OpenCADStudio {
             .collect();
     }
 
+    /// Write a deferred rigid group drag into the document: the members
+    /// still sit where the document last had them, while the grip has been
+    /// carried to `last_world`. Afterwards the drag is an ordinary live one.
+    pub(in crate::app) fn flush_rigid_grip_drag(&mut self) {
+        if !self.grip_edit.grip_rigid_deferred {
+            return;
+        }
+        self.grip_edit.grip_rigid_deferred = false;
+        self.grip_edit.grip_rigid_hatches = std::sync::Arc::new(Vec::new());
+        let i = self.active_tab;
+        let Some(grip) = self.tabs[i].active_grip.clone() else {
+            return;
+        };
+        let delta = grip.last_world - self.grip_edit.grip_rigid_doc_world;
+        self.grip_edit.grip_rigid_doc_world = grip.last_world;
+        if delta == glam::DVec3::ZERO {
+            return;
+        }
+        for target in &grip.targets {
+            let apply = if target.is_translate {
+                crate::scene::model::object::GripApply::Translate(delta)
+            } else {
+                crate::scene::model::object::GripApply::Absolute(target.last_world)
+            };
+            self.tabs[i].scene.apply_grip(target.handle, target.grip_id, apply);
+        }
+        self.solve_grip_constraints(i, &grip);
+        self.tabs[i].dirty = true;
+        self.refresh_selected_grips();
+    }
+
     pub(in crate::app) fn cancel_active_grip_edit(&mut self) -> bool {
         let i = self.active_tab;
-        self.grip_engage_press = None;
-        self.grip_ctrl_cycle = None;
+        self.grip_edit.grip_engage_press = None;
+        self.grip_edit.grip_held = false;
+        self.grip_edit.grip_ctrl_cycle = None;
         // API v11/v12: a custom plugin-grip drag cancels through the same
         // lifecycle exit every other interruption uses (Esc, another command
         // starting, tab switches): the owning plugin gets the cancel phase
@@ -293,20 +348,24 @@ impl OpenCADStudio {
         // Grip-menu toggles live only as long as the gesture.
         self.tabs[i].grip_copy = false;
         self.tabs[i].grip_base_pending = false;
-        self.tabs[i].scene.table_fill_fields = None;
+        self.tabs[i].scene.table_edit.table_fill_fields = None;
         let had_grip = self.tabs[i].active_grip.take().is_some()
             || had_plugin_grip
-            || self.grip_add_provisional.is_some()
-            || !self.grip_preview_handles.is_empty()
-            || !self.grip_history_originals.is_empty();
+            || self.grip_edit.grip_add_provisional.is_some()
+            || !self.grip_edit.grip_preview_handles.is_empty()
+            || !self.grip_edit.grip_history_originals.is_empty();
         if !had_grip {
             return false;
         }
+        // A typed `<angle` does not outlive the grip it was typed at, nor
+        // does a one-shot snap override.
+        self.keys.angle_override = None;
+        self.snapper.clear_override();
 
         // An Add-Leader arrow being placed is still provisional.
-        if let Some((handle, grip_id)) = self.grip_add_provisional.take() {
+        if let Some((handle, grip_id)) = self.grip_edit.grip_add_provisional.take() {
             use crate::entities::traits::EntityTypeOps;
-            if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
+            if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
                 entity.apply_grip_menu(
                     grip_id,
                     crate::scene::model::object::GripMenuAction::RemoveLeader,
@@ -317,9 +376,9 @@ impl OpenCADStudio {
                 .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
         }
 
-        let handles = std::mem::take(&mut self.grip_preview_handles);
-        let originals = std::mem::take(&mut self.grip_originals);
-        let history_originals = std::mem::take(&mut self.grip_history_originals);
+        let handles = std::mem::take(&mut self.grip_edit.grip_preview_handles);
+        let originals = std::mem::take(&mut self.grip_edit.grip_originals);
+        let history_originals = std::mem::take(&mut self.grip_edit.grip_history_originals);
         let history_handles: rustc_hash::FxHashSet<_> = history_originals
             .iter()
             .map(|(handle, _)| *handle)
@@ -328,7 +387,7 @@ impl OpenCADStudio {
             for (object_handle, object) in objects {
                 self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .objects
                     .insert(object_handle, object);
             }
@@ -339,7 +398,7 @@ impl OpenCADStudio {
             if !history_handles.contains(&handle) {
                 let current = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(handle)
                     .and_then(crate::entities::solid3d::point_of_reference)
                     .map(|point| [point.x, point.y, point.z]);
@@ -356,14 +415,14 @@ impl OpenCADStudio {
                     );
                 }
             }
-            if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
+            if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
                 *entity = original;
             }
         }
         for handle in history_handles {
             let restored = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .solid_history_operation(handle)
                 .cloned()
                 .is_some_and(|operation| {
@@ -374,7 +433,7 @@ impl OpenCADStudio {
             }
         }
         for &handle in &handles {
-            self.tabs[i].scene.preview_hidden.remove(&handle);
+            self.tabs[i].scene.previews.preview_hidden.remove(&handle);
         }
         let changes: Vec<_> = changed_handles
             .into_iter()
@@ -383,13 +442,16 @@ impl OpenCADStudio {
         self.tabs[i]
             .scene
             .bump_entities_after_parametric_solve(&changes);
-        if let Some(dirty_before) = self.grip_dirty_before.take() {
+        if let Some(dirty_before) = self.grip_edit.grip_dirty_before.take() {
             self.tabs[i].dirty = dirty_before;
         }
 
-        self.grip_reference_wires.clear();
-        self.grip_text_verts.clear();
-        self.grip_text_slide = false;
+        self.grip_edit.grip_reference_wires.clear();
+        self.grip_edit.grip_text_verts.clear();
+        self.grip_edit.grip_text_slide = false;
+        self.grip_edit.grip_rigid_translate = false;
+        self.grip_edit.grip_rigid_deferred = false;
+        self.grip_edit.grip_rigid_hatches = std::sync::Arc::new(Vec::new());
         self.tabs[i].scene.clear_preview_wire();
         self.tabs[i].snap_result = None;
         self.refresh_selected_grips();
@@ -444,9 +506,64 @@ impl OpenCADStudio {
         }
 
         self.command_line.input.clear();
-        self.command_line.autocomplete_cursor = None;
+        self.command_line.reset_autocomplete();
         self.command_line.close_history();
         self.reset_space_interaction_state();
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
+    }
+
+    /// Cancel any in-flight interactive command, grip drag, or inline editor on
+    /// `self.active_tab` before switching active focus to another visible
+    /// drawing window, so no command or dynamic input stays stuck on the
+    /// outgoing window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn cancel_active_command_for_window_switch(&mut self) -> Task<Message> {
+        let i = self.active_tab;
+        let mut tasks = Vec::new();
+        let had_interaction = self.tabs[i].active_cmd.is_some()
+            || self.tabs[i].active_grip.is_some()
+            || self.tabs[i].suspended_cmd.is_some()
+            || self.text_inline.is_some()
+            || self.mtext_editor.is_some();
+
+        if let Some(result) = self.tabs[i]
+            .active_cmd
+            .as_mut()
+            .map(|command| command.on_space_change())
+        {
+            tasks.push(self.apply_cmd_result(result));
+            if self.tabs[i].active_cmd.is_some() {
+                tasks.push(self.apply_cmd_result(CmdResult::Cancel));
+            }
+        }
+
+        let _ = self.cancel_active_grip_edit();
+        let _ = self.tabs[i].suspended_cmd.take();
+        if self.text_inline.is_some() {
+            self.text_inline_cancel();
+        }
+        if self.mtext_editor.is_some() {
+            self.mtext_cancel();
+        }
+
+        self.tabs[i].multiple_cmd = None;
+        self.tabs[i].measurement.clear();
+        self.tabs[i].dyn_fields.clear();
+        self.tabs[i].dyn_anchor = None;
+        self.tabs[i].scene.set_hover_highlight(None);
+
+        if had_interaction {
+            self.ribbon.deactivate_tool();
+            self.command_line.input.clear();
+            self.command_line.reset_autocomplete();
+            self.command_line.close_history();
+        }
+        self.reset_space_interaction_state();
+
         if tasks.is_empty() {
             Task::none()
         } else {
@@ -462,7 +579,7 @@ impl OpenCADStudio {
             .active_cmd
             .as_ref()
             .is_some_and(|command| command.name() != "LIMITS")
-            && self.tabs[i].scene.drawing_limit_check_enabled();
+            && self.tabs[i].scene.session.drawing_limit_check_enabled();
         if checks_limits && !self.tabs[i].scene.point_inside_drawing_limits(point) {
             self.command_line
                 .push_error(crate::t!("Outside limits.").as_ref());
@@ -476,7 +593,7 @@ impl OpenCADStudio {
         if self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|command| command.wants_point_pick_context())
+            .is_some_and(|command| command.scene_placement().is_some_and(|c| c.wants_point_pick_context()))
         {
             let scene = &self.tabs[i].scene;
             let size = scene.selection.borrow().view.vp_size;
@@ -495,22 +612,22 @@ impl OpenCADStudio {
                 let (view, eye) = if let Some((camera, _)) = edit {
                     (camera.view_proj_rte(bounds), camera.eye())
                 } else {
-                    let camera = scene.camera.borrow();
+                    let camera = scene.view_state.camera.borrow();
                     (camera.view_proj_rte(bounds), camera.eye())
                 };
                 Some(crate::command::PointPickContext {
                     view,
                     eye,
                     bounds,
-                    aperture_px: crate::ui::overlay::pick_box_aperture_px(self.pick_box),
+                    aperture_px: crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box),
                 })
             } else {
                 None
             };
             let tab = &mut self.tabs[i];
             if let Some(command) = tab.active_cmd.as_mut() {
-                command.set_point_pick_context(context);
-                command.refresh_point_pick_scene(&tab.scene);
+                if let Some(c) = command.scene_placement_mut() { c.set_point_pick_context(context) }
+                if let Some(c) = command.insert_placement_mut() { c.refresh_point_pick_scene(&tab.scene) }
             }
         }
     }
@@ -521,7 +638,11 @@ impl OpenCADStudio {
     /// through, so the routing from input → `on_*` method → `apply_cmd_result`
     /// lives in exactly one place. No-op when no command is active.
     pub(in crate::app) fn feed_command(&mut self, input: StepInput) -> Task<Message> {
-        self.feed_command_consumed(input).0
+        let task = self.feed_command_consumed(input).0;
+        if self.active_tab < self.tabs.len() {
+            self.refresh_picked_faces(self.active_tab);
+        }
+        task
     }
 
     /// Keeps only associative dimensions in a completed selection when the
@@ -535,7 +656,7 @@ impl OpenCADStudio {
         if !self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|command| command.selection_keeps_associative_dimensions())
+            .is_some_and(|command| command.selection_options().is_some_and(|c| c.selection_keeps_associative_dimensions()))
         {
             return StepInput::SelectionComplete(handles);
         }
@@ -543,12 +664,12 @@ impl OpenCADStudio {
             // A dimension that already drives a constraint is not one to
             // convert either.
             crate::scene::parametric_constraints::dynamic_dimension_constraint(
-                &self.tabs[i].scene.parametric_constraints,
+                &self.tabs[i].scene.session.parametric_constraints,
                 *handle,
             )
             .is_none()
                 && crate::scene::dimension_assoc::constraint_from_associative_dimension(
-                    &self.tabs[i].scene.document,
+                    &self.tabs[i].scene.session.document,
                     *handle,
                 )
                 .is_some()
@@ -582,13 +703,13 @@ impl OpenCADStudio {
         if !self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|command| command.selection_keeps_block_references())
+            .is_some_and(|command| command.selection_options().is_some_and(|c| c.selection_keeps_block_references()))
         {
             return StepInput::SelectionComplete(handles);
         }
         let (kept, dropped): (Vec<Handle>, Vec<Handle>) = handles.into_iter().partition(|h| {
             matches!(
-                self.tabs[i].scene.document.get_entity(*h),
+                self.tabs[i].scene.session.document.get_entity(*h),
                 Some(document::EntityType::Insert(_))
             )
         });
@@ -617,17 +738,17 @@ impl OpenCADStudio {
         let Some(keep) = self.tabs[i]
             .active_cmd
             .as_ref()
-            .and_then(|command| command.selection_entity_filter())
+            .and_then(|command| command.selection_options().and_then(|c| c.selection_entity_filter()))
         else {
             return StepInput::SelectionComplete(handles);
         };
         let reports = self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|command| command.selection_entity_filter_reports());
+            .is_some_and(|command| command.selection_options().is_some_and(|c| c.selection_entity_filter_reports()));
         let (kept, dropped): (Vec<Handle>, Vec<Handle>) = handles
             .into_iter()
-            .partition(|h| self.tabs[i].scene.document.get_entity(*h).is_some_and(keep));
+            .partition(|h| self.tabs[i].scene.session.document.get_entity(*h).is_some_and(keep));
         for handle in &dropped {
             self.tabs[i].scene.deselect_entity(*handle);
         }
@@ -658,14 +779,14 @@ impl OpenCADStudio {
         if !self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|command| command.selection_drops_locked_point_clouds())
+            .is_some_and(|command| command.selection_options().is_some_and(|c| c.selection_drops_locked_point_clouds()))
         {
             return StepInput::SelectionComplete(handles);
         }
         let (dropped, kept): (Vec<Handle>, Vec<Handle>) = handles.into_iter().partition(|h| {
             self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(*h)
                 .is_some_and(crate::scene::is_locked_point_cloud)
         });
@@ -700,7 +821,7 @@ impl OpenCADStudio {
         if !self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|command| command.selection_rejects_locked_layers())
+            .is_some_and(|command| command.selection_options().is_some_and(|c| c.selection_rejects_locked_layers()))
         {
             return StepInput::SelectionComplete(handles);
         }
@@ -729,49 +850,36 @@ impl OpenCADStudio {
     /// Group selection: a pick or window of a gathering prompt takes every
     /// member of each selectable group it touches, when removing too, and
     /// the report counts those groups. Group by name is reported without.
-    fn apply_group_pick(&mut self, input: StepInput) -> StepInput {
-        self.last_pick_groups = 0;
-        let named = std::mem::take(&mut self.selection_group_named);
+    fn apply_group_pick(&mut self) -> bool {
+        self.point_input.last_pick_groups = 0;
+        let named = std::mem::take(&mut self.selection_ui.selection_group_named);
         let i = self.active_tab;
-        let (StepInput::SelectionComplete(_), Some((picked, remove))) =
-            (&input, self.last_pick.as_ref())
-        else {
-            return input;
+        let Some((picked, remove)) = self.point_input.last_pick.as_ref() else {
+            return false;
         };
         if named
             || !self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|c| c.is_selection_gathering())
+                .is_some_and(|c| c.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()))
         {
-            return input;
+            return false;
         }
         let remove = *remove;
-        let groups = self.tabs[i].scene.selectable_groups_touching(picked);
+        let (expanded, groups) = self.tabs[i].scene.expand_selectable_group_pick(picked);
         if groups == 0 {
-            return input;
+            return false;
         }
-        let expanded: Vec<Handle> = self.tabs[i]
-            .scene
-            .handles_expanded_for_selectable_groups(picked)
-            .into_iter()
-            .collect();
+        let expanded: Vec<_> = expanded.into_iter().collect();
         if remove {
             self.tabs[i].scene.deselect_entities(&expanded);
         } else {
             self.tabs[i].scene.select_entities(&expanded);
         }
-        self.last_pick = Some((expanded, remove));
-        self.last_pick_groups = groups;
-        self.refresh_properties();
-        StepInput::SelectionComplete(
-            self.tabs[i]
-                .scene
-                .selected_entities()
-                .into_iter()
-                .map(|(h, _)| h)
-                .collect(),
-        )
+        self.point_input.last_pick = Some((expanded, remove));
+        self.point_input.last_pick_groups = groups;
+        self.queue_properties_refresh(i);
+        true
     }
 
     fn report_selection_found(&mut self, input: &StepInput) -> Option<usize> {
@@ -779,52 +887,56 @@ impl OpenCADStudio {
             return None;
         };
         // A pick belongs to this step only; never to a later one.
-        let last_pick = self.last_pick.take();
+        let last_pick = self.point_input.last_pick.take();
         let command = self.tabs[self.active_tab].active_cmd.as_ref()?;
-        if !command.is_selection_gathering() {
+        if !command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()) {
             return None;
         }
         let key = &**command as *const dyn crate::command::CadCommand as *const () as usize;
-        if std::mem::take(&mut self.selection_undoing) {
+        if std::mem::take(&mut self.selection_ui.selection_undoing) {
             return Some(key);
         }
-        // The first count of a prompt has no total; every later one has,
-        // even when the set has emptied.
-        let first = !matches!(&self.selection_report, Some((k, _)) if *k == key);
-        let previous: rustc_hash::FxHashSet<Handle> = match &self.selection_report {
-            Some((k, previous)) if *k == key => previous.iter().copied().collect(),
-            _ => Default::default(),
-        };
+        let report = self.selection_ui.selection_report.as_ref()
+            .filter(|report| report.command == key);
+        let empty = rustc_hash::FxHashSet::default();
+        let previous = report.map_or(&empty, |report| &report.handles);
         let now: rustc_hash::FxHashSet<Handle> = handles.iter().copied().collect();
-        let total = now.len();
-        // What the step picked: its own objects when the pick says so, else
-        // what the selection gained or lost.
-        let (picked, remove) = match last_pick {
+        // The report counts the picked objects, including duplicates and misses.
+        let (picked, remove): (rustc_hash::FxHashSet<_>, _) = match last_pick {
             Some((picked, remove)) => (picked.into_iter().collect(), remove),
             None => {
-                let lost: rustc_hash::FxHashSet<Handle> =
-                    previous.difference(&now).copied().collect();
+                let lost: rustc_hash::FxHashSet<_> = previous.difference(&now).copied().collect();
                 if lost.is_empty() {
-                    (now.difference(&previous).copied().collect(), false)
+                    (now.difference(previous).copied().collect(), false)
                 } else {
                     (lost, true)
                 }
             }
         };
-        let found = picked.len();
-        let known = picked.intersection(&previous).count();
-        if self.selection_undo.0 != key {
-            self.selection_undo = (key, Vec::new());
+        let undo = picked.iter().copied()
+            .filter(|handle| previous.contains(handle) == remove)
+            .collect();
+        self.record_selection_pick(
+            key, picked.len(), now.len(), report.is_none(), remove, undo,
+        );
+        Some(key)
+    }
+
+    fn record_selection_pick(
+        &mut self,
+        key: usize,
+        found: usize,
+        total: usize,
+        first: bool,
+        remove: bool,
+        undo: Vec<Handle>,
+    ) {
+        let known = if remove { undo.len() } else { found - undo.len() };
+        if self.selection_ui.selection_undo.0 != key {
+            self.selection_ui.selection_undo = (key, Vec::new());
         }
-        self.selection_undo.1.push((
-            picked
-                .iter()
-                .copied()
-                .filter(|handle| previous.contains(handle) == remove)
-                .collect(),
-            remove,
-        ));
-        let groups = std::mem::take(&mut self.last_pick_groups);
+        self.selection_ui.selection_undo.1.push((undo, remove));
+        let groups = std::mem::take(&mut self.point_input.last_pick_groups);
         let line = if groups > 0 && found > 0 {
             let groups = if groups == 1 {
                 crate::tf!("{groups} group")
@@ -850,8 +962,119 @@ impl OpenCADStudio {
             crate::tf!("{found} found, {total} total")
         };
         self.command_line.push_info(line.as_ref());
-        self.selection_reprompt = true;
-        Some(key)
+        self.selection_ui.selection_reprompt = true;
+    }
+
+    pub(in crate::app) fn feed_viewport_selection_complete(
+        &mut self,
+        selection_before: (u64, usize),
+    ) -> Task<Message> {
+        self.feed_command_inner(StepInput::SelectionComplete(Vec::new()), Some(selection_before)).0
+    }
+
+    /// The previous report matches the set at the start of this pointer event.
+    /// Check all touched members, including linked entities, before accepting an
+    /// additive or subtractive pick. Replacement and mixed toggles use a snapshot.
+    fn report_viewport_selection_delta(&mut self, (generation_before, count_before): (u64, usize)) -> bool {
+        if self.selection_ui.selection_undoing {
+            return false;
+        }
+        let tab = &self.tabs[self.active_tab];
+        let Some(command) = tab.active_cmd.as_ref().filter(|c| c.selection_entities().is_some_and(|c| c.can_defer_viewport_selection())) else {
+            return false;
+        };
+        let key = &**command as *const dyn crate::command::CadCommand as *const () as usize;
+        let report = self.selection_ui.selection_report.as_ref()
+            .filter(|report| report.command == key);
+        let empty = rustc_hash::FxHashSet::default();
+        let previous = match report {
+            Some(report) if report.generation == generation_before && report.handles.len() == count_before => &report.handles,
+            None if count_before == 0 => &empty,
+            _ => return false,
+        };
+        let first = report.is_none();
+        let Some((picked, remove)) = self.point_input.last_pick.as_ref() else {
+            return false;
+        };
+        let remove = *remove;
+        let selected = &tab.scene.session.selection_set;
+        let mut changed = tab.scene.handles_expanded_for_leader_annotations(picked);
+        changed.retain(|handle| {
+            if remove {
+                previous.contains(handle) && !selected.selected.contains(handle)
+            } else {
+                !previous.contains(handle) && selected.selected.contains(handle)
+            }
+        });
+        let total = selected.selected.len();
+        let expected = if remove {
+            previous.len() - changed.len()
+        } else {
+            previous.len() + changed.len()
+        };
+        if expected != total
+            || (!remove && changed.iter().any(|handle| {
+                tab.scene.session.document.get_entity(*handle).is_none_or(|entity| {
+                    command.selection_options().is_some_and(|options| {
+                        options.selection_drops_locked_point_clouds()
+                            && crate::scene::is_locked_point_cloud(entity)
+                    })
+                })
+            }))
+        {
+            return false;
+        }
+        let picked: rustc_hash::FxHashSet<_> = picked.iter().copied().collect();
+        let undo = picked.iter().copied()
+            .filter(|handle| previous.contains(handle) == remove)
+            .collect();
+        let report = if first {
+            self.selection_ui.selection_report.insert(crate::app::SelectionReport {
+                command: key,
+                generation: generation_before,
+                handles: rustc_hash::FxHashSet::default(),
+                deferred: false,
+            })
+        } else {
+            self.selection_ui.selection_report.as_mut().expect("matched command selection report")
+        };
+        if remove {
+            for handle in changed {
+                report.handles.remove(&handle);
+            }
+        } else {
+            report.handles.extend(changed);
+        }
+        report.generation = selected.membership_generation;
+        report.deferred = true;
+        self.point_input.last_pick = None;
+        self.record_selection_pick(key, picked.len(), total, first, remove, undo);
+        true
+    }
+
+    fn command_selection_handles(&self) -> Vec<Handle> {
+        let scene = &self.tabs[self.active_tab].scene;
+        scene.selected_handles_in_order().into_iter()
+            .filter(|handle| scene.session.document.get_entity(*handle).is_some())
+            .collect()
+    }
+
+    fn sync_deferred_viewport_selection(&mut self) {
+        let i = self.active_tab;
+        let Some(command) = self.tabs[i].active_cmd.as_ref() else {
+            return;
+        };
+        let key = &**command as *const dyn crate::command::CadCommand as *const () as usize;
+        let Some(report) = self.selection_ui.selection_report.as_mut()
+            .filter(|report| report.command == key && report.deferred)
+        else {
+            return;
+        };
+        report.deferred = false;
+        let handles = self.command_selection_handles();
+        if let Some(command) = self.tabs[i].active_cmd.as_mut() {
+            let _ = command.selection_gathering_mut().map_or(CmdResult::Cancel, |cap| cap.on_selection_complete(handles));
+        }
     }
 
     /// Dynamic UCS: a command's first point picked on a planar solid face sets
@@ -864,12 +1087,14 @@ impl OpenCADStudio {
     pub(in crate::app) fn refresh_ducs_face_highlight(&mut self, i: usize, cursor: iced::Point) {
         let command = self.tabs[i].active_cmd.as_ref();
         let ucs_face_pick = command.is_some_and(|command| {
-            command.name() == "UCS" && command.entity_pick_uses_surface_point()
+            command.name() == "UCS" && command.entity_pick_options().is_some_and(|c| c.entity_pick_uses_surface_point())
         });
-        let dynamic = self.dynamic_ucs
-            && self.dynamic_ucs_restore.is_none()
-            && self.last_point.is_none()
-            && command.is_some_and(|command| dynamic_ucs_applies(command.name()));
+        // Not while the command picks an object or a part of one: the face
+        // it would align to is a drawing command's first point's.
+        let dynamic = self.prefs.dynamic_ucs
+            && self.drafting_settings.dynamic_ucs_restore.is_none()
+            && self.point_input.last_point.is_none()
+            && command.is_some_and(|command| dynamic_ucs_applies(command.name()) && !command.needs_entity_pick());
         let wanted = self.tabs[i].editing_model_space() && (ucs_face_pick || dynamic);
         let at = wanted.then(|| {
             let (vw, vh) = self.tabs[i].scene.selection.borrow().view.vp_size;
@@ -880,6 +1105,7 @@ impl OpenCADStudio {
             )
         });
         self.tabs[i].scene.set_ducs_face_at(at);
+        self.refresh_picked_faces(i);
     }
 
     pub(in crate::app) fn apply_dynamic_ucs(
@@ -887,9 +1113,9 @@ impl OpenCADStudio {
         snapped: Option<glam::DVec3>,
     ) -> Option<glam::DVec3> {
         let i = self.active_tab;
-        if !self.dynamic_ucs
-            || self.dynamic_ucs_restore.is_some()
-            || self.last_point.is_some()
+        if !self.prefs.dynamic_ucs
+            || self.drafting_settings.dynamic_ucs_restore.is_some()
+            || self.point_input.last_point.is_some()
             || !self.tabs[i].editing_model_space()
             || self.tabs[i]
                 .active_cmd
@@ -913,7 +1139,7 @@ impl OpenCADStudio {
             }
         }
         let saved = self.tabs[i].active_ucs.take();
-        self.dynamic_ucs_restore = Some((self.tabs[i].id, saved));
+        self.drafting_settings.dynamic_ucs_restore = Some((self.tabs[i].id, saved));
         self.tabs[i].active_ucs = Some(ucs);
         self.tabs[i].sync_ucs_to_scene();
         self.push_ucs_to_cmd(i);
@@ -928,6 +1154,62 @@ impl OpenCADStudio {
         &mut self,
         input: StepInput,
     ) -> (Task<Message>, bool) {
+        self.feed_command_inner(input, None)
+    }
+
+    pub(in crate::app) fn prepare_hatch_boundaries(&mut self, i: usize, input: &StepInput) {
+        let tab = &mut self.tabs[i];
+        let Some(panel) = tab.active_cmd.as_mut().and_then(|command| command.hatch_panel_mut()) else {
+            return;
+        };
+        let Some(plane) = panel.hatch_boundary_plane(input) else {
+            return;
+        };
+        match input {
+            StepInput::Point(_) => {
+                let sources = tab.scene.boundary_sources_on_screen(plane, 1.0e-6);
+                panel.add_hatch_boundary_sources(sources, true);
+            }
+            StepInput::SelectionComplete(handles) => {
+                let missing: Vec<_> = handles.iter().copied()
+                    .filter(|&handle| panel.hatch_boundary_source_missing(handle))
+                    .collect();
+                let sources = tab.scene.boundary_sources_for_selection(plane, 1.0e-6, &missing);
+                panel.add_hatch_boundary_sources(sources, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn feed_command_inner(
+        &mut self,
+        input: StepInput,
+        viewport_selection_before: Option<(u64, usize)>,
+    ) -> (Task<Message>, bool) {
+        // A COGO point's name asked for the command (point creation settings).
+        if matches!(self.point_ui.point_name, crate::app::civil::PointName::Asking)
+            && self.tabs[self.active_tab].active_cmd.as_ref().is_some_and(|c| c.point_field().is_some())
+        {
+            match &input {
+                StepInput::Text(t) => return (self.take_point_name(&t.clone()), true),
+                StepInput::Enter => return (self.take_point_name(""), true),
+                _ => {}
+            }
+        }
+        // Enter (or Space) on HATCHEDIT with edits on its Hatch panel is the
+        // panel's OK: the edits go onto the hatch. With no edits, or while an
+        // option's own prompt is up, Enter goes to the command as usual.
+        if matches!(input, StepInput::Enter) {
+            let edit = self.tabs[self.active_tab].active_cmd.as_ref().and_then(|command| {
+                let panel = command.hatch_panel()?;
+                panel.hatch_settings()?;
+                panel.hatch_panel_edit().filter(|(_, before, after)| before != after)
+            });
+            if let Some((handle, before, after)) = edit {
+                self.apply_hatch_panel_edit(handle, &before, &after);
+                return (Task::none(), true);
+            }
+        }
         if matches!(input, StepInput::Point(_)) {
             let _ = self.apply_dynamic_ucs(None);
         }
@@ -937,10 +1219,25 @@ impl OpenCADStudio {
         self.push_ucs_to_cmd(self.active_tab);
         // Whatever reaches the command ends a typed window still waiting
         // for its opposite corner.
-        if let Some((_, first)) = self.typed_window_corner.take() {
+        if let Some((_, first)) = self.point_input.typed_window_corner.take() {
             self.close_typed_window_box(self.active_tab, first);
         }
-        let input = self.apply_group_pick(input);
+        let input = if matches!(&input, StepInput::SelectionComplete(_)) {
+            let grouped = self.apply_group_pick();
+            if viewport_selection_before.is_some_and(|before| self.report_viewport_selection_delta(before)) {
+                return (self.apply_cmd_result(CmdResult::NeedPoint), true);
+            }
+            if grouped || viewport_selection_before.is_some() {
+                StepInput::SelectionComplete(self.command_selection_handles())
+            } else {
+                input
+            }
+        } else {
+            if matches!(&input, StepInput::Enter | StepInput::Text(_) | StepInput::EntityPick(..)) {
+                self.sync_deferred_viewport_selection();
+            }
+            input
+        };
         let gathering = self.report_selection_found(&input);
         // A command that takes associative dimensions only keeps just those:
         // the rest leave the selection and the count of what went is reported,
@@ -951,17 +1248,23 @@ impl OpenCADStudio {
         let input = self.filter_locked_layer_selection(input);
         let input = self.filter_command_entity_selection(input);
         if let (Some(key), StepInput::SelectionComplete(kept)) = (gathering, &input) {
-            self.selection_report = Some((key, kept.clone()));
+            let scene = &self.tabs[self.active_tab].scene;
+            self.selection_ui.selection_report = Some(crate::app::SelectionReport {
+                command: key,
+                generation: scene.session.selection_set.membership_generation,
+                handles: kept.iter().copied().collect(),
+                deferred: false,
+            });
         }
         // XCLIP / CLIP learn which chosen references carry a clip already.
         {
             let i = self.active_tab;
             let tab = &mut self.tabs[i];
             if let Some(command) = tab.active_cmd.as_mut() {
-                let document = &tab.scene.document;
-                command.inject_clipped(&|h| {
+                let document = &tab.scene.session.document;
+                if let Some(c) = command.selection_options_mut() { c.inject_clipped(&|h| {
                     crate::scene::pick::xclip::filter_handle(document, h).is_some()
-                });
+                }) }
             }
         }
         // Selection keywords (P / PREVIOUS, L / LAST) consume the token
@@ -1001,7 +1304,7 @@ impl OpenCADStudio {
             if !self.command_point_allowed(i, *point) {
                 return (Task::none(), true);
             }
-            self.angle_override = None;
+            self.keys.angle_override = None;
             // Typed / dynamic-input / headless points carry no snap (unless an
             // override snapped them), but the accepted-snap list must stay
             // index-parallel with the points the command collects.
@@ -1016,10 +1319,10 @@ impl OpenCADStudio {
             let StepInput::Point(point) = &input else {
                 unreachable!("default command start must be a point");
             };
-            self.last_point = Some(*point);
-            self.dyn_user_reshaped = false;
-            self.dyn_coord_absolute = self.dyn_pointer_absolute;
-            self.dyn_coord_wcs = false;
+            self.point_input.last_point = Some(*point);
+            self.dyn_ui.dyn_user_reshaped = false;
+            self.dyn_ui.dyn_coord_absolute = self.prefs.dyn_pointer_absolute;
+            self.dyn_ui.dyn_coord_wcs = false;
             self.sync_dyn_fields();
             self.reset_tracking_after_point();
             self.push_ucs_to_cmd(i);
@@ -1029,7 +1332,7 @@ impl OpenCADStudio {
                 return (Task::none(), true);
             }
             let solid_pick = matches!(
-                self.tabs[i].scene.document.get_entity(*handle),
+                self.tabs[i].scene.session.document.get_entity(*handle),
                 Some(
                     document::EntityType::Solid3D(_)
                         | document::EntityType::Surface(_)
@@ -1044,7 +1347,7 @@ impl OpenCADStudio {
             } else {
                 self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(*handle)
                     .and_then(|entity| {
                         crate::scene::model::sweep_model::extrusion_axis(
@@ -1055,38 +1358,43 @@ impl OpenCADStudio {
                     .map(glam::DVec3::from_array)
             };
             if let Some(command) = self.tabs[i].active_cmd.as_mut() {
-                command.set_entity_pick_direction(direction);
+                if let Some(c) = command.entity_pick_options_mut() { c.set_entity_pick_direction(direction) }
             }
             if self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.inject_before_entity_pick())
+                .is_some_and(|command| command.pick_injection().is_some_and(|c| c.inject_before_entity_pick()))
             {
-                if let Some(entity) = self.tabs[i].scene.document.get_entity(*handle).cloned() {
+                if let Some(entity) = self.tabs[i].scene.session.document.get_entity(*handle).cloned() {
                     let tab = &mut self.tabs[i];
                     if let Some(command) = tab.active_cmd.as_mut() {
-                        command.inject_picked_entity(entity);
-                        command.inject_picked_from(&tab.scene.document);
+                        if let Some(c) = command.pick_injection_mut() { c.inject_picked_entity(entity) }
+                        if let Some(c) = command.pick_injection_mut() { c.inject_picked_from(&tab.scene.session.document) }
                     }
                 }
             }
         }
-        if let StepInput::SelectionComplete(handles) = &input {
+        let selection_entities = match &input {
+            StepInput::SelectionComplete(handles)
+                if self.tabs[i].active_cmd.as_ref().is_some_and(|command| command.selection_entities().is_some_and(|c| c.needs_selection_entities())) => Some(handles),
+            _ => None,
+        };
+        if let Some(handles) = selection_entities {
             let exclude_locked = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.selection_entities_exclude_locked());
+                .is_some_and(|command| command.selection_options().is_some_and(|c| c.selection_entities_exclude_locked()));
             let entities = {
                 let scene = &self.tabs[i].scene;
                 handles
                     .iter()
                     .filter(|handle| !exclude_locked || !scene.is_layer_locked(**handle))
                     .filter_map(|handle| {
-                        scene.document.get_entity(*handle).cloned().map(|entity| {
+                        scene.session.document.get_entity(*handle).cloned().map(|entity| {
                             let surface_area = scene
-                                .meshes
+                                .models.meshes
                                 .get(handle)
-                                .or_else(|| scene.block_meshes.get(handle))
+                                .or_else(|| scene.models.block_meshes.get(handle))
                                 .map(|mesh| mesh.metrics.surface_area);
                             SelectionEntity {
                                 handle: *handle,
@@ -1098,42 +1406,67 @@ impl OpenCADStudio {
                     .collect()
             };
             if let Some(command) = self.tabs[i].active_cmd.as_mut() {
-                command.inject_selection_entities(entities);
+                if let Some(c) = command.selection_entities_mut() { c.inject_selection_entities(entities) }
             }
         }
         self.refresh_command_point_pick_context(i);
-        let ctrl = self.ctrl_down;
-        let shift = self.shift_down;
+        let ctrl = self.keys.ctrl_down;
+        let shift = self.keys.shift_down;
+        self.prepare_hatch_boundaries(i, &input);
         let picked_handle = if let StepInput::EntityPick(h, _) = &input {
             Some(*h)
         } else {
             None
         };
+        // HATCHEDIT starts over on the hatch picked, with its own values.
+        if let Some(handle) = picked_handle.filter(|handle| {
+            !handle.is_null()
+                && self.tabs[i]
+                    .active_cmd
+                    .as_ref()
+                    .is_some_and(|c| c.name() == "HATCHEDIT" && c.needs_entity_pick())
+        }) {
+            if let Some(cmd) = self.hatchedit_on(i, handle) {
+                self.command_line.push_info(&crate::command::CadCommand::prompt(&cmd));
+                self.tabs[i].active_cmd = Some(Box::new(cmd));
+            } else {
+                self.command_line
+                    .push_error(crate::t!("HATCHEDIT: not a hatch entity.").as_ref());
+                self.tabs[i].active_cmd = None;
+            }
+            return (Task::none(), true);
+        }
         let is_escape = matches!(&input, StepInput::Escape);
         let keyed = matches!(&input, StepInput::Text(_) | StepInput::Enter);
         let typed = matches!(&input, StepInput::Text(_));
+        let displacement_target =
+            matches!(&input, StepInput::Enter).then(|| self.first_point_displacement(i)).flatten();
         let (result, panel_updates, moved_step): (Option<CmdResult>, Vec<_>, bool) = {
             let Some(cmd) = self.tabs[i].active_cmd.as_mut() else {
                 return (Task::none(), false);
             };
-            cmd.set_ctrl(ctrl);
-            cmd.set_shift(shift);
+            if let Some(c) = cmd.modifier_keys_mut() { c.set_ctrl(ctrl) }
+            if let Some(c) = cmd.modifier_keys_mut() { c.set_shift(shift) }
             let before = typed.then(|| crate::command::step_signature(cmd.as_ref()));
             let res = match input {
                 StepInput::Point(p) => Some(cmd.on_point(p)),
                 StepInput::Text(s) => {
                     let s = crate::i18n::source_option(&cmd.prompt(), &s).unwrap_or(s);
+                    let s = normalize_global_option_keyword(cmd.as_ref(), &s).unwrap_or(s);
                     cmd.on_text_input(&s)
                 }
                 StepInput::EntityPick(h, p) => Some(cmd.on_entity_pick(h, p)),
-                StepInput::StructurePick(h, p) => Some(cmd.on_structure_pick(h, p)),
-                StepInput::SelectionComplete(hs) => Some(cmd.on_selection_complete(hs)),
-                StepInput::Tangent(o, p) => Some(cmd.on_tangent_point(o, p)),
+                StepInput::StructurePick(h, p) => Some(cmd.object_point_pick_mut().map_or(crate::command::CmdResult::Cancel, |c| c.on_structure_pick(h, p))),
+                StepInput::SelectionComplete(hs) => Some(cmd.selection_gathering_mut().map_or(CmdResult::Cancel, |cap| cap.on_selection_complete(hs))),
+                StepInput::Tangent(o, p) => Some(crate::command::tangent_point(&mut **cmd, o, p)),
                 StepInput::EditorClosed(c) => Some(cmd.on_editor_closed(c)),
-                StepInput::Enter => Some(cmd.on_enter()),
+                StepInput::Enter => Some(match displacement_target {
+                    Some(target) => cmd.on_point(target),
+                    None => cmd.on_enter(),
+                }),
                 StepInput::Escape => Some(cmd.on_escape()),
             };
-            let updates = cmd.take_pending_panel_updates();
+            let updates = cmd.plugin_command_mut().map_or(Vec::new(), |c| c.take_pending_panel_updates());
             // Text a step took without a result (a count, a toggle) still
             // moved the prompt on; read as unclaimed, it was fed again as a
             // distance into the next step (#1571).
@@ -1147,7 +1480,7 @@ impl OpenCADStudio {
         }
         // A committed dimension still needs the snaps its command just let
         // go of (DIM resets its inner command); the commit resyncs (#3203).
-        if !matches!(result, Some(CmdResult::CommitDimension { .. })) {
+        if !matches!(result, Some(CmdResult::Edit(DocumentEdit::CommitDimension { .. }))) {
             self.sync_dimension_snaps(i);
         }
         if is_escape {
@@ -1187,7 +1520,7 @@ impl OpenCADStudio {
             if self.tabs[tab_idx]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.waits_for_read())
+                .is_some_and(|command| command.import_read().is_some_and(|c| c.waits_for_read()))
             {
                 self.tabs[tab_idx].pending_pause_tokens = Some(tokens);
                 break;
@@ -1226,7 +1559,7 @@ impl OpenCADStudio {
     /// terminated as if Enter were pressed. Shared by the GUI command line and
     /// the headless automation feeder so both behave identically.
     pub(in crate::app) fn run_command_line(&mut self, cmd: &str) -> Task<Message> {
-        self.run_command_line_impl(cmd, true, true)
+        self.run_command_line_impl(cmd, true, true, false)
     }
 
     /// `run_command_line` for a caller that sends one command per call. A word
@@ -1235,7 +1568,7 @@ impl OpenCADStudio {
     /// sending `BEDIT CONSTTEST` means one command, and running `CONSTTEST` as
     /// its own command answers with a failure the caller never asked for.
     pub(in crate::app) fn run_one_command_line(&mut self, cmd: &str) -> Task<Message> {
-        self.run_command_line_impl(cmd, true, false)
+        self.run_command_line_impl(cmd, true, false, false)
     }
 
     /// `run_command_line`, with the trailing Enter left off when `finish` is
@@ -1247,13 +1580,193 @@ impl OpenCADStudio {
         cmd: &str,
         finish: bool,
     ) -> Task<Message> {
-        self.run_command_line_impl(cmd, finish, true)
+        self.run_command_line_impl(cmd, finish, true, false)
+    }
+
+    /// Whether a script may run this command line: the one denylist every
+    /// script route (plugin `run_command`, `execute_command`, plugin scripts)
+    /// checks. The alias is resolved first, as the dispatcher does, so a
+    /// user alias (`Q` for `QUIT`) cannot walk past it, and so are the lines
+    /// of a command the user made.
+    pub(in crate::app) fn check_script_command_allowed(&self, line: &str) -> Result<(), String> {
+        self.check_script_line_allowed(line, &mut Vec::new())
+    }
+
+    /// `within`: the user's commands whose lines are being checked.
+    fn check_script_line_allowed(
+        &self,
+        line: &str,
+        within: &mut Vec<String>,
+    ) -> Result<(), String> {
+        fn normalize_script_verb(token: &str) -> String {
+            let stripped = token.trim_start_matches(['\'', '_', '.']);
+            let base = stripped.split(':').next().unwrap_or(stripped);
+            base.to_ascii_uppercase()
+        }
+
+        fn check_denied_script_verb(verb: &str) -> Result<(), String> {
+            const DENIED: &[&str] = &[
+                "QUIT",
+                "EXIT",
+                "CLOSE",
+                "CLOSEALL",
+                "NEW",
+                "QNEW",
+                "OPEN",
+                "OPEN_RECENT",
+                "SAVE",
+                "QSAVE",
+                "SAVEAS",
+                "SAVEALL",
+                "RECOVER",
+                "SCRIPT",
+                "SCR",
+                "RUNSCRIPT",
+                "SCRIPTCOMMANDS",
+            ];
+            if DENIED.contains(&verb) || verb.starts_with("PY_") {
+                Err(format!("the command {verb} cannot be run from a script"))
+            } else {
+                Ok(())
+            }
+        }
+
+        let Some(raw_token) = line.split_whitespace().next() else {
+            return Ok(());
+        };
+        let raw_verb = normalize_script_verb(raw_token);
+        check_denied_script_verb(&raw_verb)?;
+        if let Some(cmd) = self.typed_internal_step(line) {
+            return Err(crate::tf!("Unknown command: {cmd}").to_string());
+        }
+
+        let stripped = raw_token.trim_start_matches(['\'', '_', '.']);
+        let base = stripped.split(':').next().unwrap_or(stripped);
+        let resolved = self
+            .resolve_alias(base)
+            .or_else(|| self.resolve_alias(stripped));
+        let resolved_verb = resolved
+            .as_deref()
+            .and_then(|res| res.split_whitespace().next())
+            .map(normalize_script_verb);
+        if let Some(ref verb) = resolved_verb {
+            check_denied_script_verb(verb)?;
+        }
+
+        let is_setvar = raw_verb.trim_start_matches('-') == "SETVAR"
+            || resolved_verb
+                .as_deref()
+                .is_some_and(|v| v.trim_start_matches('-') == "SETVAR");
+        if is_setvar {
+            let second = resolved
+                .as_deref()
+                .and_then(|res| res.split_whitespace().nth(1))
+                .or_else(|| line.split_whitespace().nth(1));
+            if second.is_some_and(|arg| {
+                arg.trim_start_matches(['\'', '_', '.'])
+                    .eq_ignore_ascii_case("SCRIPTCOMMANDS")
+            }) {
+                return Err(
+                    "the command SETVAR SCRIPTCOMMANDS cannot be run from a script".to_owned(),
+                );
+            }
+        }
+        if !within.contains(&raw_verb) {
+            if let Some(rows) = self.user_command_rows(&raw_verb) {
+                within.push(raw_verb);
+                for row in rows {
+                    // Any word of a row may start the next command.
+                    let mut rest = row.as_str();
+                    while !rest.is_empty() {
+                        self.check_script_line_allowed(rest, within)?;
+                        rest = rest
+                            .split_once(char::is_whitespace)
+                            .map_or("", |(_, rest)| rest.trim_start());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::app) fn run_script_command_line(
+        &mut self,
+        cmd: &str,
+        finish: bool,
+        chain: bool,
+    ) -> Task<Message> {
+        self.script_command_rejected = None;
+        self.run_command_line_impl(cmd, finish, chain, true)
+    }
+
+    /// `INSERT B1 40,20 …` as `-INSERT B1 40,20 …`; `BLOCK` and `TABLE 3 4 …`
+    /// the same. `TABLE INSERTROW 2` stays: it edits the selected table.
+    fn command_line_form(&self, line: &str) -> Option<String> {
+        let (verb, rest) = line.trim_start().split_once(char::is_whitespace)?;
+        let first = rest.split_whitespace().next()?;
+        let verb = self
+            .resolve_alias(verb)
+            .unwrap_or_else(|| verb.to_string())
+            .to_ascii_uppercase();
+        let dashed = match verb.trim_start_matches(['_', '.']) {
+            "INSERT" => "-INSERT",
+            "BLOCK" | "BMAKE" => "-BLOCK",
+            "TABLE" if first.parse::<u32>().is_ok() => "-TABLE",
+            _ => return None,
+        };
+        Some(format!("{dashed} {rest}"))
     }
 
     /// `chain`: words a command that took none leaves behind start the next
     /// command, as a script line (`REGEN CIRCLE 0,0 5`) expects. Off, they stay
     /// unconsumed.
-    fn run_command_line_impl(&mut self, cmd: &str, finish: bool, chain: bool) -> Task<Message> {
+    pub(in crate::app) fn run_command_line_impl(
+        &mut self,
+        cmd: &str,
+        finish: bool,
+        chain: bool,
+        script_restricted: bool,
+    ) -> Task<Message> {
+        // A word alone is a command typed or clicked, unless a script sent it.
+        let fed = u32::from(!finish || script_restricted || quoted_words(cmd).len() > 1);
+        self.fed_lines += fed;
+        let task = self.run_command_line_words(cmd, finish, chain, script_restricted);
+        self.fed_lines -= fed;
+        task
+    }
+
+    fn run_command_line_words(
+        &mut self,
+        cmd: &str,
+        finish: bool,
+        chain: bool,
+        script_restricted: bool,
+    ) -> Task<Message> {
+        // A script or a user command row starts a command as typed; the
+        // command line uppercases the verb on Enter, so do the same here.
+        // An answer to a running command keeps its case.
+        let upper;
+        let starts = self.tabs[self.active_tab].active_cmd.is_none() && self.text_inline.is_none();
+        let cmd = match upper_verb(cmd).filter(|_| starts) {
+            Some(line) => {
+                upper = line;
+                upper.as_str()
+            }
+            None => cmd,
+        };
+        if script_restricted {
+            if !self.prefs.script_commands {
+                let err = "running commands from a script is turned off (SCRIPTCOMMANDS = 0); turn it on at the command line with SCRIPTCOMMANDS 1".to_owned();
+                self.script_command_rejected = Some(err.clone());
+                self.command_line.push_error(&err);
+                return Task::none();
+            }
+            if let Err(err) = self.check_script_command_allowed(cmd) {
+                self.script_command_rejected = Some(err.clone());
+                self.command_line.push_error(&err);
+                return Task::none();
+            }
+        }
         let trimmed = cmd.trim_start();
         if trimmed
             .split_whitespace()
@@ -1264,7 +1777,35 @@ impl OpenCADStudio {
                 &format!("-TABLEDIT{}", &trimmed[8..]),
                 finish,
                 chain,
+                script_restricted,
             );
+        }
+        // The bare verb opens a palette or window, which takes no words: with
+        // values on the line the command line form answers them.
+        if starts {
+            if let Some(line) = self.command_line_form(cmd) {
+                return self.run_command_line_impl(&line, finish, chain, script_restricted);
+            }
+        }
+        // Words after -WBLOCK answer its prompts, the file name first: no file
+        // dialog opens.
+        if let Some((verb, words)) = trimmed.split_once(char::is_whitespace) {
+            if starts
+                && matches!(verb.to_ascii_uppercase().as_str(), "-WBLOCK" | "-WB")
+                && !words.trim().is_empty()
+            {
+                // A script was let through above, and may not name a step.
+                return self.run_command_line_impl(
+                    &format!("_-WBLOCKFILE {words}"),
+                    finish,
+                    chain,
+                    false,
+                );
+            }
+        }
+        // A plugin command runs beside the window: nothing new until it ends.
+        if self.plugin_run_refuses(cmd) {
+            return Task::none();
         }
         let i = self.active_tab;
         self.command_line.unconsumed.clear();
@@ -1277,8 +1818,27 @@ impl OpenCADStudio {
         // dispatch first. A built-in interactive tool matches only its bare name
         // (`LINE`), so the full line is not a plugin command and falls through to
         // the first-word + fed-tokens path below. (#162)
-        if !self.suppress_plugin_dispatch && crate::plugin::try_dispatch(self, i, cmd) {
-            self.tabs[i].last_cmd = Some(cmd.to_string());
+        // The window draws once before a plugin command starts (#3650).
+        let frame_drawn = self.plugins.plugin_frame_drawn;
+        if !self.plugin_ui.suppress_plugin_dispatch {
+            if let Some(task) =
+                self.defer_plugin_line(cmd, || crate::app::plugin_frame::Resume::Line {
+                    line: cmd.to_string(),
+                    finish,
+                    chain,
+                    script_restricted,
+                })
+            {
+                return task;
+            }
+            if let Some(task) = self.begin_plugin_run(i, cmd, frame_drawn) {
+                self.tabs[i].remember_command(cmd);
+                self.command_line.record_recent(cmd);
+                return task;
+            }
+        }
+        if !self.plugin_ui.suppress_plugin_dispatch && crate::plugin::try_dispatch(self, i, cmd) {
+            self.tabs[i].remember_command(cmd);
             self.command_line.record_recent(cmd);
             // The plugin read the whole line, so its words were that command's
             // arguments. A prompt the command opened is waiting for the user:
@@ -1294,6 +1854,8 @@ impl OpenCADStudio {
             let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
             return self.finish_active_command(&toks, finish);
         }
+        // A line no plugin took goes the built-in way as it came.
+        self.plugins.plugin_frame_drawn = frame_drawn;
         // Bare XREF opens the External References palette, so probing the
         // verb alone would open it (and refresh every entry) before the
         // argument form `XREF Reload A` runs.
@@ -1302,6 +1864,11 @@ impl OpenCADStudio {
             || tokens[0].eq_ignore_ascii_case("XREF")
             // `VIEW WINDOW <name> <x1,y1> <x2,y2>` takes its arguments in one line.
             || tokens[0].eq_ignore_ascii_case("VIEW")
+            // `UNDO 3` is three steps; the bare verb already takes one back.
+            // So does `UNDO Mark`: the word is an option, not the next command.
+            || (tokens[0].eq_ignore_ascii_case("UNDO")
+                && (tokens[1].parse::<usize>().is_ok()
+                    || crate::app::commands::is_undo_option(tokens[1])))
             // A path after OPEN / SAVEAS may hold spaces; it is one answer.
             || tokens[0].eq_ignore_ascii_case("OPEN")
             || tokens[0].eq_ignore_ascii_case("SAVEAS")
@@ -1344,6 +1911,7 @@ impl OpenCADStudio {
             || tokens[0].eq_ignore_ascii_case("TOOLBAR")
             || tokens[0].eq_ignore_ascii_case("-TOOLBAR")
             || tokens[0].eq_ignore_ascii_case("WSCURRENT")
+            || tokens[0].eq_ignore_ascii_case("WSSAVE")
             // `OBJECTSCALE ADD|DELETE <scale>` names its scale on the same
             // line; a bare OBJECTSCALE asks for objects first.
             || tokens[0].eq_ignore_ascii_case("OBJECTSCALE")
@@ -1352,6 +1920,8 @@ impl OpenCADStudio {
             // TEXTMASK takes OFFSET <n> / OFF on the same line.
             || tokens[0].eq_ignore_ascii_case("TEXTMASK")
             || tokens[0].eq_ignore_ascii_case("-TEXTMASK")
+            // TCIRCLE takes its shape, factor and sizing on the same line.
+            || tokens[0].eq_ignore_ascii_case("TCIRCLE")
             // PUBLISH <path> [sheets…] must not open the batch dialog first.
             || tokens[0].eq_ignore_ascii_case("PUBLISH")
             || tokens[0].eq_ignore_ascii_case("-PUBLISH")
@@ -1382,18 +1952,64 @@ impl OpenCADStudio {
             // LAYTRANS takes its standards file and FROM=TO pairs on one line.
             || tokens[0].eq_ignore_ascii_case("LAYTRANS")
             || tokens[0].eq_ignore_ascii_case("-LAYTRANS")
+            // LAYOFF MODE INSTANT/BATCH changes how the next picks work.
+            // Dispatch this form as a whole so its new pick prompt stays open.
+            || (tokens[0].eq_ignore_ascii_case("LAYOFF")
+                && tokens.get(1).is_some_and(|sub| {
+                    matches!(sub.to_ascii_uppercase().as_str(), "MODE" | "SETTINGS" | "INSTANT" | "BATCH")
+                }))
             // ATTSYNC <block> names its block on the line; a bare ATTSYNC
             // still asks its [?/Name/Select] question.
             || (tokens[0].eq_ignore_ascii_case("ATTSYNC") && tokens.len() > 1)
+            // CELTYPE names its linetype on the same line.
+            || (tokens[0].eq_ignore_ascii_case("CELTYPE") && tokens.len() > 1)
             // COUNT C counts the preselection; probing the verb alone would
             // install the area-asking command and swallow the answer.
             || tokens[0].eq_ignore_ascii_case("COUNT")
+            // CREATECOMPOSITESURFACE takes its options and quoted names on one
+            // line; a bare one opens the palette.
+            || tokens[0].eq_ignore_ascii_case("CREATECOMPOSITESURFACE")
+            // EXTENDGRADE the same.
+            || tokens[0].eq_ignore_ascii_case("EXTENDGRADE")
+            // SURFACEELEVATIONS the same.
+            || tokens[0].eq_ignore_ascii_case("SURFACEELEVATIONS")
+            // SHRINKWRAP the same.
+            || tokens[0].eq_ignore_ascii_case("SHRINKWRAP")
+            // SURFACEOFFSET the same.
+            || tokens[0].eq_ignore_ascii_case("SURFACEOFFSET")
+            // CUTFILLMAP the same.
+            || tokens[0].eq_ignore_ascii_case("CUTFILLMAP")
+            // CHANGEELEVATION the same.
+            || tokens[0].eq_ignore_ascii_case("CHANGEELEVATION")
+            // `SLICE [X|Y|Z] <value> [TOP|BOTTOM]` cuts at a world plane in
+            // one line; probing the verb alone would start the interactive
+            // SLICE and take X as an unknown option.
+            || ((tokens[0].eq_ignore_ascii_case("SLICE") || tokens[0].eq_ignore_ascii_case("SL"))
+                && slice_line_form(&tokens[1..]))
         {
             return self.dispatch_command(cmd);
         }
+        // `ORTHO ON`, `SNAP 5`: the verb alone would switch the aid over. The
+        // rest of the line goes on to the next command.
+        if drafting_aid_with_value(&tokens) {
+            let set = self.dispatch_command(&format!("{} {}", tokens[0], tokens[1]));
+            if tokens.len() == 2 {
+                return set;
+            }
+            if !chain {
+                self.command_line.unconsumed =
+                    tokens[2..].iter().map(|s| s.to_string()).collect();
+                return set;
+            }
+            let rest = tokens[2..].join(" ");
+            return Task::batch([
+                set,
+                self.run_command_line_impl(&rest, finish, chain, script_restricted),
+            ]);
+        }
         // Close an earlier step first so only what the probe opens is dropped below.
         self.finish_pending_history(i);
-        let pending_before = self.pending_setvar.clone();
+        let pending_before = self.pending.pending_setvar.clone();
         let Some(start_task) = self.try_dispatch_command(tokens[0], false) else {
             // The first word is no command; the whole line may still be one.
             return self.dispatch_command(cmd);
@@ -1402,9 +2018,16 @@ impl OpenCADStudio {
         if self.tabs[i].active_cmd.is_none() {
             // A variable the bare word asked a value for: the next word is
             // that answer, as Enter would send it; the rest goes on.
-            if self.pending_setvar.is_some() && self.pending_setvar != pending_before {
+            if self.pending.pending_setvar.is_some() && self.pending.pending_setvar != pending_before {
                 self.drop_unchanged_pending_history(i);
-                let name = self.pending_setvar.take().unwrap_or_default();
+                let name = self.pending.pending_setvar.take().unwrap_or_default();
+                if script_restricted && name.eq_ignore_ascii_case("SCRIPTCOMMANDS") {
+                    let err =
+                        "the command SETVAR SCRIPTCOMMANDS cannot be run from a script".to_owned();
+                    self.script_command_rejected = Some(err.clone());
+                    self.command_line.push_error(&err);
+                    return start_task;
+                }
                 self.command_line.restate_last_command(tokens[0]);
                 self.command_line.answer_last_prompt(tokens[1]);
                 let answer = self.dispatch_command(&format!("SETVAR {name} {}", tokens[1]));
@@ -1420,7 +2043,7 @@ impl OpenCADStudio {
                 return Task::batch([
                     start_task,
                     answer,
-                    self.run_command_line_impl(&rest, finish, chain),
+                    self.run_command_line_impl(&rest, finish, chain, script_restricted),
                 ]);
             }
             // Not an interactive tool — an inline-argument command (`PDMODE 3`).
@@ -1438,7 +2061,10 @@ impl OpenCADStudio {
                 return start_task;
             }
             let rest = tokens[1..].join(" ");
-            return Task::batch([start_task, self.run_command_line_impl(&rest, finish, chain)]);
+            return Task::batch([
+                start_task,
+                self.run_command_line_impl(&rest, finish, chain, script_restricted),
+            ]);
         }
         let toks: Vec<String> = tokens.iter().map(|s| s.to_string()).collect();
         let finish_task = self.finish_active_command(&toks, finish);
@@ -1469,11 +2095,12 @@ impl OpenCADStudio {
         if self.tabs[i].active_cmd.is_none() {
             return Task::none();
         }
-        self.last_point = None;
+        self.point_input.last_point = None;
         // An editor that is *already* open belongs to someone else (an earlier
         // line that stopped at the content step). Only the editor this line
         // opens by feeding its own tokens may be handed the tail.
         let editor_was_open = self.text_inline.is_some();
+        let mtext_was_open = self.mtext_editor.is_some();
         let mut tasks = Vec::new();
         // First token is the command verb itself; prompts start consuming after it.
         let mut consumed = 1;
@@ -1495,14 +2122,32 @@ impl OpenCADStudio {
                 paused = true;
                 break;
             }
+            let before = self.typed_step_state(i);
             tasks.push(self.feed_active_cmd(unquote(tok)));
             consumed += 1;
+            // A refused value stops the line: the next word is no answer to
+            // this prompt, and Enter would take its default instead. A point
+            // more than the command asks for is no value and stops nothing.
+            if finish
+                && crate::app::helpers::parse_coord(unquote(tok)).is_none()
+                && before.is_some_and(|before| self.typed_step_refused(i, before))
+            {
+                self.command_line.unconsumed = tokens[consumed..].to_vec();
+                // Inside an option the first Escape only leaves the option.
+                for _ in 0..4 {
+                    if self.tabs[i].active_cmd.is_none() {
+                        break;
+                    }
+                    tasks.push(self.feed_command(StepInput::Escape));
+                }
+                return Task::batch(tasks);
+            }
             // A command that waits for a read takes the rest of the line
             // when the read ends, as after a PAUSE.
             if self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.waits_for_read())
+                .is_some_and(|command| command.import_read().is_some_and(|c| c.waits_for_read()))
             {
                 let mut remainder: Vec<String> = tokens[1 + idx + 1..].to_vec();
                 if finish {
@@ -1515,7 +2160,7 @@ impl OpenCADStudio {
             }
         }
         if !editor_was_open && self.text_inline.is_some() && consumed < tokens.len() {
-            // Fill the editor the same way `Message::TextInlineInput` does, then
+            // Fill the editor the same way `|v0| Message::TextInline(TextInlineMsg::Input(v0))` does, then
             // commit *synchronously* so the outcome is observable: dispatching
             // `TextInlineOk` as a task would hide whether the entity was really
             // created, and the tail token would be counted as consumed either
@@ -1533,18 +2178,84 @@ impl OpenCADStudio {
                 // batch line is a complete unit, and leaving that repeat armed
                 // would make the *next* line get eaten as the next text position,
                 // so end the command here, exactly as Esc does in the GUI.
-                tasks.push(Task::done(Message::CommandEscape));
+                self.scripts.escape_keeps_rows = self.scripts.script_running;
+                tasks.push(Task::done(Message::CommandLine(CommandLineMsg::Escape)));
             }
             // On a failed commit the tokens stay unconsumed (assigned below), so
             // the caller still sees the text it passed in.
+        }
+        // The same for a note typed after the points of MLEADER or MTEXT: it is
+        // the text of the editor this line opened. A last empty word ends it.
+        let note = tokens[consumed.min(tokens.len())..]
+            .iter()
+            .map(|word| unquote(word))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !mtext_was_open && !note.trim().is_empty() {
+            if let Some(editor) = self.mtext_editor.as_mut() {
+                editor.content =
+                    iced::widget::text_editor::Content::with_text(note.trim_end());
+                let committed = self.mtext_commit();
+                if self.mtext_editor.is_none() {
+                    tasks.push(self.post_editor_closed(committed));
+                    consumed = tokens.len();
+                }
+            }
         }
         if consumed < tokens.len() {
             self.command_line.unconsumed = tokens[consumed..].to_vec();
         }
         if !paused && finish {
             tasks.push(self.feed_command(StepInput::Enter));
+            tasks.push(self.finish_line_attributes(i));
         }
         Task::batch(tasks)
+    }
+
+    /// A line that runs an insert to its end answers the block's attributes
+    /// too: the ones it gives no value for keep their default. The attribute
+    /// form that opened over the insert has nothing left to ask.
+    fn finish_line_attributes(&mut self, i: usize) -> Task<Message> {
+        let rows = |app: &Self| {
+            app.attribute_dialogs
+                .insert_attr_dialog
+                .as_ref()
+                .filter(|dialog| dialog.edit.is_none())
+                .map(|dialog| dialog.rows.len())
+        };
+        let Some(count) = rows(self) else {
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+        for _ in 0..count {
+            if self.tabs[i].active_cmd.is_none() {
+                break;
+            }
+            tasks.push(self.feed_command(StepInput::Enter));
+        }
+        if self.tabs[i].active_cmd.is_none() && rows(self).is_some() {
+            self.attribute_dialogs.insert_attr_dialog = None;
+            self.close_active_modal();
+        }
+        Task::batch(tasks)
+    }
+
+    /// What a typed value is checked against by [`Self::typed_step_refused`]:
+    /// the errors printed so far and what the step shows. `None` while objects
+    /// are selected, where a word that finds nothing does not end the step.
+    fn typed_step_state(&self, i: usize) -> Option<(u64, (String, Vec<String>))> {
+        let command = self.tabs[i].active_cmd.as_deref()?;
+        let selecting = command.needs_entity_pick()
+            || command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering());
+        (!selecting)
+            .then(|| (self.command_line.error_revision, crate::command::step_signature(command)))
+    }
+
+    /// True when the value just typed was refused: an error was printed and
+    /// the command still asks the same question.
+    fn typed_step_refused(&self, i: usize, before: (u64, (String, Vec<String>))) -> bool {
+        self.command_line.error_revision != before.0
+            && self.typed_step_state(i).is_some_and(|now| now.1 == before.1)
     }
 
     /// Classify one typed token into a [`StepInput`] and route it through the
@@ -1562,11 +2273,11 @@ impl OpenCADStudio {
         let gathering = self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|c| c.is_selection_gathering());
+            .is_some_and(|c| c.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()));
         if !gathering {
             return None;
         }
-        let kw = text.trim().to_ascii_uppercase();
+        let kw = text.trim().trim_start_matches('_').to_ascii_uppercase();
         let key = self.tabs[i].active_cmd.as_ref().map(|command| {
             &**command as *const dyn crate::command::CadCommand as *const () as usize
         });
@@ -1582,7 +2293,7 @@ impl OpenCADStudio {
 
         // The name Group asked for: its members join the set; an unknown
         // name asks again and Enter gives up on the group.
-        if std::mem::take(&mut self.selection_group_pending) {
+        if std::mem::take(&mut self.selection_ui.selection_group_pending) {
             let name = text.trim();
             if name.is_empty() {
                 let found = 0;
@@ -1593,14 +2304,14 @@ impl OpenCADStudio {
             }
             let members: Option<Vec<Handle>> = self.tabs[i]
                 .scene
-                .groups()
+                .session.groups()
                 .find(|group| group.name.eq_ignore_ascii_case(name))
                 .map(|group| {
                     group
                         .entities
                         .iter()
                         .copied()
-                        .filter(|h| self.tabs[i].scene.document.get_entity(*h).is_some())
+                        .filter(|h| self.tabs[i].scene.session.document.get_entity(*h).is_some())
                         .collect()
                 });
             let Some(add) = members else {
@@ -1608,12 +2319,12 @@ impl OpenCADStudio {
                     .push_error(crate::t!("Invalid group name.").as_ref());
                 self.command_line
                     .push_info(crate::t!("Enter group name:").as_ref());
-                self.selection_group_pending = true;
+                self.selection_ui.selection_group_pending = true;
                 return Some(Task::none());
             };
-            let remove = self.select_remove_mode;
-            self.selection_group_named = true;
-            self.last_pick = Some((add.clone(), remove));
+            let remove = self.selection_ui.select_remove_mode;
+            self.selection_ui.selection_group_named = true;
+            self.point_input.last_pick = Some((add.clone(), remove));
             for handle in add {
                 if remove {
                     self.tabs[i].scene.deselect_entity(handle);
@@ -1630,16 +2341,68 @@ impl OpenCADStudio {
                 .collect();
             return Some(self.feed_command(StepInput::SelectionComplete(handles)));
         }
+        // The name Named asked for: the members of that selection set that
+        // are in this space join the set (or leave it in Remove mode); an
+        // unknown name asks again and Enter gives up on the set.
+        if std::mem::take(&mut self.selection_ui.selection_named_set_pending) {
+            let name = text.trim();
+            if name.is_empty() {
+                let found = 0;
+                self.command_line
+                    .push_info(crate::tf!("{found} found").as_ref());
+                reprompt(self);
+                return Some(Task::none());
+            }
+            let Some(recall) = self.tabs[i].scene.named_selection_recall(name) else {
+                self.command_line
+                    .push_error(crate::t!("Invalid selection set name.").as_ref());
+                self.command_line
+                    .push_info(crate::t!("Enter selection set name:").as_ref());
+                self.selection_ui.selection_named_set_pending = true;
+                return Some(Task::none());
+            };
+            self.report_named_selection_left_out(&recall);
+            let add = recall.selectable;
+            let remove = self.selection_ui.select_remove_mode;
+            self.selection_ui.selection_group_named = true;
+            self.point_input.last_pick = Some((add.clone(), remove));
+            for handle in add {
+                if remove {
+                    self.tabs[i].scene.deselect_entity(handle);
+                } else {
+                    self.tabs[i].scene.select_entity(handle, false);
+                }
+            }
+            self.refresh_properties();
+            let handles: Vec<Handle> = self.tabs[i]
+                .scene
+                .selected_entities()
+                .into_iter()
+                .map(|(h, _)| h)
+                .collect();
+            return Some(self.feed_command(StepInput::SelectionComplete(handles)));
+        }
+        // What the step lists as an option of its own is that option: LAYMRG's
+        // N is a layer Name, not a Named set.
+        if self.step_names_own_option(i, text) {
+            return None;
+        }
         if let "G" | "GROUP" = kw.as_str() {
-            self.selection_group_pending = true;
+            self.selection_ui.selection_group_pending = true;
             self.command_line
                 .push_info(crate::t!("Enter group name:").as_ref());
+            return Some(Task::none());
+        }
+        if let "N" | "NAMED" = kw.as_str() {
+            self.selection_ui.selection_named_set_pending = true;
+            self.command_line
+                .push_info(crate::t!("Enter selection set name:").as_ref());
             return Some(Task::none());
         }
         // SUbobject: picks take faces, edges and vertices of 3D objects
         // only; Object goes back to whole objects.
         if let "SU" | "SUBOBJECT" | "O" | "OBJECT" = kw.as_str() {
-            self.selection_subobject = matches!(kw.as_str(), "SU" | "SUBOBJECT")
+            self.selection_ui.selection_subobject = matches!(kw.as_str(), "SU" | "SUBOBJECT")
                 .then_some(key)
                 .flatten();
             reprompt(self);
@@ -1650,7 +2413,7 @@ impl OpenCADStudio {
         if !kw.contains(',') {
             if let (Ok(distance), Some(anchor)) = (
                 kw.parse::<f64>(),
-                self.last_point.or(self.last_entered_point),
+                self.point_input.last_point.or(self.point_input.last_entered_point),
             ) {
                 let toward = self.tabs[i].last_cursor_world - anchor;
                 let toward = glam::DVec3::new(toward.x, toward.y, 0.0);
@@ -1674,7 +2437,7 @@ impl OpenCADStudio {
             self.command_line
                 .push_error(crate::t!("*Invalid selection*").as_ref());
             self.command_line.push_info(
-                crate::t!("Expects a point or Window/Last/Crossing/BOX/ALL/Fence/WPolygon/CPolygon/Group/Add/Remove/Multiple/Previous/Undo/AUto/SIngle/SUbobject/Object")
+                crate::t!("Expects a point or Window/Last/Crossing/BOX/ALL/Fence/WPolygon/CPolygon/Group/Named/Add/Remove/Multiple/Previous/Undo/AUto/SIngle/SUbobject/Object")
                     .as_ref(),
             );
             if let Some(prompt) = self.tabs[i].active_cmd.as_ref().map(|c| c.prompt()) {
@@ -1702,8 +2465,8 @@ impl OpenCADStudio {
             let key = self.tabs[i].active_cmd.as_ref().map(|command| {
                 &**command as *const dyn crate::command::CadCommand as *const () as usize
             });
-            let step = (Some(self.selection_undo.0) == key)
-                .then(|| self.selection_undo.1.pop())
+            let step = (Some(self.selection_ui.selection_undo.0) == key)
+                .then(|| self.selection_ui.selection_undo.1.pop())
                 .flatten();
             let Some((handles, removed)) = step else {
                 self.command_line
@@ -1720,10 +2483,10 @@ impl OpenCADStudio {
                     self.tabs[i].scene.deselect_entity(handle);
                 }
             }
-            self.select_remove_mode = false;
+            self.selection_ui.select_remove_mode = false;
             crate::modules::draw::select::set_remove_mode(false);
             self.refresh_properties();
-            self.selection_undoing = true;
+            self.selection_ui.selection_undoing = true;
             let handles: Vec<Handle> = self.tabs[i]
                 .scene
                 .selected_entities()
@@ -1758,54 +2521,13 @@ impl OpenCADStudio {
         // The step's prompt turns to "Remove objects:" and back (the
         // per-message prompt mirror shows it); no separate mode line.
         if let "R" | "REMOVE" | "A" | "ADD" = kw.as_str() {
-            self.select_remove_mode = !matches!(kw.as_str(), "A" | "ADD");
-            crate::modules::draw::select::set_remove_mode(self.select_remove_mode);
+            self.selection_ui.select_remove_mode = !matches!(kw.as_str(), "A" | "ADD");
+            crate::modules::draw::select::set_remove_mode(self.selection_ui.select_remove_mode);
             return Some(Task::none());
         }
 
-        // The selectable objects of the current space: those drawn with wires,
-        // and fills (hatches have no wire of their own).
-        let space_objects = || -> Vec<Handle> {
-            let scene = &self.tabs[i].scene;
-            let space = scene.interaction_block_handle();
-            let mut handles: Vec<Handle> = scene
-                .entity_wires()
-                .iter()
-                .filter_map(|w| crate::scene::Scene::handle_from_wire_name(&w.name))
-                .collect();
-            let fills: Vec<Handle> = scene
-                .hatches
-                .keys()
-                .copied()
-                .filter(|h| {
-                    !handles.contains(h)
-                        && scene.document.get_entity(*h).is_some_and(|e| {
-                            let owner = e.common().owner_handle;
-                            owner == space || owner.is_null()
-                        })
-                })
-                .collect();
-            handles.extend(fills);
-            handles
-        };
-        let add: Vec<Handle> = match kw.as_str() {
-            // Every selectable object of the current space.
-            "ALL" => space_objects(),
-            "P" | "PREVIOUS" => self.tabs[i]
-                .prev_selection
-                .iter()
-                .copied()
-                .filter(|&h| self.tabs[i].scene.document.get_entity(h).is_some())
-                .collect(),
-            // Highest handle among the selectable wires of the current space —
-            // handles are handed out monotonically, so that is the most
-            // recently created object.
-            "L" | "LAST" => space_objects()
-                .into_iter()
-                .max_by_key(|h| h.value())
-                .into_iter()
-                .collect(),
-            _ => return None,
+        let Some(add) = self.resolve_selection_keyword_handles(i, &kw) else {
+            return None;
         };
         if add.is_empty() {
             self.command_line.push_info(
@@ -1820,9 +2542,9 @@ impl OpenCADStudio {
         }
         // ALL and Previous report a count without groups; Last takes the
         // last object's whole group and counts it, as a pick does.
-        self.selection_group_named = !matches!(kw.as_str(), "L" | "LAST");
-        let remove = self.select_remove_mode;
-        self.last_pick = Some((add.clone(), remove));
+        self.selection_ui.selection_group_named = !matches!(kw.as_str(), "L" | "LAST");
+        let remove = self.selection_ui.select_remove_mode;
+        self.point_input.last_pick = Some((add.clone(), remove));
         for h in add {
             if remove {
                 self.tabs[i].scene.deselect_entity(h);
@@ -1840,15 +2562,66 @@ impl OpenCADStudio {
         Some(self.feed_command(StepInput::SelectionComplete(handles)))
     }
 
+    /// Resolve `ALL`, `L`/`LAST`, or `P`/`PREVIOUS` in tab `i`. Returns `None`
+    /// for any other token.
+    pub(in crate::app) fn resolve_selection_keyword_handles(
+        &self,
+        i: usize,
+        kw: &str,
+    ) -> Option<Vec<Handle>> {
+        // The selectable objects of the current space: those drawn with wires,
+        // and fills (hatches have no wire of their own). On a layout the wires
+        // include the model seen through its viewports, which is not on the
+        // sheet, so every object is checked for its owner.
+        let space_objects = || -> Vec<Handle> {
+            let scene = &self.tabs[i].scene;
+            let space = scene.interaction_block_handle();
+            let in_space = |h: &Handle| {
+                scene.session.document.get_entity(*h).is_some_and(|e| {
+                    let owner = e.common().owner_handle;
+                    owner == space || owner.is_null()
+                })
+            };
+            let mut seen = std::collections::HashSet::new();
+            scene
+                .entity_wires()
+                .iter()
+                .filter_map(|w| crate::scene::Scene::handle_from_wire_name(&w.name))
+                .chain(scene.models.hatches.keys().copied())
+                .filter(|h| seen.insert(*h) && in_space(h))
+                .collect()
+        };
+        match kw.trim().trim_start_matches('_').to_ascii_uppercase().as_str() {
+            // Every selectable object of the current space.
+            "ALL" => Some(space_objects()),
+            "P" | "PREVIOUS" => Some(
+                self.tabs[i]
+                    .prev_selection
+                    .iter()
+                    .copied()
+                    .filter(|&h| self.tabs[i].scene.session.document.get_entity(h).is_some())
+                    .collect(),
+            ),
+            // Highest handle among the selectable wires of the current space —
+            // handles are handed out monotonically, so that is the most
+            // recently created object.
+            "L" | "LAST" => Some(
+                space_objects()
+                    .into_iter()
+                    .max_by_key(|h| h.value())
+                    .into_iter()
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     /// The prompt a box clicked in empty space shows while it waits for its
     /// opposite corner: the corner, or a Fence / WPolygon / CPolygon that
     /// starts from the clicked point.
     pub(in crate::app) fn push_box_corner_prompt(&mut self) {
-        self.command_line.push_info(&Self::box_corner_prompt());
-    }
-
-    fn box_corner_prompt() -> String {
-        crate::t!("Specify opposite corner or [Fence/WPolygon/CPolygon]:").into_owned()
+        self.command_line
+            .push_info(&crate::command::box_corner_prompt());
     }
 
     /// Whether a clicked box waits for its opposite corner where a Fence,
@@ -1857,7 +2630,7 @@ impl OpenCADStudio {
     /// corner offers none, and a command with a Fence of its own (TRIM) reads
     /// the word itself.
     pub(in crate::app) fn box_corner_prompt_pending(&self) -> bool {
-        if self.typed_window_corner.is_some() {
+        if self.point_input.typed_window_corner.is_some() {
             return false;
         }
         let tab = &self.tabs[self.active_tab];
@@ -1870,7 +2643,7 @@ impl OpenCADStudio {
         };
         open && match tab.active_cmd.as_ref() {
             None => true,
-            Some(command) => command.name() == "SELECT" && command.is_selection_gathering(),
+            Some(command) => command.name() == "SELECT" && command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()),
         }
     }
 
@@ -1880,15 +2653,10 @@ impl OpenCADStudio {
     pub(in crate::app) fn box_corner_step(
         &self,
     ) -> Option<(String, Vec<crate::command::CmdOption>)> {
-        use crate::command::CmdOption;
         self.box_corner_prompt_pending().then(|| {
             (
-                Self::box_corner_prompt(),
-                vec![
-                    CmdOption::new(crate::t!("Fence").as_ref(), "F"),
-                    CmdOption::new(crate::t!("WPolygon").as_ref(), "WP"),
-                    CmdOption::new(crate::t!("CPolygon").as_ref(), "CP"),
-                ],
+                crate::command::box_corner_prompt(),
+                crate::command::box_corner_options(),
             )
         })
     }
@@ -1929,7 +2697,7 @@ impl OpenCADStudio {
             Some(command) => command,
             None => Box::new(SelectObjectsCommand::routed("SELECT", IMPLIED_PATH_DONE)),
         };
-        let started = command.on_text_input(&word).is_some() && !command.is_selection_gathering();
+        let started = command.on_text_input(&word).is_some() && !command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering());
         if !started {
             if !implied {
                 self.tabs[i].active_cmd = Some(command);
@@ -1944,7 +2712,7 @@ impl OpenCADStudio {
             .borrow_mut()
             .gesture
             .clear_left();
-        self.last_point = Some(anchor);
+        self.point_input.last_point = Some(anchor);
         self.command_line.input.clear();
         self.command_line.answer_last_prompt(&word);
         if let Some(prompt) = self.tabs[i].active_cmd.as_ref().map(|c| c.prompt()) {
@@ -1959,7 +2727,7 @@ impl OpenCADStudio {
         let (coord, kind) = crate::app::helpers::parse_coord(token)?;
         let ucs = &self.tabs[i].active_ucs.clone().filter(|_| !kind.is_world());
         Some(
-            match (kind.is_relative(), self.last_point) {
+            match (kind.is_relative(), self.point_input.last_point) {
                 (true, Some(base)) => {
                     base + match ucs {
                         Some(value) => crate::app::helpers::ucs_rotate_vec(coord, value),
@@ -2015,8 +2783,8 @@ impl OpenCADStudio {
     pub(in crate::app) fn subobject_mode(&self) -> bool {
         let i = self.active_tab;
         self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
-            command.is_selection_gathering()
-                && self.selection_subobject
+            command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering())
+                && self.selection_ui.selection_subobject
                     == Some(
                         &**command as *const dyn crate::command::CadCommand as *const () as usize,
                     )
@@ -2028,7 +2796,7 @@ impl OpenCADStudio {
     /// selection to the prompt.
     pub(in crate::app) fn feed_subobject_pick(&mut self, handle: Option<Handle>) -> Task<Message> {
         let i = self.active_tab;
-        self.last_pick = Some((handle.into_iter().collect(), false));
+        self.point_input.last_pick = Some((handle.into_iter().collect(), false));
         self.refresh_properties();
         let handles: Vec<Handle> = self.tabs[i]
             .scene
@@ -2039,17 +2807,85 @@ impl OpenCADStudio {
         self.feed_command(StepInput::SelectionComplete(handles))
     }
 
+    /// Says that the object prompt has no use for a token, as the command
+    /// line does, and leaves the prompt open.
+    fn refuse_object_token(&mut self, i: usize) -> Task<Message> {
+        if let Some(command) = self.tabs[i].active_cmd.as_deref() {
+            let line = crate::command::point_rejection_line(command);
+            self.command_line.push_rejection(&line);
+        }
+        Task::none()
+    }
+
+    /// Whether the active step lists `token` among its own options.
+    fn step_names_option(&self, i: usize, token: &str) -> bool {
+        let word = token.trim().trim_start_matches('_');
+        self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
+            command.options().iter().any(|option| {
+                !option.keyword.is_empty()
+                    && (option.keyword.eq_ignore_ascii_case(word)
+                        || option.label.eq_ignore_ascii_case(word))
+            })
+        })
+    }
+
+    /// Like [`Self::step_names_option`], without the selection words a
+    /// "Select objects:" step lists as buttons (Window, ALL, Last, ...).
+    fn step_names_own_option(&self, i: usize, token: &str) -> bool {
+        const SELECTION: [(&str, &str); 11] = [
+            ("Window", "W"),
+            ("Crossing", "C"),
+            ("Fence", "F"),
+            ("WPolygon", "WP"),
+            ("CPolygon", "CP"),
+            ("Box", "BOX"),
+            ("All", "ALL"),
+            ("Add", "A"),
+            ("Remove", "R"),
+            ("Previous", "P"),
+            ("Last", "L"),
+        ];
+        let word = token.trim().trim_start_matches('_');
+        self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
+            command.options().iter().any(|option| {
+                !option.keyword.is_empty()
+                    && (option.keyword.eq_ignore_ascii_case(word)
+                        || option.label.eq_ignore_ascii_case(word))
+                    && !SELECTION.iter().any(|(label, keyword)| {
+                        option.keyword == *keyword && option.label == crate::t!(label).as_ref()
+                    })
+            })
+        })
+    }
+
+    /// Whether `text` is a coordinate at a prompt that takes an object, or
+    /// gathers objects, and no point: it names the object there (or a corner
+    /// of the selection window), and the step's text reader has no use for it.
+    pub(in crate::app) fn coordinate_names_object(&self, i: usize, text: &str) -> bool {
+        crate::app::helpers::parse_coord(text).is_some()
+            && self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
+                (command.needs_entity_pick()
+                    || command
+                        .selection_gathering()
+                        .is_some_and(|cap| cap.is_selection_gathering()))
+                    && command
+                        .entity_pick_options()
+                        .is_none_or(|c| c.typed_point_picks_entity() && !c.entity_pick_accepts_points())
+            })
+    }
+
     pub(in crate::app) fn typed_object_pick(&mut self, token: &str) -> Option<Task<Message>> {
         let i = self.active_tab;
         let (gathering, picks_entity, key, keep) = self.tabs[i].active_cmd.as_ref().map(|command| {
             (
-                command.is_selection_gathering(),
-                command.needs_entity_pick() && command.typed_point_picks_entity(),
+                command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()),
+                command.needs_entity_pick()
+                    && command.entity_pick_options().is_none_or(|c| c.typed_point_picks_entity()),
                 &**command as *const dyn crate::command::CadCommand as *const () as usize,
-                command.selection_entity_filter(),
+                command.selection_options().and_then(|c| c.selection_entity_filter()),
             )
         })?;
-        if let Some((pending, first)) = self.typed_window_corner.take() {
+        if let Some((pending, first)) = self.point_input.typed_window_corner.take() {
             // The box a typed corner opened may already be gone: a click
             // finished it, or Esc dropped it.
             let still_open = self.tabs[i]
@@ -2063,7 +2899,7 @@ impl OpenCADStudio {
                 let Some(second) = self.typed_wcs(i, token) else {
                     // Enter or a word where the opposite corner belongs: the
                     // selection prompt comes back with the corner still open.
-                    self.typed_window_corner = Some((pending, first));
+                    self.point_input.typed_window_corner = Some((pending, first));
                     self.command_line
                         .push_error(crate::t!("Invalid window specification.").as_ref());
                     if let Some(prompt) = self.tabs[i].active_cmd.as_ref().map(|c| c.prompt()) {
@@ -2073,7 +2909,7 @@ impl OpenCADStudio {
                         .push_info(crate::t!("Specify opposite corner:").as_ref());
                     return Some(Task::none());
                 };
-                self.last_point = Some(second);
+                self.point_input.last_point = Some(second);
                 self.close_typed_window_box(i, first);
                 return Some(self.select_typed_window(first, second));
             }
@@ -2086,24 +2922,18 @@ impl OpenCADStudio {
             && self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.entity_pick_accepts_last());
+                .is_some_and(|command| command.entity_pick_options().is_some_and(|c| c.entity_pick_accepts_last()));
         if last {
-            // Highest handle among the selectable wires of the current space:
-            // the most recently created object, as the selection's Last.
-            let handle = self.tabs[i]
-                .scene
-                .entity_wires()
-                .iter()
-                .filter_map(|w| crate::scene::Scene::handle_from_wire_name(&w.name))
-                .max_by_key(|h| h.value())
+            // The object the selection's Last finds, hatches included.
+            let handle = self
+                .resolve_selection_keyword_handles(i, "L")
+                .and_then(|found| found.first().copied())
                 .unwrap_or(Handle::NULL);
             self.push_ucs_to_cmd(i);
             return Some(self.feed_command(StepInput::EntityPick(handle, glam::DVec3::ZERO)));
         }
         let wcs = self.typed_wcs(i, token)?;
-        let owner = self.tabs[i]
-            .current_parametric_scope()
-            .owner_handle(&self.tabs[i].scene.document);
+        let owner = self.tabs[i].edited_space();
         // A typed point off the screen finds nothing, as a click there could
         // not: the object prompt then reads it as empty space.
         // It finds what a click there would: an object within the pick box
@@ -2111,28 +2941,51 @@ impl OpenCADStudio {
         // PICKBOX 5).
         let (_, pixels) = self.tabs[i].scene.selection.borrow().view.vp_size;
         let tolerance = (pixels > 0.0).then(|| {
-            let per_px = self.tabs[i].scene.camera.borrow().ortho_size() as f64 * 2.0 / f64::from(pixels);
-            f64::from(crate::ui::overlay::pick_box_aperture_px(self.pick_box)) * per_px
+            let per_px = self.tabs[i].scene.view_state.camera.borrow().ortho_size() as f64 * 2.0 / f64::from(pixels);
+            f64::from(crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box)) * per_px
         });
+        let upright = self.tabs[i].ucs_xform().axes().3.z.abs() < 1.0 - 1.0e-9;
         let found = self
             .typed_point_in_view(i, wcs)
-            .then(|| entity_at_typed_point(&self.tabs[i].scene.document, owner, wcs, keep, tolerance))
+            .then(|| {
+                entity_at_typed_point(&self.tabs[i].scene.session.document, owner, wcs, keep, tolerance, upright)
+                    .or_else(|| drawn_object_at_typed_point(&self.tabs[i].scene, owner, wcs, keep, tolerance))
+            })
             .flatten();
+        // A prompt for a face: a point on a solid's face finds the solid, as a
+        // click on that face does.
+        use crate::scene::sub_select::PartPick;
+        let part = self.tabs[i]
+            .active_cmd
+            .as_ref()
+            .filter(|_| !gathering)
+            .and_then(|command| command.entity_pick_options()?.entity_pick_part());
+        let found = match (found, part) {
+            (None, Some(PartPick::Face | PartPick::EdgeOrFace)) if self.typed_point_in_view(i, wcs) => {
+                self.body_with_face_at(i, owner, wcs, tolerance)
+            }
+            (found, _) => found,
+        };
+        if found.is_none() && matches!(part, Some(PartPick::Face | PartPick::Edge | PartPick::EdgeOrFace)) {
+            self.command_line
+                .push_error(crate::t!("Nothing found at that point.").as_ref());
+            return Some(Task::none());
+        }
         if gathering {
-            self.last_point = Some(wcs);
+            self.point_input.last_point = Some(wcs);
             // In SUbobject mode a polyline gives the segment under the
             // point; an object with no sub-objects of its own to pick is
             // passed over: nothing is found.
-            if let Some(handle) = found.filter(|_| self.selection_subobject == Some(key)) {
+            if let Some(handle) = found.filter(|_| self.selection_ui.selection_subobject == Some(key)) {
                 if self.tabs[i].scene.toggle_sub_segment(handle, wcs) {
                     return Some(self.feed_subobject_pick(Some(handle)));
                 }
             }
             let found = match found {
                 Some(handle)
-                    if self.selection_subobject == Some(key)
+                    if self.selection_ui.selection_subobject == Some(key)
                         && !matches!(
-                            self.tabs[i].scene.document.get_entity(handle),
+                            self.tabs[i].scene.session.document.get_entity(handle),
                             Some(
                                 document::EntityType::Solid3D(_)
                                     | document::EntityType::Region(_)
@@ -2142,7 +2995,7 @@ impl OpenCADStudio {
                             )
                         ) =>
                 {
-                    self.last_pick = Some((Vec::new(), false));
+                    self.point_input.last_pick = Some((Vec::new(), false));
                     let handles: Vec<Handle> = self.tabs[i]
                         .scene
                         .selected_entities()
@@ -2154,14 +3007,14 @@ impl OpenCADStudio {
                 other => other,
             };
             let Some(handle) = found else {
-                self.typed_window_corner = Some((key, wcs));
+                self.point_input.typed_window_corner = Some((key, wcs));
                 self.open_typed_window_box(i, wcs);
                 self.command_line
                     .push_info(crate::t!("Specify opposite corner:").as_ref());
                 return Some(Task::none());
             };
-            self.last_pick = Some((vec![handle], self.select_remove_mode));
-            if self.select_remove_mode {
+            self.point_input.last_pick = Some((vec![handle], self.selection_ui.select_remove_mode));
+            if self.selection_ui.select_remove_mode {
                 self.tabs[i].scene.deselect_entity(handle);
             } else {
                 self.tabs[i].scene.select_entity(handle, false);
@@ -2178,14 +3031,88 @@ impl OpenCADStudio {
         if !self.command_point_allowed(i, wcs) {
             return Some(Task::none());
         }
-        self.last_point = Some(wcs);
+        self.point_input.last_point = Some(wcs);
         self.push_ucs_to_cmd(i);
+        // A fill has no line of its own: it is found where a click would
+        // find it, when the prompt takes fills.
+        let found = found.or_else(|| {
+            let takes_fills = self.tabs[i]
+                .active_cmd
+                .as_ref()
+                .is_some_and(|c| c.entity_pick_options().is_some_and(|c| c.entity_pick_includes_fills()));
+            (takes_fills && self.typed_point_in_view(i, wcs))
+                .then(|| self.tabs[i].scene.fill_at_point_xy(owner, wcs.truncate(), tolerance.unwrap_or(1.0e-6)))
+                .flatten()
+        });
         Some(self.feed_command(StepInput::EntityPick(found.unwrap_or(Handle::NULL), wcs)))
+    }
+
+    /// The solid or surface of `owner` with a face within `reach` of `point`, the nearest
+    /// one if several.
+    fn body_with_face_at(
+        &mut self,
+        i: usize,
+        owner: Handle,
+        point: glam::DVec3,
+        reach: Option<f64>,
+    ) -> Option<Handle> {
+        let reach = reach.unwrap_or(1.0e-6);
+        let scene = &self.tabs[i].scene;
+        let bodies: Vec<Handle> = scene
+            .session
+            .document
+            .entities()
+            .filter(|entity| {
+                matches!(entity, document::EntityType::Solid3D(_) | document::EntityType::Surface(_))
+                    && entity.common().owner_handle == owner
+                    && scene.entity_pickable(entity.common().handle)
+            })
+            .map(|entity| entity.common().handle)
+            .collect();
+        bodies
+            .into_iter()
+            .filter_map(|handle| {
+                let body = self.surfacing_body(i, handle)?;
+                let faces: Vec<u32> = (0..body.faces.len() as u32).collect();
+                let (_, distance) = ocs_solid::model::nearest_face(&body, &faces, point.to_array())?;
+                (distance <= reach).then_some((distance, handle))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, handle)| handle)
+    }
+
+    /// A handle typed (or sent by LISP as `0x…`) at a selection prompt adds
+    /// that object to the set, as a click on it would; fed as an object pick
+    /// it ended the command instead. `None` when the command is not
+    /// gathering a selection or the handle names no object.
+    fn select_typed_handle(&mut self, i: usize, handle: Handle) -> Option<Task<Message>> {
+        let gathering = self.tabs[i].active_cmd.as_ref().is_some_and(|command| {
+            command
+                .selection_gathering()
+                .is_some_and(|cap| cap.is_selection_gathering())
+        });
+        if !gathering || self.tabs[i].scene.session.document.get_entity(handle).is_none() {
+            return None;
+        }
+        self.point_input.last_pick = Some((vec![handle], self.selection_ui.select_remove_mode));
+        if self.selection_ui.select_remove_mode {
+            self.tabs[i].scene.deselect_entity(handle);
+        } else {
+            self.tabs[i].scene.select_entity(handle, false);
+        }
+        self.refresh_properties();
+        let handles: Vec<Handle> = self.tabs[i]
+            .scene
+            .selected_entities()
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect();
+        Some(self.feed_command(StepInput::SelectionComplete(handles)))
     }
 
     pub(in crate::app) fn feed_active_cmd(&mut self, token: &str) -> Task<Message> {
         let i = self.active_tab;
-        if self.typed_window_corner.is_some() {
+        if self.point_input.typed_window_corner.is_some() {
             if let Some(task) = self.typed_object_pick(token) {
                 return task;
             }
@@ -2201,16 +3128,63 @@ impl OpenCADStudio {
         if self.tabs[i]
             .active_cmd
             .as_ref()
-            .is_some_and(|c| c.needs_entity_pick() || c.is_selection_gathering())
+            .is_some_and(|c| c.needs_entity_pick() || c.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()))
         {
+            // Explicit `0x<HEX>` handles (emitted by LISP `(command ...)` for
+            // enames and selection-set members) unambiguously refer to an entity
+            // and must bypass typed-coordinate / window-box / keyword parsing.
+            if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+                if !hex.is_empty() {
+                    if let Ok(v) = u64::from_str_radix(hex, 16) {
+                        let handle = Handle::new(v);
+                        if let Some(task) = self.select_typed_handle(i, handle) {
+                            return task;
+                        }
+                        let pt = self.tabs[i]
+                            .scene
+                            .session
+                            .document
+                            .get_entity(handle)
+                            .map(|e| {
+                                let bb = e.as_entity().bounding_box();
+                                glam::Vec3::new(
+                                    ((bb.min.x + bb.max.x) * 0.5) as f32,
+                                    ((bb.min.y + bb.max.y) * 0.5) as f32,
+                                    0.0,
+                                )
+                            })
+                            .unwrap_or(glam::Vec3::ZERO);
+                        return self.feed_command(StepInput::EntityPick(handle, pt.as_dvec3()));
+                    }
+                }
+            }
+            // What the step does not name as an option of its own is a
+            // selection word or a point on an object first, as on the command
+            // line: a step whose reader takes every word would swallow it.
+            // A step that asks for a name keeps the word: a layer may be called
+            // "B" or "All".
+            let free_text = self.tabs[i]
+                .active_cmd
+                .as_ref()
+                .is_some_and(|command| command.input_kind() == crate::command::InputKind::FreeText);
+            if !free_text && !self.step_names_option(i, token) {
+                if let Some(task) = self.try_selection_keyword(token) {
+                    return task;
+                }
+                if self.coordinate_names_object(i, token) {
+                    if let Some(task) = self.typed_object_pick(token) {
+                        return task;
+                    }
+                }
+            }
             // Option keywords take precedence over the handle reading —
             // "F"/"C"/"E" are valid hex, but during TRIM/EXTEND they are the
             // Fence/Crossing/Edge options (#336). Only an unconsumed token
             // falls through to the handle interpretation.
-            let consumed = self.tabs[i]
-                .active_cmd
-                .as_mut()
-                .and_then(|c| c.on_text_input(token));
+            let consumed = self.tabs[i].active_cmd.as_mut().and_then(|c| {
+                let norm = normalize_global_option_keyword(c.as_ref(), token);
+                c.on_text_input(norm.as_deref().unwrap_or(token))
+            });
             if let Some(r) = consumed {
                 return self.apply_cmd_result(r);
             }
@@ -2223,11 +3197,11 @@ impl OpenCADStudio {
             let accepts_points = self.tabs[i]
                 .active_cmd
                 .as_ref()
-                .is_some_and(|command| command.entity_pick_accepts_points());
+                .is_some_and(|command| command.entity_pick_options().is_some_and(|c| c.entity_pick_accepts_points()));
             if accepts_points {
                 if let Some(wcs) = self.typed_wcs(i, token) {
                     if self.command_point_allowed(i, wcs) {
-                        self.last_point = Some(wcs);
+                        self.point_input.last_point = Some(wcs);
                         self.push_ucs_to_cmd(i);
                         return self.feed_command(StepInput::Point(wcs));
                     }
@@ -2236,9 +3210,17 @@ impl OpenCADStudio {
             }
             if let Ok(v) = u64::from_str_radix(token.trim_start_matches("0x"), 16) {
                 let handle = Handle::new(v);
+                if let Some(task) = self.select_typed_handle(i, handle) {
+                    return task;
+                }
+                if self.tabs[i].scene.session.document.get_entity(handle).is_none() {
+                    // "A" reads as a handle too: no object has it, so it is
+                    // a word this step does not know.
+                    return self.refuse_object_token(i);
+                }
                 let pt = self.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .get_entity(handle)
                     .map(|e| {
                         let bb = e.as_entity().bounding_box();
@@ -2251,7 +3233,7 @@ impl OpenCADStudio {
                     .unwrap_or(glam::Vec3::ZERO);
                 return self.feed_command(StepInput::EntityPick(handle, pt.as_dvec3()));
             }
-            return Task::none();
+            return self.refuse_object_token(i);
         }
         // Keywords, distances and points fed here (option buttons, the
         // context menu, scripts) join the Recent Input list like typed ones.
@@ -2271,6 +3253,10 @@ impl OpenCADStudio {
             self.start_tracking_modifier(i);
             return Task::none();
         }
+        if crate::command::is_temporary_tracking_token(token) && self.point_modifier_step(i) {
+            self.start_temporary_tracking_modifier(i);
+            return Task::none();
+        }
         if let Some(filter) =
             crate::command::PointFilter::parse(token).filter(|_| self.point_modifier_step(i))
         {
@@ -2284,28 +3270,36 @@ impl OpenCADStudio {
         if self.try_angle_override(token) {
             return Task::none();
         }
-        if let Some((coord, kind)) = crate::app::helpers::parse_coord(token) {
+        if let Some(wcs) = self.typed_coordinate_wcs(i, token, self.relative_input_base(i)) {
             // Match the GUI command line: typed coordinates are in the active
             // UCS (relative offsets are rotated by the UCS axes), so a multi-
             // token `LINE 0,0 10,10` under a rotated UCS lands correctly.
-            let ucs = self.tabs[i].active_ucs.clone().filter(|_| !kind.is_world());
-            let wcs = match (kind.is_relative(), self.relative_input_base(i)) {
-                (true, Some(base)) => {
-                    base + match &ucs {
-                        Some(u) => crate::app::helpers::ucs_rotate_vec(coord, u),
-                        None => coord,
-                    }
-                }
-                _ => match &ucs {
-                    Some(u) => crate::app::helpers::ucs_to_wcs(coord, u),
-                    None => coord,
-                },
-            };
             if !self.command_point_allowed(i, wcs) {
                 return Task::none();
             }
-            self.last_point = Some(wcs);
+            let typed_base = self.relative_input_base(i);
+            self.point_input.last_point = Some(wcs);
             self.push_ucs_to_cmd(i);
+            // A relative `@d<a` carries a direction: commands with a deferred
+            // TAN/PER pick resolve it from that direction, not from the
+            // provisional point the host computed.
+            if crate::app::helpers::parse_coord(token).is_some_and(|(_, kind)| kind.is_relative()) {
+                let offset = wcs - typed_base.unwrap_or(glam::DVec3::ZERO);
+                let distance = offset.length();
+                let dir = offset.normalize_or_zero();
+                if dir.length_squared() > 0.5 {
+                    if let Some(result) = self.tabs[i]
+                        .active_cmd
+                        .as_mut()
+                        .and_then(|c| c.on_typed_point(wcs, Some(dir), Some(distance)))
+                    {
+                        if !self.record_accepted_snap(i, None, None, wcs) {
+                            return Task::none();
+                        }
+                        return self.apply_cmd_result(result);
+                    }
+                }
+            }
             self.feed_command(StepInput::Point(wcs))
         } else {
             // The step reads the token first: at a great many point prompts a
@@ -2314,18 +3308,22 @@ impl OpenCADStudio {
             // claims becomes direct distance entry, measured along the cursor
             // direction from the command's anchor. Under a typed `<angle`
             // the number is the distance along it first.
-            if self.angle_override.is_some() {
+            if self.keys.angle_override.is_some() {
                 if let Some(distance) = self.try_direct_distance_entry(token) {
                     return distance;
                 }
             }
+            // A read before this one must not answer for the step.
+            let _ = crate::entities::entry::take_last_entry_error();
             let (task, consumed) = self.feed_command_consumed(StepInput::Text(token.to_string()));
             if consumed {
                 return task;
             }
+            let step_error = crate::entities::entry::take_last_entry_error();
             if let Some(distance) = self.try_direct_distance_entry(token) {
                 return distance;
             }
+            self.refuse_typed_text(token, step_error);
             task
         }
     }
@@ -2348,7 +3346,8 @@ impl OpenCADStudio {
             let committed = self.text_inline_commit();
             let task = self.post_editor_closed(committed);
             return if committed {
-                Task::batch([task, Task::done(Message::CommandEscape)])
+                self.scripts.escape_keeps_rows = self.scripts.script_running;
+                Task::batch([task, Task::done(Message::CommandLine(CommandLineMsg::Escape))])
             } else {
                 task
             };
@@ -2369,6 +3368,7 @@ impl OpenCADStudio {
         // A bare LINETYPE keeps its prompts in a script, as a window has no
         // answers to read from the following lines.
         if self.tabs[i].active_cmd.is_none()
+            && (self.scripts.user_runs.is_empty() || self.script_answers())
             && (trimmed.eq_ignore_ascii_case("LINETYPE") || trimmed.eq_ignore_ascii_case("LT"))
         {
             return self.dispatch_command("LINETYPE PROMPT");
@@ -2403,11 +3403,56 @@ impl OpenCADStudio {
     }
 }
 
+/// Whether the line starts with a drafting aid and the state or the spacing to
+/// give it. Any other word after the verb is a command of its own.
+fn drafting_aid_with_value<S: AsRef<str>>(tokens: &[S]) -> bool {
+    let (Some(verb), Some(value)) = (tokens.first(), tokens.get(1)) else {
+        return false;
+    };
+    let verb = verb.as_ref().to_ascii_uppercase();
+    let value = value.as_ref();
+    matches!(verb.as_str(), "ORTHO" | "POLAR" | "SNAP" | "GRID")
+        && (value.eq_ignore_ascii_case("ON")
+            || value.eq_ignore_ascii_case("OFF")
+            || value.starts_with(|c: char| c.is_ascii_digit() || "+-.=".contains(c)))
+}
+
+/// Whether the words after SLICE are its world-plane form: an optional
+/// X / Y / Z and a plain number (`Z 10`, `X -3.5 TOP`, `10`). A point such
+/// as `10,0,0` is not a number, so the interactive options keep it.
+fn slice_line_form(args: &[&str]) -> bool {
+    let number = |word: Option<&&str>| word.is_some_and(|word| word.parse::<f64>().is_ok());
+    match args.first() {
+        Some(axis) if ["X", "Y", "Z"].iter().any(|a| axis.eq_ignore_ascii_case(a)) => {
+            number(args.get(1))
+        }
+        first => number(first),
+    }
+}
+
+/// `line` with its first word in uppercase, as the command line sends it, or
+/// `None` when nothing changes. Arguments keep their case (names, paths,
+/// text), and a LISP expression or variable is left alone.
+fn upper_verb(line: &str) -> Option<String> {
+    let line = line.trim_start();
+    if line.starts_with(['(', '!']) {
+        return None;
+    }
+    let (verb, rest) = match line.split_once(char::is_whitespace) {
+        Some((verb, _)) => (verb, &line[verb.len()..]),
+        None => (line, ""),
+    };
+    if !verb.chars().any(char::is_lowercase) {
+        return None;
+    }
+    Some(format!("{}{rest}", verb.to_uppercase()))
+}
+
 /// The words of a command line, a `"double quoted"` run (a layer or style
 /// name with spaces) staying one word with its quotes, so the line can be
 /// rejoined for the next command unchanged. Only a quote that starts a word
 /// opens a run, so inch marks (`@5'6",0`) stay plain words.
-fn quoted_words(line: &str) -> Vec<&str> {
+pub(in crate::app) fn quoted_words(line: &str) -> Vec<&str> {
     let mut words = Vec::new();
     let mut start = None;
     let mut quoted = false;
@@ -2428,10 +3473,65 @@ fn quoted_words(line: &str) -> Vec<&str> {
 }
 
 /// A word as a prompt takes it: without the quotes that kept it whole.
-fn unquote(word: &str) -> &str {
+pub(in crate::app) fn unquote(word: &str) -> &str {
     word.strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
         .unwrap_or(word)
+}
+
+/// Strip a leading global-keyword `_` prefix (standard CAD LISP convention, e.g.
+/// `"_N"`, `"_C"`, `"_E"`) only when the bare token matches one of the active
+/// command's declared options or bracketed prompt keywords. Free-text prompts
+/// (such as `TEXT` content or layer names) have no matching option, so
+/// `_`-prefixed strings are preserved verbatim.
+fn normalize_global_option_keyword(cmd: &dyn crate::command::CadCommand, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('_')?;
+    if stripped.is_empty() || stripped.starts_with('_') {
+        return None;
+    }
+    let upper = stripped.to_ascii_uppercase();
+    for opt in cmd.options() {
+        let kw = opt.keyword.trim().to_ascii_uppercase();
+        let lbl = opt.label.trim().to_ascii_uppercase();
+        if (!kw.is_empty() && upper == kw)
+            || (!lbl.is_empty() && upper == lbl)
+            || (!kw.is_empty() && upper.len() >= kw.len() && lbl.starts_with(&upper))
+        {
+            return Some(stripped.to_string());
+        }
+    }
+    let prompt = cmd.prompt();
+    let mut rest = prompt.as_str();
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let inside = &after_open[..close];
+        for part in inside.split(['/', ' ']) {
+            let clean = part.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != '=');
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some((lhs, rhs)) = clean.split_once('=') {
+                if upper.eq_ignore_ascii_case(lhs) || upper.eq_ignore_ascii_case(rhs) {
+                    return Some(stripped.to_string());
+                }
+                continue;
+            }
+            let part_upper = clean.to_ascii_uppercase();
+            let caps: String = clean.chars().take_while(|c| c.is_ascii_uppercase()).collect();
+            if upper == part_upper
+                || (!caps.is_empty() && upper == caps)
+                || (!caps.is_empty() && upper.len() >= caps.len() && part_upper.starts_with(&upper))
+            {
+                return Some(stripped.to_string());
+            }
+        }
+        rest = &after_open[close + 1..];
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2447,5 +3547,99 @@ mod quoted_word_tests {
         assert_eq!(unquote("Walls"), "Walls");
         assert_eq!(quoted_words("LINE 0,0 10,0"), ["LINE", "0,0", "10,0"]);
         assert_eq!(quoted_words(r#"LINE 0,0 @5'6",0 @0,2" "#), ["LINE", "0,0", r#"@5'6",0"#, r#"@0,2""#]);
+    }
+
+    #[test]
+    fn issue_17_hex_handles_and_underscore_keywords_work_in_script_commands() {
+        use document::entities::{EntityType, Line};
+
+        let mut app = crate::app::OpenCADStudio::new_for_test();
+        app.tabs[0].is_start = false;
+        app.prefs.script_commands = true;
+
+        // Add lines whose handles may be purely decimal digits (e.g. 0x100)
+        let h1 = app.tabs[0]
+            .scene
+            .session
+            .document
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 10.0, 0.0, 0.0,
+            )))
+            .expect("add line");
+        let h2 = app.tabs[0]
+            .scene
+            .session
+            .document
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 5.0, 0.0, 10.0, 5.0, 0.0,
+            )))
+            .expect("add line 2");
+
+        // 1. MIRROR with 0x handle and "_N" global keyword keeps source and adds copy
+        let mirror_cmd = format!("_.MIRROR 0x{:X} ENTER 0,0 0,10 _N", h1.value());
+        let task = app.run_script_command_line(&mirror_cmd, true, true);
+        let _ = app.drive_headless_task(task);
+        assert_eq!(
+            app.tabs[0].scene.session.document.entities().count(),
+            3,
+            "MIRROR with 0x handle and _N should keep source and add mirrored copy"
+        );
+
+        // 2. ERASE with 0x handle deletes that exact entity without triggering a window box
+        let erase_cmd = format!("_.ERASE 0x{:X} ENTER", h2.value());
+        let task = app.run_script_command_line(&erase_cmd, true, true);
+        let _ = app.drive_headless_task(task);
+        assert!(
+            app.tabs[0].scene.session.document.get_entity(h2).is_none(),
+            "ERASE with 0x handle should erase target entity"
+        );
+        assert_eq!(app.tabs[0].scene.session.document.entities().count(), 2);
+
+        // 3. Selection keyword with leading "_" ("_ALL") works in ERASE
+        let task = app.run_script_command_line("_.ERASE _ALL ENTER", true, true);
+        let _ = app.drive_headless_task(task);
+        assert_eq!(
+            app.tabs[0].scene.session.document.entities().count(),
+            0,
+            "ERASE _ALL should erase all entities"
+        );
+
+        // 4. _.ARC _C (Center option with "_" prefix) creates an arc centered at (0,0) R=10
+        let task = app.run_script_command_line("_.ARC _C 0,0 10,0 0,10", true, true);
+        let _ = app.drive_headless_task(task);
+        let arc = app.tabs[0]
+            .scene
+            .session
+            .document
+            .entities()
+            .find_map(|e| match e {
+                EntityType::Arc(a) => Some(a),
+                _ => None,
+            })
+            .expect("_.ARC _C 0,0 10,0 0,10 should create an ARC");
+        assert!((arc.center.x - 0.0).abs() < 1e-6 && (arc.center.y - 0.0).abs() < 1e-6);
+        assert!((arc.radius - 10.0).abs() < 1e-6);
+
+        // 5. _.ZOOM _E executes ZOOM EXTENTS cleanly without stranding ZOOM WINDOW
+        let task = app.run_script_command_line("_.ZOOM _E", true, true);
+        let _ = app.drive_headless_task(task);
+        assert!(
+            app.tabs[0].active_cmd.is_none(),
+            "_.ZOOM _E should finish ZOOM EXTENTS rather than staying in ZOOM WINDOW"
+        );
+    }
+}
+
+#[cfg(test)]
+mod upper_verb_tests {
+    use super::upper_verb;
+
+    #[test]
+    fn only_the_first_word_is_uppercased() {
+        assert_eq!(upper_verb("-layer New Ab").as_deref(), Some("-LAYER New Ab"));
+        assert_eq!(upper_verb("zoom").as_deref(), Some("ZOOM"));
+        assert_eq!(upper_verb("ZOOM e"), None);
+        assert_eq!(upper_verb("(setq a 1)"), None);
+        assert_eq!(upper_verb("!a"), None);
     }
 }

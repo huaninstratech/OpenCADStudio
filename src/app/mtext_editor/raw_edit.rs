@@ -66,14 +66,14 @@ impl crate::app::OpenCADStudio {
     /// For a table cell only that cell counts: a field in another cell of
     /// the table leaves this one editable.
     pub(super) fn unlocated_field_host(&self) -> bool {
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         self.mtext_editor.as_ref().is_some_and(|ed| {
             ed.field_host.is_none()
                 && ed.editing.is_some_and(|h| {
                     let Some(entity) = doc.get_entity(h) else {
                         return false;
                     };
-                    match (self.table_cell_editor.as_ref(), entity) {
+                    match (self.table_edit_ui.table_cell_editor.as_ref(), entity) {
                         (Some(cell), document::EntityType::Table(table)) if cell.handle == h => {
                             // A formula cell is edited as its formula text, not
                             // through the field template.
@@ -83,6 +83,14 @@ impl crate::app::OpenCADStudio {
                                 cell.row,
                                 cell.column,
                             )
+                            .or_else(|| {
+                                crate::entities::table::cell_formula_shown(
+                                    doc,
+                                    table,
+                                    cell.row,
+                                    cell.column,
+                                )
+                            })
                             .is_none()
                                 && table.cell(cell.row, cell.column).is_some_and(|c| {
                                     c.contents.iter().any(|item| item.field_handle.is_some())
@@ -208,7 +216,17 @@ impl crate::app::OpenCADStudio {
             let cleared = index.replace(ed.selected_range(), "")?;
             let base = SourceIndex::new(&cleared.raw);
             let count = base.validate(false)?;
-            let at = base.insertion_byte(cleared.caret)?;
+            // The paste carries its own formatting: its group goes outside
+            // the groups that close right at the caret (an earlier paste's at
+            // the end of the text), so pasting again does not nest deeper.
+            let mut at = base.insertion_byte(cleared.caret)?;
+            while let Some(close) = base
+                .tokens
+                .iter()
+                .find(|t| t.raw.start == at && t.kind == super::raw_adapter::Kind::Close)
+            {
+                at = close.raw.end;
+            }
             let raw = apply_patches(&cleared.raw, vec![(at..at, format!("{{{fragment}}}"))])?;
             base.certify(&raw, count + added)?;
             SourceIndex::new(&raw).validate(false)?;
@@ -666,6 +684,7 @@ impl crate::app::OpenCADStudio {
 #[cfg(test)]
 mod tests {
     use crate::app::OpenCADStudio;
+    use crate::ui::messages::MTextMsg;
     use glam::DVec3;
 
     fn app(raw: &str) -> OpenCADStudio {
@@ -921,7 +940,7 @@ mod tests {
         assert!(app.mtext_commit());
         let (h, saved) = app.tabs[1]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|e| match e {
                 document::EntityType::MText(t) => Some((t.common.handle, t.value.clone())),
@@ -931,7 +950,7 @@ mod tests {
         assert_eq!(saved, value);
         for ext in ["dwg", "dxf"] {
             let bytes = crate::io::save_to_bytes(
-                &app.tabs[1].scene.document,
+                &app.tabs[1].scene.session.document,
                 ext,
                 document::DxfVersion::AC1032,
             )
@@ -1027,7 +1046,7 @@ mod tests {
         let plain = app.mtext_selected_text().unwrap();
         let end = cells(&app).len();
         caret(&mut app, end);
-        let _ = app.update(crate::app::Message::MTextPasteClip(Some(plain)));
+        let _ = app.update(crate::app::Message::MText(MTextMsg::PasteClip(Some(plain))));
         let after = cells(&app);
         assert_eq!(after.len(), 2 * end - 1);
         // The pasted copy has the same stacks and character formatting.
@@ -1046,7 +1065,28 @@ mod tests {
         app.mtext_undo();
         assert_eq!(raw(&app), r"x\S2^;{\C1;\Lab}\S1/2;");
         // Text from elsewhere is pasted as plain text, as before.
-        let _ = app.update(crate::app::Message::MTextPasteClip(Some("2/3".into())));
+        let _ = app.update(crate::app::Message::MText(MTextMsg::PasteClip(Some("2/3".into()))));
         assert!(raw(&app).ends_with("2/3"));
+    }
+
+    /// A copied line with its break pasted again and again at the end
+    /// stays one group deep (#5354: the ninth paste was refused).
+    #[test]
+    fn pasting_a_copied_line_repeatedly_does_not_nest_its_groups() {
+        let mut app = app(r"{\C1;Lorem}\P");
+        select(&mut app, 0, 6);
+        let plain = app.mtext_selected_text().unwrap();
+        let depth = |app: &OpenCADStudio| super::super::raw_adapter::SourceIndex::new(&raw(app)).max_group_depth();
+        let mut first = 0;
+        for n in 1..=12 {
+            let end = cells(&app).len();
+            caret(&mut app, end);
+            let _ = app.update(crate::app::Message::MText(MTextMsg::PasteClip(Some(plain.clone()))));
+            assert_eq!(cells(&app).len(), 6 * (n + 1), "paste {n}");
+            if n == 1 {
+                first = depth(&app);
+            }
+            assert_eq!(depth(&app), first, "paste {n}: {}", raw(&app));
+        }
     }
 }

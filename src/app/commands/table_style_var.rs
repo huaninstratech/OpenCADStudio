@@ -6,6 +6,10 @@ use crate::app::{Message, OpenCADStudio};
 use crate::modules::StyleKey;
 use iced::Task;
 
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["CTABLESTYLE"]));
+
 const NAME: &str = "CTABLESTYLE";
 
 impl OpenCADStudio {
@@ -25,7 +29,7 @@ impl OpenCADStudio {
         let ask = |app: &mut Self| {
             let current = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .header
                 .current_table_style_name
                 .clone();
@@ -34,7 +38,7 @@ impl OpenCADStudio {
                     "CTABLESTYLE",
                     &format!("\"{current}\""),
                 ));
-            app.pending_setvar = Some(NAME.to_string());
+            app.pending.pending_setvar = Some(NAME.to_string());
         };
         let value = value.trim().trim_matches('"').trim();
         if value.is_empty() {
@@ -43,7 +47,7 @@ impl OpenCADStudio {
         }
         let style = self.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|object| match object {
@@ -65,3 +69,8 @@ impl OpenCADStudio {
         }
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 40,
+    dispatch: |app, cmd, i| app.dispatch_table_style_var(cmd, i),
+});

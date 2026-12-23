@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn a_plugin_image_of_a_region_decoded_format_takes_the_decoders_size() {
+    ocs_model::media::region_decoder::PatternDecoder::install();
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+
+    let image = |path: &str| {
+        EntityType::RasterImage(document::entities::RasterImage::new(
+            path,
+            document::types::Vector3::new(0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+        ))
+    };
+    let handles = host.add_entities(vec![
+        image("orthophoto-40x20.pattern"),
+        image("nothing_reads_this.unknown"),
+    ]);
+
+    assert!(handles[1].is_null(), "an unreadable reference stays refused");
+    let Some(EntityType::RasterImage(added)) = host.document().get_entity(handles[0]) else {
+        panic!("the decoded image was refused");
+    };
+    assert_eq!((added.size.x, added.size.y), (40.0, 20.0));
+    let definition = added.definition_handle.expect("an image definition");
+    assert!(matches!(
+        host.document().objects.get(&definition),
+        Some(document::objects::ObjectType::ImageDefinition(d)) if d.file_name == "orthophoto-40x20.pattern"
+    ));
+}
+
+#[test]
 fn add_entities_batch_assigns_handles_and_publishes_once() {
     let mut app = OpenCADStudio::new_for_test();
     app.tabs[0].is_start = false;
@@ -36,7 +68,7 @@ fn update_entity_replaces_in_place_preserving_handle() {
     let h = host.add_entity(EntityType::Point(Point::at(document::types::Vector3::new(
         1.0, 1.0, 0.0,
     ))));
-    let epoch_before = host.app.tabs[0].scene.geometry_epoch;
+    let epoch_before = host.app.tabs[0].scene.epochs.geometry_epoch;
 
     // Edit a snapshot copy (as a plugin would) and commit it.
     let mut edited = host.document().get_entity(h).unwrap().clone();
@@ -50,7 +82,7 @@ fn update_entity_replaces_in_place_preserving_handle() {
         .expect("entity kept its handle");
     assert_eq!(got.common().layer, "PLUGIN_EDIT");
     assert_ne!(
-        host.app.tabs[0].scene.geometry_epoch, epoch_before,
+        host.app.tabs[0].scene.epochs.geometry_epoch, epoch_before,
         "update should bump geometry"
     );
 
@@ -81,19 +113,19 @@ fn reference_only_refusals_record_no_undo_step() {
     // other plugin write.
     host.app.tabs[0]
         .scene
-        .document
+        .session.document
         .layers
         .get_mut("0")
         .map(|layer| layer.lock());
     assert!(host.set_reference_only(handle, true).is_err());
     host.app.tabs[0]
         .scene
-        .document
+        .session.document
         .layers
         .get_mut("0")
         .map(|layer| layer.unlock());
     assert!(
-        !host.app.tabs[0].scene.is_reference_only(handle),
+        !host.app.tabs[0].scene.session.is_reference_only(handle),
         "refusals must not partially apply the designation"
     );
     assert_eq!(
@@ -127,11 +159,11 @@ fn reference_only_designation_composes_undo_like_entity_writes() {
     drop(host);
     app.undo_steps(1);
     let host = HostSession::new(&mut app, 0);
-    assert!(host.app.tabs[0].scene.is_reference_only(handle));
+    assert!(host.app.tabs[0].scene.session.is_reference_only(handle));
     drop(host);
     app.redo_steps(1);
     let mut host = HostSession::new(&mut app, 0);
-    assert!(!host.app.tabs[0].scene.is_reference_only(handle));
+    assert!(!host.app.tabs[0].scene.session.is_reference_only(handle));
 
     // Inside a plugin-opened push_undo scope the designation joins the
     // scope: an entity write plus two markings is ONE step under the
@@ -153,13 +185,13 @@ fn reference_only_designation_composes_undo_like_entity_writes() {
     assert!(
         host.app.tabs[0]
             .scene
-            .document
+            .session.document
             .get_entity(preview)
             .is_none(),
         "undoing the scope removed the entity created inside it"
     );
     assert!(
-        !host.app.tabs[0].scene.is_reference_only(handle),
+        !host.app.tabs[0].scene.session.is_reference_only(handle),
         "undoing the scope restored the designation's prior state"
     );
 }
@@ -172,7 +204,7 @@ fn reference_only_designation_is_not_written_to_dwg_or_dxf() {
     let handle = host.add_entity(reference_test_line(10.0, 0.0, Handle::NULL));
     host.set_reference_only(handle, true).unwrap();
     // The designation lives in the scene's in-memory set only.
-    assert!(host.app.tabs[0].scene.is_reference_only(handle));
+    assert!(host.app.tabs[0].scene.session.is_reference_only(handle));
 
     // The host writes nothing of its own into the document: no APPID
     // registration, no marker XDATA on the designated entity.
@@ -249,8 +281,8 @@ fn erasing_a_designated_entity_undoes_designation_with_it() {
     drop(host);
     app.finish_pending_history(0);
     let host = HostSession::new(&mut app, 0);
-    assert!(host.app.tabs[0].scene.document.get_entity(handle).is_none());
-    assert!(!host.app.tabs[0].scene.is_reference_only(handle));
+    assert!(host.app.tabs[0].scene.session.document.get_entity(handle).is_none());
+    assert!(!host.app.tabs[0].scene.session.is_reference_only(handle));
     drop(host);
 
     // Undoing the erase restores the entity AND its designation: the set
@@ -258,11 +290,11 @@ fn erasing_a_designated_entity_undoes_designation_with_it() {
     app.undo_steps(1);
     let host = HostSession::new(&mut app, 0);
     assert!(
-        host.app.tabs[0].scene.document.get_entity(handle).is_some(),
+        host.app.tabs[0].scene.session.document.get_entity(handle).is_some(),
         "undo restored the erased entity"
     );
     assert!(
-        host.app.tabs[0].scene.is_reference_only(handle),
+        host.app.tabs[0].scene.session.is_reference_only(handle),
         "undo restored the designation together with its entity"
     );
 }
@@ -303,7 +335,7 @@ fn user_paths_refuse_and_plugin_paths_write_reference_only_entities() {
         applied, 1,
         "the user batch applies only the editable entity"
     );
-    let end_x = |scene: &crate::scene::Scene, h: Handle| match scene.document.get_entity(h) {
+    let end_x = |scene: &crate::scene::Scene, h: Handle| match scene.session.document.get_entity(h) {
         Some(EntityType::Line(line)) => line.end.x,
         _ => panic!("entity {h:?} must be a line"),
     };
@@ -317,7 +349,7 @@ fn user_paths_refuse_and_plugin_paths_write_reference_only_entities() {
     // The plugin-owned variant writes through. A real plugin refresh
     // clones the live entity (designation included), edits it, and
     // replaces it — so model that flow instead of a bare synthetic.
-    let mut moved = match host.app.tabs[0].scene.document.get_entity(handle) {
+    let mut moved = match host.app.tabs[0].scene.session.document.get_entity(handle) {
         Some(entity) => entity.clone(),
         _ => unreachable!("the entity exists"),
     };
@@ -332,7 +364,7 @@ fn user_paths_refuse_and_plugin_paths_write_reference_only_entities() {
         "the plugin-owned update writes through"
     );
     assert!(
-        scene.is_reference_only(handle),
+        scene.session.is_reference_only(handle),
         "a refresh-style plugin write preserves the designation"
     );
 
@@ -340,15 +372,15 @@ fn user_paths_refuse_and_plugin_paths_write_reference_only_entities() {
     // removes them.
     host.app.tabs[0].scene.erase_entities(&[handle]);
     assert!(
-        host.app.tabs[0].scene.document.get_entity(handle).is_some(),
+        host.app.tabs[0].scene.session.document.get_entity(handle).is_some(),
         "user erase skips reference-only entities"
     );
     host.app.tabs[0].scene.erase_entities_plugin(&[handle]);
     assert!(
-        host.app.tabs[0].scene.document.get_entity(handle).is_none(),
+        host.app.tabs[0].scene.session.document.get_entity(handle).is_none(),
         "the plugin erase path removes reference-only entities"
     );
-    assert!(host.app.tabs[0].scene.document.get_entity(plain).is_some());
+    assert!(host.app.tabs[0].scene.session.document.get_entity(plain).is_some());
 }
 
 #[test]
@@ -418,8 +450,8 @@ fn remove_entity_deletes_and_clears_caches() {
 
     assert!(host.remove_entity(h));
     assert!(host.document().get_entity(h).is_none());
-    assert!(!host.app.tabs[0].scene.hatches.contains_key(&h));
-    assert!(!host.app.tabs[0].scene.meshes.contains_key(&h));
+    assert!(!host.app.tabs[0].scene.models.hatches.contains_key(&h));
+    assert!(!host.app.tabs[0].scene.models.meshes.contains_key(&h));
 
     // Removing an already-gone handle reports false.
     assert!(!host.remove_entity(h));
@@ -611,4 +643,265 @@ fn background_tab_update_leaves_active_grips_untouched() {
         glam::DVec3::new(999.0, 999.0, 0.0)
     );
     assert_eq!(app.tabs[0].selected_grips.len(), 3);
+}
+
+/// A script names a catalogue pattern; the host gives the hatch its lines.
+#[test]
+fn a_scripted_hatch_gets_the_lines_of_its_pattern() {
+    use document::entities::{Hatch, HatchPattern, HatchPatternType};
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let named = |name: &str| {
+        let mut hatch = Hatch::new();
+        hatch.is_solid = false;
+        hatch.pattern_type = HatchPatternType::Predefined;
+        hatch.pattern = HatchPattern::new(name);
+        hatch.pattern_scale = 2.0;
+        hatch
+    };
+    let read = |host: &HostSession<'_>, handle: Handle| match host.document().get_entity(handle) {
+        Some(EntityType::Hatch(hatch)) => (**hatch).clone(),
+        _ => panic!("no hatch"),
+    };
+
+    let handle = host.add_entity(EntityType::Hatch(Box::new(named("ansi31"))));
+    let hatch = read(&host, handle);
+    assert_eq!(hatch.pattern.name, "ANSI31");
+    assert_eq!(hatch.pattern.lines.len(), 1);
+    let offset = hatch.pattern.lines[0].offset;
+    assert!((offset.x.hypot(offset.y) - 6.35).abs() < 1e-4, "{offset:?}");
+
+    // Another name, again without lines.
+    let mut edited = hatch.clone();
+    edited.pattern = HatchPattern::new("ANSI32");
+    assert!(host.update_entity(EntityType::Hatch(Box::new(edited.clone()))));
+    assert_eq!(read(&host, handle).pattern.lines.len(), 2);
+
+    // A name nobody knows is refused, unless it brings its own lines.
+    edited.pattern = HatchPattern::new("NO_SUCH_PATTERN");
+    assert!(!host.update_entity(EntityType::Hatch(Box::new(edited.clone()))));
+    assert!(host
+        .add_entity(EntityType::Hatch(Box::new(named("NO_SUCH_PATTERN"))))
+        .is_null());
+    edited.pattern.lines = hatch.pattern.lines.clone();
+    assert!(host.update_entity(EntityType::Hatch(Box::new(edited))));
+    assert_eq!(read(&host, handle).pattern.lines, hatch.pattern.lines);
+}
+
+/// A script makes a hatch first and gives it its boundary afterwards, in the drawing and in a block.
+#[test]
+fn a_scripted_hatch_may_wait_for_its_boundary() {
+    use document::entities::{Hatch, HatchPattern};
+    use ocs_plugin_api::host::TableOperation as Op;
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let mut hatch = Hatch::new();
+    hatch.is_solid = false;
+    hatch.is_associative = true;
+    hatch.pattern = HatchPattern::new("ANSI31");
+    let named = |name: &str| {
+        let mut hatch = hatch.clone();
+        hatch.pattern = HatchPattern::new(name);
+        EntityType::Hatch(Box::new(hatch))
+    };
+
+    let handle = host.add_entity(named("ANSI31"));
+    let Some(EntityType::Hatch(made)) = host.document().get_entity(handle).cloned() else {
+        panic!("no hatch")
+    };
+    let mut scaled = made.clone();
+    scaled.set_pattern_scale(3.0);
+    assert!(host.update_entity(EntityType::Hatch(scaled)));
+
+    let line = host.add_entity(EntityType::Line(Line::default()));
+    host.table_operation(Op::BlockCreate {
+        name: "Panel".into(),
+        entities: vec![line],
+        base_point: [0.0; 3],
+        erase_originals: false,
+        description: None,
+    })
+    .unwrap();
+    let add = |name: &str| Op::BlockEntityAdd {
+        block: "Panel".into(),
+        entity: named(name),
+    };
+    assert!(host.table_operation(add("NO_SUCH_PATTERN")).is_err());
+    host.table_operation(add("ANSI31")).unwrap();
+    let lines: Vec<usize> = host
+        .document()
+        .entities()
+        .filter_map(|entity| match entity {
+            EntityType::Hatch(hatch) if hatch.common.handle != handle => {
+                Some(hatch.pattern.lines.len())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines, [1]);
+}
+
+#[test]
+fn update_entities_batch_applies_valid_skips_unknown_and_locked_with_single_bump() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+
+    let locked_layer = host.add_layer(ocs_plugin_api::host::LayerConfig {
+        name: "LOCKED_BATCH".to_string(),
+        locked: Some(true),
+        ..Default::default()
+    });
+    assert!(locked_layer.is_some());
+
+    let h1 = host.add_entity(EntityType::Point(Point::at(document::types::Vector3::new(
+        1.0, 0.0, 0.0,
+    ))));
+    let h2 = host.add_entity(EntityType::Point(Point::at(document::types::Vector3::new(
+        2.0, 0.0, 0.0,
+    ))));
+    // Temporarily unlock to place an entity on LOCKED_BATCH, then lock again.
+    assert!(host.modify_layer(ocs_plugin_api::host::LayerConfig {
+        name: "LOCKED_BATCH".to_string(),
+        locked: Some(false),
+        ..Default::default()
+    }));
+    let mut on_locked = Point::at(document::types::Vector3::new(3.0, 0.0, 0.0));
+    on_locked.common.layer = "LOCKED_BATCH".to_string();
+    let h_locked = host.add_entity(EntityType::Point(on_locked));
+    assert!(host.modify_layer(ocs_plugin_api::host::LayerConfig {
+        name: "LOCKED_BATCH".to_string(),
+        locked: Some(true),
+        ..Default::default()
+    }));
+
+    let mut e1 = host.document().get_entity(h1).unwrap().clone();
+    if let EntityType::Point(p) = &mut e1 {
+        p.location.x = 11.0;
+    }
+    let mut e2 = host.document().get_entity(h2).unwrap().clone();
+    if let EntityType::Point(p) = &mut e2 {
+        p.location.x = 22.0;
+    }
+    let mut e_locked = host.document().get_entity(h_locked).unwrap().clone();
+    if let EntityType::Point(p) = &mut e_locked {
+        p.location.x = 33.0;
+    }
+    let mut ghost = Point::new();
+    ghost.common.handle = Handle::new(999_999);
+
+    let epoch_before = host.app.tabs[0].scene.epochs.geometry_epoch;
+    let outcomes = host.update_entities(vec![e1, EntityType::Point(ghost), e_locked, e2]);
+    assert_eq!(outcomes, vec![true, false, false, true]);
+    // The epoch counter is process-wide, so parallel tests move it too:
+    // only that the batch bumped it is checked here.
+    assert!(
+        host.app.tabs[0].scene.epochs.geometry_epoch > epoch_before,
+        "update_entities should publish a geometry bump for the batch"
+    );
+    match host.document().get_entity(h1).unwrap() {
+        EntityType::Point(p) => assert_eq!(p.location.x, 11.0),
+        other => panic!("unexpected {other:?}"),
+    }
+    match host.document().get_entity(h2).unwrap() {
+        EntityType::Point(p) => assert_eq!(p.location.x, 22.0),
+        other => panic!("unexpected {other:?}"),
+    }
+    match host.document().get_entity(h_locked).unwrap() {
+        EntityType::Point(p) => assert_eq!(p.location.x, 3.0),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn remove_entities_batch_erases_valid_skips_locked_and_duplicates() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+
+    let h1 = host.add_entity(EntityType::Point(Point::at(document::types::Vector3::new(
+        1.0, 0.0, 0.0,
+    ))));
+    let h2 = host.add_entity(EntityType::Point(Point::at(document::types::Vector3::new(
+        2.0, 0.0, 0.0,
+    ))));
+    assert!(host.add_layer(ocs_plugin_api::host::LayerConfig {
+        name: "LOCKED_DEL".to_string(),
+        locked: Some(false),
+        ..Default::default()
+    }).is_some());
+    let mut locked_pt = Point::at(document::types::Vector3::new(3.0, 0.0, 0.0));
+    locked_pt.common.layer = "LOCKED_DEL".to_string();
+    let h_locked = host.add_entity(EntityType::Point(locked_pt));
+    assert!(host.modify_layer(ocs_plugin_api::host::LayerConfig {
+        name: "LOCKED_DEL".to_string(),
+        locked: Some(true),
+        ..Default::default()
+    }));
+
+    let outcomes = host.remove_entities(vec![h1, Handle::new(999_999), h1, h_locked, h2]);
+    assert_eq!(outcomes, vec![true, false, false, false, true]);
+    assert!(host.document().get_entity(h1).is_none());
+    assert!(host.document().get_entity(h2).is_none());
+    assert!(host.document().get_entity(h_locked).is_some());
+}
+
+/// A script sets an OLE frame's upper-left and lower-right corners; the
+/// upper-right and lower-left ones live in the frame header, which scripts
+/// cannot write, and other programs place the picture from all four (#4641).
+#[test]
+fn a_scripted_ole_frame_move_keeps_its_header_corners_on_the_frame() {
+    use document::entities::{Ole2Frame, OleFrameEnvelope};
+    use document::types::Vector3;
+    let header_corners = |entity: &EntityType| match entity {
+        EntityType::Ole2Frame(ole) => match &ole.envelope {
+            OleFrameEnvelope::Geometry {
+                upper_right,
+                lower_left,
+                ..
+            } => (*upper_right, *lower_left),
+            other => panic!("frame header lost: {other:?}"),
+        },
+        other => panic!("expected the OLE frame, got {other:?}"),
+    };
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs[0].is_start = false;
+    let mut host = HostSession::new(&mut app, 0);
+    let mut ole = Ole2Frame::new();
+    ole.upper_left_corner = Vector3::new(10.0, 50.0, 0.0);
+    ole.lower_right_corner = Vector3::new(50.0, 20.0, 0.0);
+    ole.envelope = OleFrameEnvelope::Geometry {
+        marker: 0x5581,
+        upper_right: Vector3::new(50.0, 50.0, 0.0),
+        lower_left: Vector3::new(10.0, 20.0, 0.0),
+        extension_records: Vec::new(),
+    };
+    let handle = host.add_entity(EntityType::Ole2Frame(Box::new(ole)));
+    assert!(!handle.is_null());
+
+    // One frame edit through the direct route, one through a transaction.
+    let edit = |host: &HostSession<'_>, dx: f64, width: f64| {
+        let mut edited = host.document().get_entity(handle).unwrap().clone();
+        let EntityType::Ole2Frame(ole) = &mut edited else {
+            unreachable!()
+        };
+        ole.upper_left_corner.x += dx;
+        ole.lower_right_corner.x = ole.upper_left_corner.x + width;
+        edited
+    };
+    let moved = edit(&host, 5.0, 40.0);
+    assert!(host.update_entity(moved));
+    assert_eq!(
+        header_corners(host.document().get_entity(handle).unwrap()),
+        (Vector3::new(55.0, 50.0, 0.0), Vector3::new(15.0, 20.0, 0.0))
+    );
+    let widened = edit(&host, 0.0, 60.0);
+    host.update_entities_transaction("Widen", vec![widened])
+        .expect("transaction");
+    assert_eq!(
+        header_corners(host.document().get_entity(handle).unwrap()),
+        (Vector3::new(75.0, 50.0, 0.0), Vector3::new(15.0, 20.0, 0.0))
+    );
 }

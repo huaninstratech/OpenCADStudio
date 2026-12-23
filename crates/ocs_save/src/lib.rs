@@ -18,10 +18,24 @@ use document::{
     ReadStage, ReadStats,
 };
 
+mod dwg_read_limits;
 mod dxf_reference_integrity;
 mod ifccad;
+mod save_warning_groups;
+#[cfg(test)]
+mod save_warning_tests;
 
-pub use dxf_reference_integrity::{has_omitted_dxf_records, prune_omitted_dxf_records};
+pub use save_warning_groups::grouped_save_warnings;
+
+pub use dwg_read_limits::{
+    dwg_decompressed_budget, dwg_decompression_budget_message, dwg_read_error_message,
+    dwg_read_options, is_dwg_decompression_budget_error, DWG_DECOMPRESSED_MIN_BYTES,
+    DWG_DECOMPRESSED_RATIO,
+};
+pub use dxf_reference_integrity::{
+    dwg_skips_entity, dwg_skips_object, has_omitted_dxf_records, prune_omitted_dxf_records,
+    prune_unwritable_dwg_records,
+};
 
 /// Worker protocol version. Bumped whenever a request/response payload shape
 /// changes; the `?v=` cache-buster on the worker URL must match. v5 adds the
@@ -65,7 +79,8 @@ pub fn serialize_document(doc: &Document, ext: &str) -> Result<Vec<u8>, String> 
 /// Converters for formats other than DWG/DXF, which keep their own richer read
 /// and write paths. A converter crate implementing [`Format`] is listed here to
 /// become available to open, save and the file dialogs.
-const EXTERNAL_FORMATS: &[&(dyn Format + Sync)] = &[&ifccad::IfccadFormat];
+const EXTERNAL_FORMATS: &[&(dyn Format + Sync)] =
+    &[&ifccad::IfccadFormat, &ifccad::IfccadCborFormat];
 
 pub fn external_formats() -> &'static [&'static (dyn Format + Sync)] {
     EXTERNAL_FORMATS
@@ -82,6 +97,8 @@ pub fn external_format_label(format: &dyn Format) -> &str {
 
 /// Accept the display label and the old converter name in stored settings.
 pub fn external_format_by_label(label: &str) -> Option<&'static (dyn Format + Sync)> {
+    // "IFCX" is the IFCCAD converter's former name.
+    let label = if label.eq_ignore_ascii_case("IFCX") { "IFCCAD" } else { label };
     external_formats().iter().copied().find(|format| {
         external_format_label(*format).eq_ignore_ascii_case(label)
             || format.name().eq_ignore_ascii_case(label)
@@ -99,9 +116,9 @@ pub fn external_format(ext: &str) -> Option<&'static (dyn Format + Sync)> {
 }
 
 pub fn is_ifccad_extension(ext: &str) -> bool {
-    ifccad::IfccadFormat
-        .extensions()
-        .iter()
+    [&ifccad::IfccadFormat as &dyn Format, &ifccad::IfccadCborFormat]
+        .into_iter()
+        .flat_map(|format| format.extensions())
         .any(|candidate| candidate.eq_ignore_ascii_case(ext))
 }
 
@@ -138,9 +155,16 @@ pub fn write_external_for_edit(
     let (bytes, losses) = if let Some(session) = session.filter(|_| is_ifccad_extension(extension))
     {
         let result = session.export(doc, false)?;
-        let bytes = document::ifccad::encode_ifccad_document(&result.drawing)
-            .map_err(|error| error.to_string())?;
-        (bytes.bytes().to_vec(), result.losses)
+        let bytes = if extension.eq_ignore_ascii_case("cbor") {
+            document::ifccad::encode_ifccad_cbor_document(&result.drawing)
+                .map_err(|error| error.to_string())?
+                .into_bytes()
+        } else {
+            document::ifccad::encode_ifccad_document(&result.drawing)
+                .map_err(|error| error.to_string())?
+                .into_bytes()
+        };
+        (bytes, result.losses)
     } else {
         format
             .write(doc)
@@ -172,19 +196,31 @@ pub fn external_losses_for_edit(
     session: Option<&IfccadSession>,
 ) -> Result<Vec<String>, String> {
     let Some(session) = session else {
-        return external_losses(doc, format);
+        return external_save_warnings(doc, format);
     };
     let extension = format.extensions().first().copied().unwrap_or_default();
     session.check_destination(doc, extension)?;
     if !is_ifccad_extension(extension) {
-        return external_losses(doc, format);
+        return external_save_warnings(doc, format);
     }
     let outcome = session.export(doc, true)?;
-    Ok(outcome
-        .losses
-        .into_iter()
-        .map(|loss| loss.message)
-        .collect())
+    Ok(save_warning_messages(&outcome.losses))
+}
+
+fn save_warning_messages(losses: &[document::Loss]) -> Vec<String> {
+    grouped_save_warnings(losses.iter().map(|loss| {
+        (
+            loss.handle.map(|handle| handle.value()),
+            loss.message.as_str(),
+        )
+    }))
+}
+
+fn external_save_warnings(doc: &Document, format: &dyn Format) -> Result<Vec<String>, String> {
+    let (_, losses) = format
+        .write(doc)
+        .map_err(|error| format!("{}: {error}", format.name()))?;
+    Ok(save_warning_messages(&losses))
 }
 
 /// Diagnostic code for something a converter could not carry over on read.
@@ -228,7 +264,7 @@ fn external_read_outcome(document: Document, losses: Vec<document::Loss>) -> Rea
     ReadOutcome::new(document, stats)
 }
 
-pub use ifccad::{read_ifccad_for_edit, read_ifccad_source, IfccadSession};
+pub use ifccad::{read_ifccad_for_edit, read_ifccad_source, ExternalSourceBytes, IfccadSession};
 
 // ── Runtime-field sidecar ──────────────────────────────────────────────────
 
@@ -325,12 +361,18 @@ pub fn encode_request(doc: &Document, ext: &str) -> Result<Vec<u8>, String> {
 /// Decode a `serialize` request on the worker: returns the document (with
 /// runtime fields restored) and the target extension.
 pub fn decode_request(bytes: &[u8]) -> Result<(Document, String), String> {
+    use bincode::Options as _;
     let (version, ext, mut document, runtime_fields): (
         u16,
         String,
         Document,
         Vec<EntityRuntimeFields>,
-    ) = bincode::deserialize(bytes).map_err(|error| format!("decode save document: {error}"))?;
+    ) = bincode::options()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(bytes.len() as u64)
+        .deserialize(bytes)
+        .map_err(|error| format!("decode save document: {error}"))?;
     if version != PROTOCOL_VERSION {
         return Err(format!(
             "serializer worker protocol mismatch: expected {PROTOCOL_VERSION}, received {version}"
@@ -349,8 +391,13 @@ pub fn encode_response(result: Result<Vec<u8>, String>) -> Result<Vec<u8>, Strin
 /// Decode the worker's reply on the main thread, rejecting stale-protocol
 /// payloads.
 pub fn decode_response(bytes: &[u8]) -> Result<Result<Vec<u8>, String>, String> {
-    let (version, result): (u16, Result<Vec<u8>, String>) =
-        bincode::deserialize(bytes).map_err(|error| format!("decode save response: {error}"))?;
+    use bincode::Options as _;
+    let (version, result): (u16, Result<Vec<u8>, String>) = bincode::options()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(bytes.len() as u64)
+        .deserialize(bytes)
+        .map_err(|error| format!("decode save response: {error}"))?;
     if version != PROTOCOL_VERSION {
         return Err(format!(
             "serializer worker protocol mismatch: expected {PROTOCOL_VERSION}, received {version}"
@@ -436,7 +483,7 @@ mod tests {
     #[test]
     fn ifccad_read_explains_missing_drawing_without_calling_bim_invalid() {
         let bytes = br#"{"header":{"ifcxVersion":"ifcx_alpha"},"imports":[],"schemas":{},"data":[{"path":"wall","attributes":{"usd::usdgeom::mesh":{"points":[]}}}]}"#;
-        let error = read_external(&document::Ifcx, bytes).unwrap_err();
+        let error = read_external(&document::Ifccad, bytes).unwrap_err();
         assert!(
             error.contains("does not contain an IFCCAD drawing"),
             "{error}"
@@ -447,7 +494,7 @@ mod tests {
 
     #[test]
     fn ifccad_read_keeps_malformed_input_distinct_from_missing_drawing() {
-        let error = read_external(&document::Ifcx, b"{broken").unwrap_err();
+        let error = read_external(&document::Ifccad, b"{broken").unwrap_err();
         assert!(error.contains("could not be read"), "{error}");
         assert!(
             !error.contains("does not contain an IFCCAD drawing"),
@@ -458,7 +505,7 @@ mod tests {
 
     #[test]
     fn ifccad_read_explains_unsupported_profile_and_preserves_reader_details() {
-        let (bytes, _) = document::Ifcx.write(&Document::new()).unwrap();
+        let (bytes, _) = document::Ifccad.write(&Document::new()).unwrap();
         // Change only the explicit profile version; retain all real writer output.
         let text = String::from_utf8(bytes).unwrap();
         let start = text.find("\"profileVersion\"").unwrap();
@@ -466,7 +513,7 @@ mod tests {
         let quote_start = value_start + text[value_start..].find('"').unwrap();
         let quote_end = quote_start + 1 + text[quote_start + 1..].find('"').unwrap();
         let changed = format!("{}999.0.0{}", &text[..quote_start + 1], &text[quote_end..]);
-        let error = read_external(&document::Ifcx, changed.as_bytes()).unwrap_err();
+        let error = read_external(&document::Ifccad, changed.as_bytes()).unwrap_err();
         assert!(
             error.contains("unsupported IFCCAD profile version"),
             "{error}"
@@ -478,8 +525,8 @@ mod tests {
     #[test]
     fn ifccad_read_accepts_empty_and_populated_production_output() {
         for doc in [Document::new(), sample_document()] {
-            let (bytes, _) = document::Ifcx.write(&doc).unwrap();
-            let read = read_external(&document::Ifcx, &bytes).unwrap();
+            let (bytes, _) = document::Ifccad.write(&doc).unwrap();
+            let read = read_external(&document::Ifccad, &bytes).unwrap();
             // The importer may add a model viewport helper to an empty drawing.
             let geometry_count = |doc: &Document| {
                 doc.entities()
@@ -580,6 +627,16 @@ mod tests {
         let a = serialize_document(&doc, "dxf").expect("bytes a");
         let b = serialize_document(&doc, "dxf").expect("bytes b");
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn crafted_huge_length_bincode_payload_is_rejected_without_oom() {
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        crafted.extend_from_slice(&0u32.to_le_bytes()); // Ok variant
+        crafted.extend_from_slice(&(u64::MAX / 2).to_le_bytes()); // forged Vec<u8> len
+        assert!(decode_response(&crafted).is_err());
+        assert!(decode_request(&crafted).is_err());
     }
 }
 

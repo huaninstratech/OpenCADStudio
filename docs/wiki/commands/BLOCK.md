@@ -7,7 +7,7 @@ ribbon: Insert tab › Block Definition panel; Draw tab › Block panel
 ## Usage
 1. Run the command. The **Block Definition** dialog opens. Objects you selected before are already taken as the block's objects.
 2. Enter the block **Name**.
-3. Set the **Base point**: type X, Y and Z, or click **Pick point** and pick it in the drawing. With **Specify On-screen** on, you pick it after you click OK.
+3. Set the **Base point**: type X, Y and Z, or click **Pick point** and pick it in the drawing. With **Specify On-screen** on, you pick it after you click OK. The X, Y and Z boxes take unit names and arithmetic (`2m+45cm`), in the drawing's unit; while a box's text does not read, it has a red edge, and resting the pointer on it shows why.
 4. Choose the **Objects**: click **Select objects** to select them in the drawing. With **Specify On-screen** on, you select them after you click OK.
 5. Choose what happens to the selected objects: **Retain**, **Convert to block** or **Delete**.
 6. Set the behavior and settings you need, then click **OK**.
@@ -27,7 +27,7 @@ ribbon: Insert tab › Block Definition panel; Draw tab › Block panel
 | **Open in block editor after creating** | Opens the new block in the Block Editor right away. |
 
 ## Command-line form
-`-BLOCK` works at the command line without the dialog. It first prints the current object conversion setting.
+`-BLOCK` works at the command line without the dialog. It first prints the current object conversion setting. `BLOCK` with values on the same line is the same.
 1. Enter the block name, or `?` to list the blocks of the drawing.
 2. If the name already exists, answer whether to redefine it. Press Enter for **No**.
 3. Specify the insertion base point, or type an option:

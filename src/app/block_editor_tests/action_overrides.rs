@@ -1,4 +1,6 @@
 use super::*;
+use crate::ui::properties::PropMsg;
+use crate::ui::messages::BlockActionBarMsg;
 
 #[test]
 fn block_action_overrides_properties_are_atomic_and_locally_undoable() {
@@ -8,10 +10,10 @@ fn block_action_overrides_properties_are_atomic_and_locally_undoable() {
     let i = app.active_tab;
     let _ = app.run_command_line("BPARAMETER LINEAR 0,0 10,0 5,2");
     let definition = app.tabs[i].active_block_edit_session().unwrap().br_handle;
-    let parameter = actions::all_parameters(&app.tabs[i].scene.document, definition)[0].handle;
+    let parameter = actions::all_parameters(&app.tabs[i].scene.session.document, definition)[0].handle;
     let targets = members(&app);
     let action = actions::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         definition,
         Kind::Move,
         parameter,
@@ -19,7 +21,7 @@ fn block_action_overrides_properties_are_atomic_and_locally_undoable() {
         glam::DVec3::ZERO,
     )
     .unwrap();
-    let _ = app.update(Message::BlockActionBarSelect(action));
+    let _ = app.update(Message::BlockActionBar(BlockActionBarMsg::Select(action)));
     let fields = app.tabs[i]
         .properties
         .sections
@@ -29,46 +31,46 @@ fn block_action_overrides_properties_are_atomic_and_locally_undoable() {
         .collect::<Vec<_>>();
     assert!(fields.contains(&"authoring_action_multiplier"));
     assert!(fields.contains(&"authoring_action_angle"));
-    let initial = app.tabs[i].scene.document.clone();
+    let initial = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     for (field, value) in [
         ("authoring_action_multiplier", "1/2"),
         ("authoring_action_angle", "90"),
     ] {
-        let _ = app.update(Message::PropGeomInput {
+        let _ = app.update(Message::Prop(PropMsg::GeomInput {
             field,
             value: value.into(),
-        });
-        let _ = app.update(Message::PropGeomCommit(field));
+        }));
+        let _ = app.update(Message::Prop(PropMsg::GeomCommit(field)));
     }
-    let offsets = actions::options::offsets(&app.tabs[i].scene.document, action).unwrap();
+    let offsets = actions::options::offsets(&app.tabs[i].scene.session.document, action).unwrap();
     assert_eq!(offsets.distance_multiplier, 0.5);
     assert_eq!(offsets.angle_offset, std::f64::consts::FRAC_PI_2);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
-    let changed = app.tabs[i].scene.document.clone();
+    let changed = app.tabs[i].scene.session.document.clone();
     for value in ["NaN", "inf", "unresolved_name"] {
-        let _ = app.update(Message::PropGeomInput {
+        let _ = app.update(Message::Prop(PropMsg::GeomInput {
             field: "authoring_action_multiplier",
             value: value.into(),
-        });
-        let _ = app.update(Message::PropGeomCommit("authoring_action_multiplier"));
-        assert_eq!(app.tabs[i].scene.document, changed);
+        }));
+        let _ = app.update(Message::Prop(PropMsg::GeomCommit("authoring_action_multiplier")));
+        assert_eq!(app.tabs[i].scene.session.document, changed);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
     }
     app.undo_steps(2);
     assert_eq!(
-        app.tabs[i].scene.document.objects[&action],
+        app.tabs[i].scene.session.document.objects[&action],
         initial.objects[&action]
     );
     app.redo_steps(2);
     assert_eq!(
-        app.tabs[i].scene.document.objects[&action],
+        app.tabs[i].scene.session.document.objects[&action],
         changed.objects[&action]
     );
     let _ = app.dispatch_command("BEDIT_DISCARD");
-    let before = app.tabs[i].scene.document.clone();
-    let _ = app.update(Message::PropGeomCommit("authoring_action_multiplier"));
-    assert_eq!(app.tabs[i].scene.document, before);
+    let before = app.tabs[i].scene.session.document.clone();
+    let _ = app.update(Message::Prop(PropMsg::GeomCommit("authoring_action_multiplier")));
+    assert_eq!(app.tabs[i].scene.session.document, before);
 }
 
 #[test]
@@ -80,9 +82,9 @@ fn the_chain_actions_row_is_offered_only_where_the_actions_run() {
     let i = app.active_tab;
     let definition = app.tabs[i].active_block_edit_session().unwrap().br_handle;
     let _ = app.run_command_line("BPARAMETER LINEAR 0,0 10,0 5,2");
-    let linear = actions::parameters(&app.tabs[i].scene.document, definition, Kind::Move)[0].handle;
+    let linear = actions::parameters(&app.tabs[i].scene.session.document, definition, Kind::Move)[0].handle;
     let _ = app.run_command_line("BPARAMETER ALIGNMENT 0,0 TYPE P 10,0");
-    let alignment = orientation::parameters(&app.tabs[i].scene.document, definition)
+    let alignment = orientation::parameters(&app.tabs[i].scene.session.document, definition)
         .into_iter()
         .find(|p| p.kind == OrientationKind::Alignment)
         .unwrap()
@@ -109,10 +111,10 @@ fn the_chain_actions_row_is_offered_only_where_the_actions_run() {
         !chained_row(&app),
         "a parameter whose actions never run has no order to declare"
     );
-    let before = app.tabs[i].scene.document.clone();
-    let _ = app.update(Message::PropBoolToggle("authoring_chain_actions"));
+    let before = app.tabs[i].scene.session.document.clone();
+    let _ = app.update(Message::Prop(PropMsg::BoolToggle("authoring_chain_actions")));
     assert_eq!(
-        app.tabs[i].scene.document, before,
+        app.tabs[i].scene.session.document, before,
         "the same click on that parameter writes nothing"
     );
     let _ = app.dispatch_command("BEDIT_DISCARD");
@@ -126,11 +128,11 @@ fn the_chain_row_records_the_action_whose_effect_runs_next() {
     let i = app.active_tab;
     let _ = app.run_command_line("BPARAMETER LINEAR 0,0 10,0 5,2");
     let definition = app.tabs[i].active_block_edit_session().unwrap().br_handle;
-    let parameter = actions::all_parameters(&app.tabs[i].scene.document, definition)[0].handle;
+    let parameter = actions::all_parameters(&app.tabs[i].scene.session.document, definition)[0].handle;
     let targets = members(&app);
     let member = targets[0];
     let move_action = actions::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         definition,
         Kind::Move,
         parameter,
@@ -139,7 +141,7 @@ fn the_chain_row_records_the_action_whose_effect_runs_next() {
     )
     .unwrap();
     let scale_action = actions::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         definition,
         Kind::Scale,
         parameter,
@@ -154,7 +156,7 @@ fn the_chain_row_records_the_action_whose_effect_runs_next() {
             .map(|(_, action, _, _)| action.element.name.clone())
             .unwrap()
     };
-    let move_name = name(&app.tabs[i].scene.document, move_action);
+    let move_name = name(&app.tabs[i].scene.session.document, move_action);
     let fields = |app: &OpenCADStudio| {
         app.tabs[i]
             .properties
@@ -164,18 +166,18 @@ fn the_chain_row_records_the_action_whose_effect_runs_next() {
             .map(|p| p.field)
             .collect::<Vec<_>>()
     };
-    let _ = app.update(Message::BlockActionBarSelect(parameter));
+    let _ = app.update(Message::BlockActionBar(BlockActionBarMsg::Select(parameter)));
     assert!(
         !fields(&app).contains(&"authoring_action_chain"),
         "a parameter has no chain to name"
     );
-    let _ = app.update(Message::BlockActionBarSelect(scale_action));
+    let _ = app.update(Message::BlockActionBar(BlockActionBarMsg::Select(scale_action)));
     assert!(fields(&app).contains(&"authoring_action_chain"));
     assert_eq!(
-        chain::labels(&app.tabs[i].scene.document, definition, scale_action),
+        chain::labels(&app.tabs[i].scene.session.document, definition, scale_action),
         Some(vec![])
     );
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     // The parameter runs from ten to twenty units, so the move shifts the member
     // ten along X and the scale doubles it about the origin it starts at.
@@ -196,24 +198,24 @@ fn the_chain_row_records_the_action_whose_effect_runs_next() {
         (line.start.x, line.end.x)
     };
     let type_name = |app: &mut OpenCADStudio, value: &str| {
-        let _ = app.update(Message::PropGeomInput {
+        let _ = app.update(Message::Prop(PropMsg::GeomInput {
             field: "authoring_action_chain",
             value: value.into(),
-        });
-        app.update(Message::PropGeomCommit("authoring_action_chain"))
+        }));
+        app.update(Message::Prop(PropMsg::GeomCommit("authoring_action_chain")))
     };
     let _ = type_name(&mut app, "NoSuchAction");
     assert_eq!(
-        app.tabs[i].scene.document, before,
+        app.tabs[i].scene.session.document, before,
         "an unknown name chains nothing"
     );
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
     let _ = type_name(&mut app, &move_name);
     assert_eq!(
-        chain::labels(&app.tabs[i].scene.document, definition, scale_action),
+        chain::labels(&app.tabs[i].scene.session.document, definition, scale_action),
         Some(vec![move_name.clone()])
     );
-    let chained = app.tabs[i].scene.document.clone();
+    let chained = app.tabs[i].scene.session.document.clone();
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
     assert_eq!(
         drive(&chained),
@@ -227,27 +229,27 @@ fn the_chain_row_records_the_action_whose_effect_runs_next() {
     );
     app.undo_steps(1);
     assert_eq!(
-        app.tabs[i].scene.document.objects[&scale_action],
+        app.tabs[i].scene.session.document.objects[&scale_action],
         before.objects[&scale_action]
     );
     app.redo_steps(1);
     assert_eq!(
-        app.tabs[i].scene.document.objects[&scale_action],
+        app.tabs[i].scene.session.document.objects[&scale_action],
         chained.objects[&scale_action]
     );
     let _ = type_name(&mut app, " ");
     assert_eq!(
-        chain::labels(&app.tabs[i].scene.document, definition, scale_action),
+        chain::labels(&app.tabs[i].scene.session.document, definition, scale_action),
         Some(vec![])
     );
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
     assert_eq!(
-        drive(&app.tabs[i].scene.document),
+        drive(&app.tabs[i].scene.session.document),
         drive(&before),
         "clearing the row hands the order back"
     );
 
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let extra = actions::create(
         doc,
         definition,
@@ -287,12 +289,12 @@ fn the_chain_row_records_the_action_whose_effect_runs_next() {
         panic!()
     };
     scale.action.action.action_ids = vec![driver];
-    let _ = app.update(Message::BlockActionBarSelect(scale_action));
+    let _ = app.update(Message::BlockActionBar(BlockActionBarMsg::Select(scale_action)));
     let branch_depth = app.tabs[i].history.undo_stack.len();
     let _ = type_name(&mut app, &list);
     assert_eq!(app.tabs[i].history.undo_stack.len(), branch_depth + 1);
     assert_eq!(
-        chain::labels(&app.tabs[i].scene.document, definition, scale_action),
+        chain::labels(&app.tabs[i].scene.session.document, definition, scale_action),
         Some(names.to_vec())
     );
     assert!(app.tabs[i].properties.sections.iter().flat_map(|s| &s.props).any(|property| {
@@ -300,7 +302,7 @@ fn the_chain_row_records_the_action_whose_effect_runs_next() {
             && matches!(&property.value, crate::scene::model::object::PropValue::PlainText(text) if *text == list)
     }));
     let retained = |app: &OpenCADStudio| {
-        actions::actions(&app.tabs[i].scene.document, definition)
+        actions::actions(&app.tabs[i].scene.session.document, definition)
             .into_iter()
             .find(|(handle, ..)| *handle == scale_action)
             .unwrap()
@@ -310,7 +312,7 @@ fn the_chain_row_records_the_action_whose_effect_runs_next() {
     };
     let expected: Vec<_> = std::iter::once(driver).chain(ids).collect();
     assert_eq!(retained(&app), expected);
-    assert_eq!(drive(&app.tabs[i].scene.document), (20., 22.));
+    assert_eq!(drive(&app.tabs[i].scene.session.document), (20., 22.));
     let _ = type_name(&mut app, &list);
     let invalid = serde_json::to_string(&[names[0].as_str(), "NoSuchAction"]).unwrap();
     let _ = type_name(&mut app, &invalid);

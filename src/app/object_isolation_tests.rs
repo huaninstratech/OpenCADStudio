@@ -1,6 +1,7 @@
 //! App-level UNISOLATEOBJECTS tests for objects a drawing was saved with as
 //! invisible (e.g. hidden by another CAD program's HIDEOBJECTS).
 
+
 #[cfg(test)]
 mod tests {
     use crate::app::{Message, OpenCADStudio};
@@ -24,7 +25,7 @@ mod tests {
     fn invisible(app: &OpenCADStudio, handle: Handle) -> bool {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .get_entity(handle)
             .unwrap()
             .common()
@@ -35,7 +36,7 @@ mod tests {
         let i = app.active_tab;
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity_mut(handle)
             .unwrap()
             .common_mut()
@@ -55,7 +56,7 @@ mod tests {
             .define_block_raw("STATE", Vector3::ZERO, vec![line(2.0)]);
         let child = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("STATE")
             .unwrap()
@@ -70,7 +71,7 @@ mod tests {
     fn unisolate_shows_objects_saved_invisible() {
         let (mut app, hidden, shown, child) = drawing();
         let i = app.active_tab;
-        assert!(!app.tabs[i].scene.is_isolation_active());
+        assert!(!app.tabs[i].scene.session.is_isolation_active());
         assert!(app.tabs[i].scene.has_hidden_objects());
         assert_eq!(app.tabs[i].scene.persisted_hidden_objects(), vec![hidden]);
 
@@ -84,7 +85,7 @@ mod tests {
         assert!(!app.tabs[i].scene.has_hidden_objects());
         assert!(app.tabs[i].dirty);
 
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(crate::ui::messages::HistoryMsg::Undo));
         assert!(invisible(&app, hidden));
         assert!(app.tabs[i].scene.has_hidden_objects());
     }
@@ -95,10 +96,10 @@ mod tests {
         let i = app.active_tab;
         app.tabs[i].scene.select_entity(shown, true);
         app.tabs[i].scene.hide_selected();
-        assert!(app.tabs[i].scene.is_isolation_active());
+        assert!(app.tabs[i].scene.session.is_isolation_active());
 
         let _ = app.dispatch_command("UNISOLATEOBJECTS");
-        assert!(!app.tabs[i].scene.is_isolation_active());
+        assert!(!app.tabs[i].scene.session.is_isolation_active());
         assert!(!invisible(&app, hidden));
         assert!(!app.tabs[i].scene.has_hidden_objects());
     }
@@ -141,7 +142,7 @@ mod tests {
         assert!(app.tabs[i].scene.has_hidden_objects());
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .get_entity_mut(a)
             .unwrap()
             .common_mut()
@@ -167,12 +168,12 @@ mod tests {
         let i = app.active_tab;
         let block = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("STATE")
             .unwrap()
             .handle;
-        app.tabs[i].scene.block_edit_block = Some(block);
+        app.tabs[i].scene.block_edit.block_edit_block = Some(block);
         assert!(app.tabs[i].scene.persisted_hidden_objects().is_empty());
         assert!(!app.tabs[i].scene.has_hidden_objects());
     }

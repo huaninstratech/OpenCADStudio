@@ -38,7 +38,7 @@ impl OpenCADStudio {
             }
             "DIMINSPECT_SELECT" => {
                 use crate::modules::draw::select::SelectObjectsCommand;
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 let picked = format!("_DIMINSPECT_PICKED {}", rest.trim());
                 let select = SelectObjectsCommand::filtered(
                     "-DIMINSPECT",
@@ -57,7 +57,7 @@ impl OpenCADStudio {
                 }
                 if rest.trim().eq_ignore_ascii_case("REMOVE") {
                     let count = self.remove_dim_inspection(i, &handles);
-                    self.tabs[i].scene.deselect_all();
+                    self.tabs[i].scene.session.deselect_all();
                     self.command_line.push_output(&crate::tr!(
                         "dim-inspect",
                         "removed",
@@ -92,7 +92,7 @@ impl OpenCADStudio {
                     .map(Handle::new)
                     .collect();
                 self.apply_dim_inspection(i, &handles, &inspection);
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
             }
             _ => return None,
         }
@@ -110,14 +110,14 @@ impl OpenCADStudio {
     }
 
     fn open_dim_inspect(&mut self, i: usize, handles: Vec<Handle>) {
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         // The first selected dimension that has an inspection shows its
         // values; otherwise the window's last values.
         let current = handles.iter().find_map(|&h| {
             doc.get_entity(h)
                 .and_then(|e| inspect::read(&e.common().extended_data))
         });
-        let s = &self.dim_inspect_settings;
+        let s = &self.prefs.dim_inspect;
         let mut state = DimInspectState {
             handles,
             any_inspected: current.is_some(),
@@ -142,7 +142,7 @@ impl OpenCADStudio {
                 state.rate = rate;
             }
         }
-        self.dim_inspect_dialog = Some(state);
+        self.dialogs.dim_inspect_dialog = Some(state);
         self.active_modal = Some(crate::app::ModalKind::DimInspect);
     }
 
@@ -152,15 +152,15 @@ impl OpenCADStudio {
             return;
         }
         self.push_undo_snapshot(i, "DIMINSPECT");
-        self.tabs[i].scene.ensure_app_id(inspect::APP);
+        self.tabs[i].scene.session.ensure_app_id(inspect::APP);
         let app = self.tabs[i]
             .scene
-            .document
+            .session.document
             .app_ids
             .get(inspect::APP)
             .map(|a| a.handle.value());
         for &handle in handles {
-            if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
+            if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
                 let common = entity.common_mut();
                 inspect::set(common, inspection);
                 common
@@ -179,13 +179,13 @@ impl OpenCADStudio {
         self.push_undo_snapshot(i, "DIMINSPECT");
         let app = self.tabs[i]
             .scene
-            .document
+            .session.document
             .app_ids
             .get(inspect::APP)
             .map(|a| a.handle.value());
         let mut count = 0;
         for &handle in handles {
-            if let Some(entity) = self.tabs[i].scene.document.get_entity_mut(handle) {
+            if let Some(entity) = self.tabs[i].scene.session.document.get_entity_mut(handle) {
                 let common = entity.common_mut();
                 if inspect::remove(common) {
                     common
@@ -206,7 +206,7 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn update_dim_inspect(&mut self, message: DimInspectMsg) -> Task<Message> {
         let i = self.active_tab;
-        let Some(state) = self.dim_inspect_dialog.as_mut() else {
+        let Some(state) = self.dialogs.dim_inspect_dialog.as_mut() else {
             return Task::none();
         };
         match message {
@@ -221,10 +221,10 @@ impl OpenCADStudio {
             }
             DimInspectMsg::Select => {
                 self.remember_dim_inspect();
-                self.dim_inspect_dialog = None;
+                self.dialogs.dim_inspect_dialog = None;
                 self.active_modal = None;
                 use crate::modules::draw::select::SelectObjectsCommand;
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 let select = SelectObjectsCommand::filtered(
                     "DIMINSPECT",
                     "_DIMINSPECT_DIALOG",
@@ -237,10 +237,10 @@ impl OpenCADStudio {
             }
             DimInspectMsg::Remove => {
                 let handles = state.handles.clone();
-                self.dim_inspect_dialog = None;
+                self.dialogs.dim_inspect_dialog = None;
                 self.active_modal = None;
                 self.remove_dim_inspection(i, &handles);
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
             }
             DimInspectMsg::Ok => {
                 let inspection = Inspection {
@@ -250,10 +250,10 @@ impl OpenCADStudio {
                 };
                 let handles = state.handles.clone();
                 self.remember_dim_inspect();
-                self.dim_inspect_dialog = None;
+                self.dialogs.dim_inspect_dialog = None;
                 self.active_modal = None;
                 self.apply_dim_inspection(i, &handles, &inspection);
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
             }
         }
         Task::none()
@@ -261,10 +261,10 @@ impl OpenCADStudio {
 
     /// The window's values become the next time's.
     fn remember_dim_inspect(&mut self) {
-        let Some(state) = self.dim_inspect_dialog.as_ref() else {
+        let Some(state) = self.dialogs.dim_inspect_dialog.as_ref() else {
             return;
         };
-        self.dim_inspect_settings = crate::app::settings::DimInspectSettings {
+        self.prefs.dim_inspect = crate::app::settings::DimInspectSettings {
             shape: match state.shape {
                 Shape::Round => 0,
                 Shape::Angular => 1,
@@ -278,3 +278,8 @@ impl OpenCADStudio {
         self.persist_settings_if_changed();
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 90,
+    dispatch: |app, cmd, i| app.dispatch_dim_inspect(cmd, i),
+});

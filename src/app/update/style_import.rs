@@ -5,17 +5,8 @@ use document::{Document, Handle};
 use iced::Task;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-
-#[derive(Debug, Clone)]
-pub(crate) struct StyleImportDraft {
-    pub kind: StyleKind,
-    pub file: String,
-    pub source: Document,
-    pub selected: Vec<(String, bool)>,
-    pub conflict: Option<String>,
-    remaining: VecDeque<String>,
-    approved: Vec<(String, bool)>,
-}
+pub(crate) use crate::ui::style::style_manager::{StyleImportDraft, style_exists};
+use crate::ui::style::style_manager::StyleImportMsg;
 
 fn style_names(kind: StyleKind, doc: &Document) -> Vec<(String, bool)> {
     match kind {
@@ -32,28 +23,6 @@ fn style_names(kind: StyleKind, doc: &Document) -> Vec<(String, bool)> {
             .map(|s| (s.name.clone(), false))
             .collect(),
         _ => Vec::new(),
-    }
-}
-
-pub(crate) fn style_exists(doc: &Document, kind: StyleKind, name: &str) -> bool {
-    match kind {
-        StyleKind::Text => doc.text_styles.get(name).is_some(),
-        StyleKind::Dim => doc.dim_styles.get(name).is_some(),
-        _ => false,
-    }
-}
-
-impl StyleImportDraft {
-    /// Stop at the next collision, recording non-conflicting styles on the way.
-    fn next_conflict(&mut self, target: &Document) -> bool {
-        while let Some(name) = self.remaining.pop_front() {
-            if style_exists(target, self.kind, &name) {
-                self.conflict = Some(name);
-                return true;
-            }
-            self.approved.push((name, false));
-        }
-        false
     }
 }
 
@@ -188,7 +157,7 @@ impl OpenCADStudio {
         }
         Task::perform(
             async move {
-                rfd::AsyncFileDialog::new()
+                crate::sys::FileDialog::new()
                     .set_title(crate::t!("Select Drawing to Import Styles From").as_ref())
                     .add_filter(
                         crate::t!("Drawings and templates").as_ref(),
@@ -198,7 +167,7 @@ impl OpenCADStudio {
                     .await
                     .map(|handle| crate::sys::handle_path(&handle))
             },
-            move |path| Message::StyleImportFile(kind, path),
+            move |path| Message::StyleImport(StyleImportMsg::File(kind, path)),
         )
     }
 
@@ -219,7 +188,7 @@ impl OpenCADStudio {
                     .unwrap_or_else(|| path.display().to_string());
                 crate::io::load_file(&path).map(|doc| (file, doc))
             },
-            move |result| Message::StyleImportLoaded(kind, result),
+            move |result| Message::StyleImport(StyleImportMsg::Loaded(kind, result)),
         )
     }
 
@@ -238,7 +207,7 @@ impl OpenCADStudio {
         }
         match result {
             Ok((file, source)) => {
-                self.style_import = Some(StyleImportDraft {
+                self.style_manager.style_import = Some(StyleImportDraft {
                     kind,
                     file,
                     selected: style_names(kind, &source),
@@ -256,7 +225,7 @@ impl OpenCADStudio {
     }
 
     pub(super) fn style_import_toggle(&mut self, name: &str) {
-        if let Some(draft) = self.style_import.as_mut() {
+        if let Some(draft) = self.style_manager.style_import.as_mut() {
             if draft.conflict.is_some() {
                 return;
             }
@@ -267,7 +236,7 @@ impl OpenCADStudio {
     }
 
     pub(super) fn style_import_apply(&mut self) {
-        let Some(draft) = self.style_import.as_mut() else {
+        let Some(draft) = self.style_manager.style_import.as_mut() else {
             return;
         };
         draft.remaining = draft
@@ -282,10 +251,10 @@ impl OpenCADStudio {
     /// Advance through the chosen styles. Every collision pauses for its own
     /// yes/no decision; no document changes occur until all choices are made.
     fn style_import_next(&mut self) {
-        let Some(draft) = self.style_import.as_mut() else {
+        let Some(draft) = self.style_manager.style_import.as_mut() else {
             return;
         };
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         if draft.next_conflict(doc) {
             return;
         }
@@ -293,7 +262,7 @@ impl OpenCADStudio {
     }
 
     pub(super) fn style_import_confirm(&mut self, overwrite: bool) {
-        let Some(draft) = self.style_import.as_mut() else {
+        let Some(draft) = self.style_manager.style_import.as_mut() else {
             return;
         };
         let Some(name) = draft.conflict.take() else {
@@ -306,7 +275,7 @@ impl OpenCADStudio {
     }
 
     fn style_import_finish(&mut self) {
-        let Some(draft) = self.style_import.take() else {
+        let Some(draft) = self.style_manager.style_import.take() else {
             return;
         };
         let kind = draft.kind;
@@ -315,7 +284,7 @@ impl OpenCADStudio {
             StyleKind::Dim => {}
             _ => return,
         }
-        let doc = &mut self.tabs[self.active_tab].scene.document;
+        let doc = &mut self.tabs[self.active_tab].scene.session.document;
         let mut imported = Vec::new();
         let mut missing_refs = false;
         for (name, overwrite) in draft.approved {
@@ -338,10 +307,10 @@ impl OpenCADStudio {
         if let Some(first) = imported.first() {
             match kind {
                 StyleKind::Text => {
-                    self.textstyle_selected = first.clone();
+                    self.text_style_manager.textstyle_selected = first.clone();
                     self.load_textstyle_draft(self.active_tab);
                 }
-                StyleKind::Dim => self.dimstyle_selected = first.clone(),
+                StyleKind::Dim => self.style_dialogs.dimstyle_selected = first.clone(),
                 _ => {}
             }
         }
@@ -360,7 +329,7 @@ impl OpenCADStudio {
     }
 
     pub(super) fn style_import_cancel(&mut self) {
-        if let Some(draft) = self.style_import.take() {
+        if let Some(draft) = self.style_manager.style_import.take() {
             self.active_modal = Some(match draft.kind {
                 StyleKind::Text => ModalKind::TextStyle,
                 _ => ModalKind::DimStyle,

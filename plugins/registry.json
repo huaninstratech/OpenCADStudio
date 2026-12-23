@@ -25,11 +25,6 @@
     "description": "Out-of-process V4 plugin for Open CAD Studio that opens an IPython REPL in an OS terminal window bound to the active document tab. Python code reads the live document through a zero-copy shared-memory snapshot and mutates it through the plugin API. Limited to entity types Point, Line, Circle, Arc, Ellipse, Polyline, Polyline2D, Polyline3D, LwPolyline, Spline, MText and XData"
   },
   {
-    "repo": "AAD001-Dwg/OpenCadStudio-construction-layer-plugin",
-    "name": "Construction Layers & Guides",
-    "description": "Construction layers, infinite lines, rays, reference circles and LibreCAD/FreeCAD drafting guides with real-time viewport preview and auto-conversion."
-  },
-  {
     "repo": "pabloxbezx/teren-ocs-plugin",
     "name": "Terén",
     "description": "Survey points and TIN surfaces: point import with format detection (PNEZD, PYXZD, S-JTSK), breaklines, boundaries and holes, manual triangle edits, contours, point and surface styles, 3D viewer, LandXML/DXF export. Czech and English."
@@ -41,12 +36,22 @@
   },
   {
     "repo": "Macchecaspita/opencad-rilievo-plugin",
-    "name": "Rilievo",
-    "description": "Architectural survey from tape and laser measures: draw rooms by eye as closed polylines, type the measured sides, diagonals and wall thicknesses, and a least-squares adjustment recomputes the true shape with the residual of every measure. Dimensions, a table and a CSV measure book. English and Italian."
+    "name": "Room Survey",
+    "description": "Architectural survey from tape and laser measures: draw rooms by eye as closed polylines, type the measured sides, diagonals and wall thicknesses, and a least-squares adjustment recomputes the true shape with the residual of every measure. Dimensions, a table and a CSV measure book. In the 23 languages of Open CAD Studio."
   },
   {
     "repo": "AwayZz20/Property-Lines",
     "name": "Property Lines",
     "description": "Property boundaries from survey distances, quadrant bearings, arcs, and sketching, with segment tags, area labels, North block, and Rumbos y Distancias tables."
+  },
+  {
+    "repo": "jespinolao/steerline",
+    "name": "Steerline",
+    "description": "Vehicle swept paths: drive a bus, truck or machine over the plan with clicks and draw the area it sweeps, from a library of vehicles with sourced dimensions (design vehicles of road standards from the Americas, Europe and Asia, and manufacturers' data), trailers, articulated and rear-steered machines, simulation at speed, speed profile and 3D. English, Spanish, French, German, Italian, simplified Chinese, Japanese and Korean."
+  },
+  {
+    "repo": "Macchecaspita/opencad-pdf-plugin",
+    "name": "PDF Tools",
+    "description": "PDF pages as images in DWG/DXF drawings: insert vector or scanned pages at real size, scale them or align to two points, clip with a rectangle, polygon or an open cut line, re-render the clipped zone at high resolution, make one colour transparent on a single PDF, adjust fade, contrast and brightness, bring to front or send behind. A second tab, Plan2DXF, turns architectural drawings (vector PDFs, scans and photos) into walls, dimensions, texts and hatches on their own layers, with the dimension values read by OCR. English, Italian, Spanish, French, German and Portuguese; the Plan2DXF tab is in Italian."
   }
 ]

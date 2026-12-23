@@ -5,12 +5,16 @@ use crate::app::{Message, OpenCADStudio};
 use document::Handle;
 use iced::Task;
 
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["TEXTLAYER"]));
+
 const NAME: &str = "TEXTLAYER";
 
 impl OpenCADStudio {
     /// TEXTLAYER of drawing `i`, `None` for the current layer.
     pub(crate) fn text_layer(&self, i: usize) -> Option<String> {
-        crate::io::drawing_variable(&self.tabs[i].scene.document, NAME)
+        crate::io::drawing_variable(&self.tabs[i].scene.session.document, NAME)
             .filter(|layer| !layer.trim().is_empty())
     }
 
@@ -23,7 +27,7 @@ impl OpenCADStudio {
         if self.text_layer(i).as_deref().unwrap_or("") == value {
             return;
         }
-        crate::io::set_drawing_variable(&mut self.tabs[i].scene.document, NAME, value);
+        crate::io::set_drawing_variable(&mut self.tabs[i].scene.session.document, NAME, value);
         self.tabs[i].dirty = true;
     }
 
@@ -44,7 +48,7 @@ impl OpenCADStudio {
                 .unwrap_or_else(|| crate::tr!("text-layer", "use-current"));
             self.command_line
                 .push_output(&crate::tr!("text-layer", "prompt", current = current));
-            self.pending_setvar = Some(NAME.to_string());
+            self.pending.pending_setvar = Some(NAME.to_string());
         } else {
             let value = value.trim_matches('"').trim();
             // A layer name never has these characters; nothing at all is
@@ -64,7 +68,7 @@ impl OpenCADStudio {
                     "prompt",
                     current = current
                 ));
-                self.pending_setvar = Some(NAME.to_string());
+                self.pending.pending_setvar = Some(NAME.to_string());
             } else {
                 self.set_text_layer(i, value);
             }
@@ -86,3 +90,8 @@ impl OpenCADStudio {
         }
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 10,
+    dispatch: |app, cmd, i| app.dispatch_text_layer(cmd, i),
+});

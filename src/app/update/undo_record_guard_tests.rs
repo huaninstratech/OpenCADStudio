@@ -10,9 +10,9 @@ use serde_json::json;
 
 use super::undo_record_guard::{
     begin_request, check, command_word, end, full_name, message_name, parse_known, request_name,
-    Evidence,
 };
 use crate::app::{Message, OpenCADStudio};
+use crate::ui::messages::ScriptMsg;
 
 fn app() -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
@@ -52,7 +52,7 @@ fn a_message_name_is_its_variant_and_the_variant_of_its_first_field() {
         message_name("CommandOptionPick(\"C\")"),
         "CommandOptionPick"
     );
-    assert_eq!(message_name("ScriptLine(\"tilemode 0\")"), "ScriptLine");
+    assert_eq!(message_name("Script(Line(\"tilemode 0\"))"), "Script(Line)");
     assert_eq!(
         message_name("SetModifiers { shift: false, ctrl: true }"),
         "SetModifiers"
@@ -65,7 +65,7 @@ fn a_message_name_is_its_variant_and_the_variant_of_its_first_field() {
 #[test]
 fn a_command_line_message_gives_the_command_that_it_starts() {
     assert_eq!(
-        command_word("ScriptLine(\"tilemode 0\")").as_deref(),
+        command_word("Script(Line(\"tilemode 0\"))").as_deref(),
         Some("TILEMODE")
     );
     assert_eq!(
@@ -77,7 +77,7 @@ fn a_command_line_message_gives_the_command_that_it_starts() {
     assert_eq!(command_word("CommandOptionPick(\"C\")"), None);
     // A text that does not start with a word, and a message with no text.
     assert_eq!(command_word("CommandInput(\"\")"), None);
-    assert_eq!(command_word("ScriptLine(\"  \")"), None);
+    assert_eq!(command_word("Script(Line(\"  \"))"), None);
     assert_eq!(command_word("LayoutSwitch"), None);
 }
 
@@ -89,8 +89,8 @@ fn the_command_is_a_part_of_the_name() {
         "LayoutSwitch"
     );
     assert_eq!(
-        full_name("ScriptLine".to_string(), None, text("TILEMODE")),
-        "ScriptLine TILEMODE"
+        full_name("Script(Line)".to_string(), None, text("TILEMODE")),
+        "Script(Line) TILEMODE"
     );
     assert_eq!(
         full_name("CommandEscape".to_string(), text("BACTION"), None),
@@ -98,8 +98,8 @@ fn the_command_is_a_part_of_the_name() {
     );
     // In a command, a command line is an answer, not a new command.
     assert_eq!(
-        full_name("ScriptLine".to_string(), text("LINETYPE"), text("FENCE")),
-        "ScriptLine during LINETYPE"
+        full_name("Script(Line)".to_string(), text("LINETYPE"), text("FENCE")),
+        "Script(Line) during LINETYPE"
     );
 }
 
@@ -133,20 +133,6 @@ fn a_request_name_has_its_kind_its_operation_and_the_command_of_a_run() {
 }
 
 #[test]
-fn only_a_change_with_no_record_and_no_history_step_is_reported() {
-    let evidence = |changed, record_open, history_moved| Evidence {
-        changed,
-        record_open,
-        history_moved,
-    };
-    assert!(evidence(true, false, false).has_no_undo_record());
-    assert!(!evidence(false, false, false).has_no_undo_record());
-    assert!(!evidence(true, true, false).has_no_undo_record());
-    assert!(!evidence(true, false, true).has_no_undo_record());
-    assert!(!evidence(true, true, true).has_no_undo_record());
-}
-
-#[test]
 fn the_list_file_has_names_comments_and_empty_lines() {
     let list = parse_known("# reason\nLayoutSwitch\n\n  automation:run TILEMODE  \n# end\n");
     assert_eq!(list, names(&["LayoutSwitch", "automation:run TILEMODE"]));
@@ -169,7 +155,7 @@ fn the_list_has_each_name_one_time() {
 fn a_command_that_makes_an_undo_step_passes() {
     let mut app = app();
     // `update` holds the guard: a report would stop this test here.
-    let _ = app.update_root(Message::ScriptLine("CIRCLE 3,4 5".to_string()));
+    let _ = app.update_root(Message::Script(ScriptMsg::Line("CIRCLE 3,4 5".to_string())));
     assert_eq!(undo_depth(&app), 1, "the circle is one undo step");
 }
 
@@ -220,7 +206,7 @@ fn a_changed_header_with_no_undo_record_is_reported() {
     let mut app = app();
     let frame = begin_request(&app, "test", &json!({"op": "header"}));
     let i = app.active_tab;
-    app.tabs[i].scene.document.header.handle_seed += 3;
+    app.tabs[i].scene.session.document.header.handle_seed += 3;
     let report = check(&mut app, frame, &names(&[]), None).expect("a report");
     assert!(
         report.contains("0 entities added, 0 modified, 0 removed; changed: header"),
@@ -236,14 +222,14 @@ fn a_modified_and_a_removed_entity_with_no_undo_record_are_reported() {
     let i = app.active_tab;
     let handles: Vec<_> = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .map(|entity| entity.common().handle)
         .collect();
     let frame = begin_request(&app, "test", &json!({"op": "edit"}));
     let first = app.tabs[i]
         .scene
-        .document
+        .session.document
         .get_entity_mut(handles[0])
         .expect("the first line");
     first.common_mut().layer = "Walls".to_string();

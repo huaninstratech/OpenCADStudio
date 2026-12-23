@@ -33,7 +33,7 @@ impl OpenCADStudio {
         if open {
             self.close_layer_walk(false);
         } else {
-            self.pallet_as_window(PanelId::Laywalk);
+            self.float_on_first_open(PanelId::Laywalk);
             self.open_layer_walk();
         }
         Task::none()
@@ -89,7 +89,6 @@ impl OpenCADStudio {
     /// ribbon highlight and the pallet only follow when it is.
     pub(super) fn abandon_layer_walk_on(&mut self, tab: usize) {
         self.reset_layer_walk_for(tab);
-        self.tabs[tab].scene.bump_geometry_no_blocks();
         if tab == self.active_tab {
             self.ribbon.deactivate_tool_if("LAYWALK");
             self.dock_unpeek(PanelId::Laywalk);
@@ -103,7 +102,7 @@ impl OpenCADStudio {
         tab.layer_walk = None;
         tab.layer_walk_rows = Vec::new();
         tab.layer_walk_picking = false;
-        tab.scene.clear_all_layer_walks();
+        tab.scene.clear_layer_walk();
     }
 
     // ── View ──────────────────────────────────────────────────────────────
@@ -123,9 +122,9 @@ impl OpenCADStudio {
             &tab.layer_walk_combo,
             &tab.layer_walk_filters,
             tab.layer_walk_rows.len(),
-            self.ctrl_down,
-            self.shift_down,
-            self.layer_walk_col_w,
+            self.keys.ctrl_down,
+            self.keys.shift_down,
+            self.layer_manager.layer_walk_col_w,
             width,
             chrome,
         )
@@ -162,7 +161,7 @@ impl OpenCADStudio {
     /// uppercased layer name. The rules are PURGE's verbatim, so a row's count
     /// and its purgeability agree with what `PURGE LAyers` does.
     fn walk_layer_stats(&self) -> (FxHashMap<String, usize>, FxHashSet<String>) {
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let mut counts: FxHashMap<String, usize> = FxHashMap::default();
         let mut used: FxHashSet<String> = FxHashSet::default();
         let mut note = |layer: &str| {
@@ -193,7 +192,7 @@ impl OpenCADStudio {
     fn walk_rows_now(&self) -> Vec<LayerWalkRow> {
         let tab = &self.tabs[self.active_tab];
         let (counts, used) = self.walk_layer_stats();
-        let layers = layer_walk::walk_eligible(&tab.scene.document.layers);
+        let layers = layer_walk::walk_eligible(&tab.scene.session.document.layers);
         let (sort, asc) = tab
             .layer_walk
             .as_ref()
@@ -203,7 +202,7 @@ impl OpenCADStudio {
             &layers,
             &counts,
             &used,
-            &tab.scene.document.header.current_layer_name,
+            &tab.scene.session.document.header.current_layer_name,
             sort,
             asc,
         )
@@ -255,7 +254,7 @@ impl OpenCADStudio {
         // layer joins the set rather than being hidden by omission.
         for l in self.tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .iter()
             .filter(|l| l.name.starts_with('*'))
@@ -263,19 +262,10 @@ impl OpenCADStudio {
             visible.insert(l.handle);
         }
         let tab = &mut self.tabs[i];
-        tab.scene.clear_other_space_layer_walks(space);
-        tab.scene.set_space_layer_walk(
-            space,
-            if covers_every_row {
-                None
-            } else {
-                Some(visible)
-            },
-        );
+        tab.scene.set_active_layer_walk((!covers_every_row).then_some(visible));
         if let Some(session) = tab.layer_walk.as_mut() {
             session.space = Some(space);
         }
-        tab.scene.bump_geometry_no_blocks();
     }
 
     // ── Message handling ──────────────────────────────────────────────────
@@ -412,12 +402,12 @@ impl OpenCADStudio {
                 // The drag starts from the width the column shows: a Name
                 // column giving way to a narrow pallet would otherwise jump
                 // to its full width. From then on it keeps the width set.
-                if let Some(w) = self.layer_walk_col_w.get_mut(col) {
+                if let Some(w) = self.layer_manager.layer_walk_col_w.get_mut(col) {
                     *w = shown;
                 }
                 // The dock's pointer capture feeds the drag (see `on_dock`).
-                self.dock_drag = Some(crate::ui::dock::DockDrag::WalkColumn(col));
-                self.dock_drag_last = None;
+                self.dock_ui.dock_drag = Some(crate::ui::dock::DockDrag::WalkColumn(col));
+                self.dock_ui.dock_drag_last = None;
             }
             LayerWalkMsg::Sort(col) => {
                 {
@@ -706,7 +696,7 @@ impl OpenCADStudio {
         }
         let undo = self.begin_layer_undo(i, "LAYWALK", &names);
         for name in &names {
-            if let Some(l) = self.tabs[i].scene.document.layers.get_mut(name) {
+            if let Some(l) = self.tabs[i].scene.session.document.layers.get_mut(name) {
                 if visible.contains(name) {
                     l.turn_on();
                     l.thaw();
@@ -743,7 +733,7 @@ impl OpenCADStudio {
         self.push_undo_snapshot(i, "LAYWALK PURGE");
         let mut removed = 0usize;
         for name in &names {
-            if self.tabs[i].scene.document.layers.remove(name).is_some() {
+            if self.tabs[i].scene.session.document.layers.remove(name).is_some() {
                 removed += 1;
             }
         }
@@ -822,7 +812,7 @@ impl OpenCADStudio {
             };
             let visible = layer_walk::visible_handles(&tab.layer_walk_rows, session);
             let managed: FxHashSet<Handle> = tab.layer_walk_rows.iter().map(|r| r.handle).collect();
-            let doc = &tab.scene.document;
+            let doc = &tab.scene.session.document;
             let layers = doc
                 .layers
                 .iter()
@@ -854,7 +844,7 @@ impl OpenCADStudio {
                 })
                 .collect::<Vec<_>>();
             document::LayerState {
-                name: self.layer_state_name_buf.clone(),
+                name: self.layer_manager.layer_state.name_buf.clone(),
                 description: String::new(),
                 mask: document::LayerStateMask::SUPPORTED,
                 hidden: false,
@@ -862,9 +852,9 @@ impl OpenCADStudio {
                 layers,
             }
         };
-        self.layer_state_edit_draft = Some(draft);
-        self.layer_state_edit_filter.clear();
-        self.layer_state_edit_color_open = None;
+        self.layer_manager.layer_state.edit_draft = Some(draft);
+        self.layer_manager.layer_state.edit_filter.clear();
+        self.layer_manager.layer_state.edit_color_open = None;
         self.active_modal = Some(super::ModalKind::LayerStateEditor);
     }
 
@@ -880,7 +870,7 @@ impl OpenCADStudio {
         tab.scene
             .interaction_space_handles()
             .iter()
-            .filter_map(|h| tab.scene.document.get_entity(*h))
+            .filter_map(|h| tab.scene.session.document.get_entity(*h))
             .filter(|e| selected.contains(e.common().layer.as_str()))
             .map(|e| e.common().handle)
             .collect()
@@ -907,7 +897,7 @@ impl OpenCADStudio {
         let handles = self.walk_selected_layer_entities();
         let n = handles.len();
         self.tabs[i].scene.replace_selection_exact(&handles);
-        self.tabs[i].scene.bump_selection();
+        self.tabs[i].scene.session.bump_selection();
         self.command_line
             .push_output(crate::tr!("layer-walk", "selected-objects", count = n).as_ref());
     }

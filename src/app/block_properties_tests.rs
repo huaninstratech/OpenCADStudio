@@ -4,6 +4,10 @@ use document::entities::{Insert, Line};
 use document::types::Vector3;
 use document::{Document, EntityType};
 use std::io::Cursor;
+use crate::ui::window::shortcuts::ShortcutMsg;
+use crate::ui::properties::PropMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::window::hyperlink_dialog::HyperlinkMsg;
 
 fn fixture() -> OpenCADStudio {
     fixture_with_entities(vec![EntityType::Line(Line::from_points(
@@ -21,7 +25,7 @@ fn fixture_with_entities(entities: Vec<EntityType>) -> OpenCADStudio {
         .define_block_raw("PROPERTIES", Vector3::ZERO, entities);
     let reference = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new("PROPERTIES", Vector3::ZERO)))
         .unwrap();
     let _ = app.dispatch_command(&format!("BEDIT_BEGIN:{}", reference.value()));
@@ -56,7 +60,7 @@ fn block_properties_allow_exploding_refuses_the_explode_command() {
     let i = app.active_tab;
     let insert = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .find(|entity| matches!(entity, EntityType::Insert(_)))
         .unwrap()
@@ -64,10 +68,10 @@ fn block_properties_allow_exploding_refuses_the_explode_command() {
         .handle;
     edit(&mut app, "bedit_allow_exploding", "No");
     let _ = app.dispatch_command("BEDIT_SAVE");
-    app.tabs[i].scene.selected.insert(insert);
+    app.tabs[i].scene.session.selection_set.selected.insert(insert);
     let _ = app.dispatch_command("EXPLODE");
     assert!(
-        app.tabs[i].scene.document.get_entity(insert).is_some(),
+        app.tabs[i].scene.session.document.get_entity(insert).is_some(),
         "EXPLODE disassembled a definition the row says cannot be exploded"
     );
 }
@@ -82,9 +86,9 @@ fn block_properties_allow_exploding_survives_the_saved_file() {
         edit(&mut app, "bedit_allow_exploding", "No");
         let _ = app.dispatch_command("BEDIT_SAVE");
         let bytes = crate::io::save_to_bytes(
-            &app.tabs[i].scene.document,
+            &app.tabs[i].scene.session.document,
             ext,
-            app.tabs[i].scene.document.version,
+            app.tabs[i].scene.session.document.version,
         )
         .unwrap_or_else(|error| panic!("save {ext}: {error}"));
         let read = crate::io::load_bytes(&format!("properties.{ext}"), bytes)
@@ -103,11 +107,11 @@ fn block_properties_allow_exploding_survives_the_saved_file() {
             .unwrap()
             .common()
             .handle;
-        app.tabs[i].scene.document = read;
-        app.tabs[i].scene.selected.insert(reloaded);
+        app.tabs[i].scene.session.document = read;
+        app.tabs[i].scene.session.selection_set.selected.insert(reloaded);
         let _ = app.dispatch_command("EXPLODE");
         assert!(
-            app.tabs[i].scene.document.get_entity(reloaded).is_some(),
+            app.tabs[i].scene.session.document.get_entity(reloaded).is_some(),
             "{ext}: EXPLODE disassembled a definition reloaded as not explodable"
         );
     }
@@ -126,7 +130,7 @@ fn block_properties_allow_exploding_refuses_explode_on_a_parametric_block() {
         .br_handle;
     let insert = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .find(|entity| matches!(entity, EntityType::Insert(_)))
         .unwrap()
@@ -134,16 +138,16 @@ fn block_properties_allow_exploding_refuses_explode_on_a_parametric_block() {
         .handle;
     let _ = app.run_command_line("BPARAMETER LINEAR 0,0 6,2 3,2");
     assert!(
-        app.tabs[i].scene.document.is_dynamic_block(definition),
+        app.tabs[i].scene.session.document.is_dynamic_block(definition),
         "the test block has to be parametric for this to mean anything"
     );
     app.refresh_properties();
     edit(&mut app, "bedit_allow_exploding", "No");
     let _ = app.dispatch_command("BEDIT_SAVE");
-    app.tabs[i].scene.selected.insert(insert);
+    app.tabs[i].scene.session.selection_set.selected.insert(insert);
     let _ = app.dispatch_command("EXPLODE");
     assert!(
-        app.tabs[i].scene.document.get_entity(insert).is_some(),
+        app.tabs[i].scene.session.document.get_entity(insert).is_some(),
         "EXPLODE disassembled a parametric definition the row says cannot be exploded"
     );
 }
@@ -162,16 +166,16 @@ fn block_properties_allow_exploding_refuses_explode_on_a_saved_parametric_block(
             .br_handle;
         let _ = app.run_command_line("BPARAMETER LINEAR 0,0 6,2 3,2");
         assert!(
-            app.tabs[i].scene.document.is_dynamic_block(definition),
+            app.tabs[i].scene.session.document.is_dynamic_block(definition),
             "{ext}: the test block has to be parametric for this to mean anything"
         );
         app.refresh_properties();
         edit(&mut app, "bedit_allow_exploding", "No");
         let _ = app.dispatch_command("BEDIT_SAVE");
         let bytes = crate::io::save_to_bytes(
-            &app.tabs[i].scene.document,
+            &app.tabs[i].scene.session.document,
             ext,
-            app.tabs[i].scene.document.version,
+            app.tabs[i].scene.session.document.version,
         )
         .unwrap_or_else(|error| panic!("save {ext}: {error}"));
         let read = crate::io::load_bytes(&format!("properties.{ext}"), bytes)
@@ -201,13 +205,13 @@ fn block_properties_allow_exploding_refuses_explode_on_a_saved_parametric_block(
             !record.explodable,
             "{ext}: the reloaded insert names `{named}`, and that record still allows exploding"
         );
-        app.tabs[i].scene.document = read;
-        app.tabs[i].scene.selected.insert(reloaded);
+        app.tabs[i].scene.session.document = read;
+        app.tabs[i].scene.session.selection_set.selected.insert(reloaded);
         let _ = app.dispatch_command("EXPLODE");
         assert!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(reloaded)
                 .is_some(),
             "{ext}: EXPLODE disassembled a parametric definition reloaded from a file that says it cannot be exploded"
@@ -216,16 +220,16 @@ fn block_properties_allow_exploding_refuses_explode_on_a_saved_parametric_block(
         // stopped the explosion was the flag and nothing else about this file.
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get_mut(&named)
             .unwrap()
             .explodable = true;
-        app.tabs[i].scene.deselect_all();
-        app.tabs[i].scene.selected.insert(reloaded);
+        app.tabs[i].scene.session.deselect_all();
+        app.tabs[i].scene.session.selection_set.selected.insert(reloaded);
         let _ = app.dispatch_command("EXPLODE");
         assert!(
-            app.tabs[i].scene.document.get_entity(reloaded).is_none(),
+            app.tabs[i].scene.session.document.get_entity(reloaded).is_none(),
             "{ext}: the flag was the only difference, yet the reference still refuses to come apart"
         );
     }
@@ -265,13 +269,13 @@ fn block_properties_extend_the_existing_panel_only_for_empty_editor_selection() 
     );
     let handle = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities_in_block("PROPERTIES")
         .find(|entity| matches!(entity, EntityType::Line(_)))
         .unwrap()
         .common()
         .handle;
-    app.tabs[i].scene.selected.insert(handle);
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
     app.refresh_properties();
     assert!(
         !app.tabs[i].properties.sections.iter().any(|section| section
@@ -279,13 +283,13 @@ fn block_properties_extend_the_existing_panel_only_for_empty_editor_selection() 
             .iter()
             .any(|property| property.field.starts_with("bedit_")))
     );
-    let before = app.tabs[i].scene.document.clone();
-    let _ = app.update(Message::PropGeomChoiceChanged {
+    let before = app.tabs[i].scene.session.document.clone();
+    let _ = app.update(Message::Prop(PropMsg::GeomChoiceChanged {
         field: "bedit_allow_exploding",
         value: "No".into(),
-    });
-    assert_eq!(app.tabs[i].scene.document, before);
-    app.tabs[i].scene.deselect_all();
+    }));
+    assert_eq!(app.tabs[i].scene.session.document, before);
+    app.tabs[i].scene.session.deselect_all();
     let _ = app.dispatch_command("BEDIT_DISCARD");
     app.refresh_properties();
     assert!(!app.tabs[i]
@@ -299,13 +303,13 @@ fn block_properties_extend_the_existing_panel_only_for_empty_editor_selection() 
 fn block_properties_edits_have_local_undo_redo_and_discard() {
     let mut app = fixture();
     let i = app.active_tab;
-    let original = app.tabs[i].scene.document.clone();
+    let original = app.tabs[i].scene.session.document.clone();
     edit(&mut app, "bedit_units", "Meters");
     edit(&mut app, "bedit_scale_uniformly", "Yes");
     edit(&mut app, "bedit_allow_exploding", "No");
     edit(&mut app, "bedit_description", "Door = 2 + 3");
     edit(&mut app, "bedit_hyperlink", "https://example.com/door");
-    let edited = app.tabs[i].scene.document.clone();
+    let edited = app.tabs[i].scene.session.document.clone();
     let record = edited.block_records.get("PROPERTIES").unwrap();
     assert_eq!(record.units, 6);
     assert!(record.scale_uniformly);
@@ -318,14 +322,14 @@ fn block_properties_edits_have_local_undo_redo_and_discard() {
     assert!(app.block_edit_dirty(i));
     app.undo_steps(5);
     assert_eq!(
-        app.tabs[i].scene.document.block_records,
+        app.tabs[i].scene.session.document.block_records,
         original.block_records
     );
     assert!(!app.block_edit_dirty(i));
     app.redo_steps(5);
-    assert_eq!(app.tabs[i].scene.document, edited);
+    assert_eq!(app.tabs[i].scene.session.document, edited);
     let _ = app.dispatch_command("BEDIT_DISCARD");
-    assert_eq!(app.tabs[i].scene.document, original);
+    assert_eq!(app.tabs[i].scene.session.document, original);
 }
 
 #[test]
@@ -334,7 +338,7 @@ fn block_properties_annotation_gates_orientation_and_preserves_unrelated_xdata()
     let i = app.active_tab;
     let definition = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get("PROPERTIES")
         .unwrap()
@@ -343,25 +347,25 @@ fn block_properties_annotation_gates_orientation_and_preserves_unrelated_xdata()
     data.values = vec![document::xdata::XDataValue::String("retained".into())];
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .set_object_xdata_record(definition, data.clone());
     assert!(matches!(
         row(&app, "bedit_match_orientation").value,
         PropValue::ReadOnlyWithTooltip { .. }
     ));
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let _ = app.set_block_property("bedit_match_orientation", "Yes");
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert_eq!(app.tabs[i].scene.session.document, before);
     edit(&mut app, "bedit_annotative", "Yes");
     edit(&mut app, "bedit_match_orientation", "Yes");
     assert_eq!(
-        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.document, "PROPERTIES"),
+        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.session.document, "PROPERTIES"),
         (true, true)
     );
     assert_eq!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .object_xdata(definition)
             .unwrap()
             .get_record("EXTRA_TAG"),
@@ -369,12 +373,12 @@ fn block_properties_annotation_gates_orientation_and_preserves_unrelated_xdata()
     );
     edit(&mut app, "bedit_annotative", "No");
     assert_eq!(
-        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.document, "PROPERTIES"),
+        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.session.document, "PROPERTIES"),
         (false, false)
     );
     app.undo_steps(1);
     assert_eq!(
-        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.document, "PROPERTIES"),
+        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.session.document, "PROPERTIES"),
         (true, true)
     );
     assert!(matches!(
@@ -387,18 +391,18 @@ fn block_properties_annotation_gates_orientation_and_preserves_unrelated_xdata()
 fn block_properties_noop_invalid_and_readonly_edits_do_not_create_history() {
     let mut app = fixture();
     let i = app.active_tab;
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     edit(&mut app, "bedit_units", "Unitless");
     let _ = app.set_block_property("bedit_units", "Bogus units");
     assert!(app
         .set_property_value(row(&app, "bedit_block_name"), &serde_json::json!("RENAMED"))
         .is_err());
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get_mut("PROPERTIES")
         .unwrap()
@@ -408,7 +412,7 @@ fn block_properties_noop_invalid_and_readonly_edits_do_not_create_history() {
     assert_eq!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PROPERTIES")
             .unwrap()
@@ -422,35 +426,35 @@ fn block_properties_noop_invalid_and_readonly_edits_do_not_create_history() {
 fn block_properties_save_checkpoint_and_main_undo_restore_definition_metadata() {
     let mut app = fixture();
     let i = app.active_tab;
-    let original = app.tabs[i].scene.document.clone();
+    let original = app.tabs[i].scene.session.document.clone();
     edit(&mut app, "bedit_units", "Millimeters");
     edit(&mut app, "bedit_annotative", "Yes");
     edit(&mut app, "bedit_match_orientation", "Yes");
     let _ = app.dispatch_command("BSAVE");
     assert!(!app.block_edit_dirty(i));
-    let saved = app.tabs[i].scene.document.clone();
+    let saved = app.tabs[i].scene.session.document.clone();
     edit(&mut app, "bedit_description", "discard this edit");
     let _ = app.dispatch_command("BEDIT_DISCARD");
     assert_eq!(
-        app.tabs[i].scene.document.block_records,
+        app.tabs[i].scene.session.document.block_records,
         saved.block_records
     );
     assert_eq!(
-        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.document, "PROPERTIES"),
+        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.session.document, "PROPERTIES"),
         (true, true)
     );
     app.undo_steps(1);
     assert_eq!(
-        app.tabs[i].scene.document.block_records,
+        app.tabs[i].scene.session.document.block_records,
         original.block_records
     );
     assert_eq!(
-        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.document, "PROPERTIES"),
+        crate::scene::block_metadata::annotation_flags(&app.tabs[i].scene.session.document, "PROPERTIES"),
         (false, false)
     );
     app.redo_steps(1);
     assert_eq!(
-        app.tabs[i].scene.document.block_records,
+        app.tabs[i].scene.session.document.block_records,
         saved.block_records
     );
 }
@@ -461,36 +465,36 @@ fn block_properties_hyperlink_editor_targets_definition_without_selecting_it() {
     let i = app.active_tab;
     let definition = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get("PROPERTIES")
         .unwrap()
         .handle;
-    let _ = app.update(Message::PropHyperlinkOpen);
-    assert!(app.hyperlink_editor_handles.is_empty());
+    let _ = app.update(Message::Prop(PropMsg::HyperlinkOpen));
+    assert!(app.hyperlink_dialog.hyperlink_editor_handles.is_empty());
     assert_eq!(
-        app.hyperlink_editor_block,
+        app.hyperlink_dialog.hyperlink_editor_block,
         Some((app.tabs[i].id, definition))
     );
-    let _ = app.update(Message::HyperlinkUrlChanged(
+    let _ = app.update(Message::HyperlinkDialog(HyperlinkMsg::UrlChanged(
         "https://example.com/link".into(),
-    ));
-    let _ = app.update(Message::HyperlinkDescriptionChanged(
+    )));
+    let _ = app.update(Message::HyperlinkDialog(HyperlinkMsg::DescriptionChanged(
         "Definition link".into(),
-    ));
-    let _ = app.update(Message::HyperlinkApply);
+    )));
+    let _ = app.update(Message::HyperlinkDialog(HyperlinkMsg::Apply));
     app.finish_pending_history(i);
     assert!(app.tabs[i].scene.selected_entities().is_empty());
     assert_eq!(
-        crate::scene::block_metadata::hyperlink(&app.tabs[i].scene.document, "PROPERTIES"),
+        crate::scene::block_metadata::hyperlink(&app.tabs[i].scene.session.document, "PROPERTIES"),
         ("https://example.com/link".into(), "Definition link".into())
     );
-    assert!(app.hyperlink_editor_block.is_none());
-    let _ = app.update(Message::PropHyperlinkOpen);
-    let _ = app.update(Message::HyperlinkRemove);
+    assert!(app.hyperlink_dialog.hyperlink_editor_block.is_none());
+    let _ = app.update(Message::Prop(PropMsg::HyperlinkOpen));
+    let _ = app.update(Message::HyperlinkDialog(HyperlinkMsg::Remove));
     app.finish_pending_history(i);
     assert_eq!(
-        crate::scene::block_metadata::hyperlink(&app.tabs[i].scene.document, "PROPERTIES"),
+        crate::scene::block_metadata::hyperlink(&app.tabs[i].scene.session.document, "PROPERTIES"),
         (String::new(), String::new())
     );
     app.undo_steps(1);
@@ -531,7 +535,7 @@ fn block_properties_metadata_survives_dwg_and_dxf_save_and_reopen() {
     }
     let _ = app.dispatch_command("BSAVE");
     let _ = app.dispatch_command("BCLOSE");
-    let doc = &app.tabs[app.active_tab].scene.document;
+    let doc = &app.tabs[app.active_tab].scene.session.document;
     let bytes = document::DwgWriter::write_to_vec(doc).unwrap();
     let read = document::DwgReader::from_stream(Cursor::new(bytes))
         .read()
@@ -593,10 +597,10 @@ fn block_properties_creation_options_persist_orientation_on_the_definition() {
     };
     scene.create_block_with_options(options.clone()).unwrap();
     assert_eq!(
-        crate::scene::block_metadata::annotation_flags(&scene.document, "CREATED"),
+        crate::scene::block_metadata::annotation_flags(&scene.session.document, "CREATED"),
         (true, true)
     );
-    let bytes = document::DwgWriter::write_to_vec(&scene.document).unwrap();
+    let bytes = document::DwgWriter::write_to_vec(&scene.session.document).unwrap();
     let read = document::DwgReader::from_stream(Cursor::new(bytes))
         .read()
         .unwrap();
@@ -617,11 +621,11 @@ fn block_properties_creation_options_persist_orientation_on_the_definition() {
     options.hyperlink_desc.clear();
     scene.create_block_with_options(options).unwrap();
     assert_eq!(
-        crate::scene::block_metadata::annotation_flags(&scene.document, "CREATED"),
+        crate::scene::block_metadata::annotation_flags(&scene.session.document, "CREATED"),
         (false, false)
     );
     assert_eq!(
-        crate::scene::block_metadata::hyperlink(&scene.document, "CREATED"),
+        crate::scene::block_metadata::hyperlink(&scene.session.document, "CREATED"),
         (String::new(), String::new())
     );
 }
@@ -630,24 +634,24 @@ fn block_properties_creation_options_persist_orientation_on_the_definition() {
 fn block_properties_hyperlink_cancel_and_stale_context_do_not_modify_a_definition() {
     let mut app = fixture();
     let i = app.active_tab;
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
-    let _ = app.update(Message::PropHyperlinkOpen);
-    let _ = app.update(Message::HyperlinkUrlChanged(
+    let _ = app.update(Message::Prop(PropMsg::HyperlinkOpen));
+    let _ = app.update(Message::HyperlinkDialog(HyperlinkMsg::UrlChanged(
         "https://example.com/cancelled".into(),
-    ));
-    let _ = app.update(Message::HyperlinkCancel);
-    assert_eq!(app.tabs[i].scene.document, before);
-    assert!(app.hyperlink_editor_block.is_none());
-    let _ = app.update(Message::PropHyperlinkOpen);
-    let _ = app.update(Message::HyperlinkUrlChanged(
+    )));
+    let _ = app.update(Message::HyperlinkDialog(HyperlinkMsg::Cancel));
+    assert_eq!(app.tabs[i].scene.session.document, before);
+    assert!(app.hyperlink_dialog.hyperlink_editor_block.is_none());
+    let _ = app.update(Message::Prop(PropMsg::HyperlinkOpen));
+    let _ = app.update(Message::HyperlinkDialog(HyperlinkMsg::UrlChanged(
         "https://example.com/stale".into(),
-    ));
-    app.hyperlink_editor_block = Some((app.tabs[i].id + 1, document::Handle::new(1)));
-    let _ = app.update(Message::HyperlinkApply);
-    assert_eq!(app.tabs[i].scene.document, before);
+    )));
+    app.hyperlink_dialog.hyperlink_editor_block = Some((app.tabs[i].id + 1, document::Handle::new(1)));
+    let _ = app.update(Message::HyperlinkDialog(HyperlinkMsg::Apply));
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
-    assert!(app.hyperlink_editor_block.is_none());
+    assert!(app.hyperlink_dialog.hyperlink_editor_block.is_none());
 }
 
 #[test]
@@ -681,7 +685,7 @@ fn block_properties_staged_values_do_not_follow_a_different_definition() {
     );
     let reference = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new("SECOND", Vector3::ZERO)))
         .unwrap();
     let _ = app.dispatch_command(&format!("BEDIT_BEGIN:{}", reference.value()));
@@ -692,7 +696,7 @@ fn block_properties_staged_values_do_not_follow_a_different_definition() {
     assert_eq!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("SECOND")
             .unwrap()
@@ -705,13 +709,13 @@ fn select_editor_line(app: &mut OpenCADStudio) -> document::types::Handle {
     let i = app.active_tab;
     let handle = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities_in_block("PROPERTIES")
         .find(|entity| matches!(entity, EntityType::Line(_)))
         .unwrap()
         .common()
         .handle;
-    app.tabs[i].scene.selected.insert(handle);
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
     app.refresh_properties();
     handle
 }
@@ -722,15 +726,15 @@ fn select_editor_line_at(app: &mut OpenCADStudio, index: usize) -> document::typ
     let i = app.active_tab;
     let handle = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities_in_block("PROPERTIES")
         .filter(|entity| matches!(entity, EntityType::Line(_)))
         .nth(index)
         .unwrap()
         .common()
         .handle;
-    app.tabs[i].scene.deselect_all();
-    app.tabs[i].scene.selected.insert(handle);
+    app.tabs[i].scene.session.deselect_all();
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
     app.refresh_properties();
     handle
 }
@@ -752,7 +756,7 @@ fn open_dynamic_value_list(
     app: &mut OpenCADStudio,
 ) -> crate::scene::model::object::BlockParameterKey {
     let key = block_parameter_key();
-    let _ = app.update(Message::PropBlockPickerToggle { key, quick: false });
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerToggle { key, quick: false }));
     assert_eq!(
         app.tabs[app.active_tab].properties.open_block_picker,
         Some((key, false))
@@ -764,7 +768,7 @@ fn open_dynamic_value_list(
 fn dynamic_value_list_toggles_open_and_closed() {
     let mut app = fixture();
     let key = open_dynamic_value_list(&mut app);
-    let _ = app.update(Message::PropBlockPickerToggle { key, quick: false });
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerToggle { key, quick: false }));
     assert_eq!(app.tabs[app.active_tab].properties.open_block_picker, None);
 }
 
@@ -775,17 +779,17 @@ fn dynamic_value_list_toggles_open_and_closed() {
 fn each_surface_toggles_its_own_copy_of_the_list() {
     let mut app = fixture();
     let key = open_dynamic_value_list(&mut app);
-    let _ = app.update(Message::PropBlockPickerToggle { key, quick: true });
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerToggle { key, quick: true }));
     assert_eq!(
         app.tabs[app.active_tab].properties.open_block_picker,
         Some((key, true))
     );
-    let _ = app.update(Message::PropBlockPickerToggle { key, quick: false });
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerToggle { key, quick: false }));
     assert_eq!(
         app.tabs[app.active_tab].properties.open_block_picker,
         Some((key, false))
     );
-    let _ = app.update(Message::PropBlockPickerToggle { key, quick: false });
+    let _ = app.update(Message::Prop(PropMsg::BlockPickerToggle { key, quick: false }));
     assert_eq!(app.tabs[app.active_tab].properties.open_block_picker, None);
 }
 
@@ -801,7 +805,7 @@ fn a_generic_choice_list_is_panel_state_and_closes_on_escape_or_a_value() {
     ]);
     let i = app.active_tab;
     let toggle = |app: &mut OpenCADStudio, field, quick: bool| {
-        let _ = app.update(Message::PropChoiceToggle { field, quick });
+        let _ = app.update(Message::Prop(PropMsg::ChoiceToggle { field, quick }));
     };
     let open = |app: &OpenCADStudio| app.tabs[app.active_tab].properties.open_choice;
 
@@ -821,22 +825,22 @@ fn a_generic_choice_list_is_panel_state_and_closes_on_escape_or_a_value() {
     assert_eq!(open(&app), None);
 
     toggle(&mut app, field, false);
-    let _ = app.update(Message::PropChoiceDismiss {
+    let _ = app.update(Message::Prop(PropMsg::ChoiceDismiss {
         field,
         quick: false,
-    });
+    }));
     assert_eq!(open(&app), None, "the overlay's own dismissal closes it");
 
     toggle(&mut app, field, false);
-    let _ = app.update(Message::PropGeomChoiceChanged {
+    let _ = app.update(Message::Prop(PropMsg::GeomChoiceChanged {
         field,
         value: "Meters".into(),
-    });
+    }));
     assert_eq!(open(&app), None, "picking a value closes the list");
     assert_eq!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("PROPERTIES")
             .unwrap()
@@ -868,10 +872,10 @@ fn a_generic_choice_list_is_panel_state_and_closes_on_escape_or_a_value() {
     );
 
     toggle(&mut app, field, false);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     assert_eq!(open(&app), None);
     assert!(
-        app.tabs[app.active_tab].scene.selected.contains(&second),
+        app.tabs[app.active_tab].scene.session.selection_set.selected.contains(&second),
         "Escape closes the list and keeps the selection"
     );
 
@@ -879,13 +883,13 @@ fn a_generic_choice_list_is_panel_state_and_closes_on_escape_or_a_value() {
     // same keypress a moment later, with the list already closed. The repeat
     // must not clear the selection the list was opened for.
     toggle(&mut app, field, false);
-    let _ = app.update(Message::PropChoiceDismiss {
+    let _ = app.update(Message::Prop(PropMsg::ChoiceDismiss {
         field,
         quick: false,
-    });
-    let _ = app.update(Message::ShortcutPressed("ESCAPE".into()));
+    }));
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())));
     assert!(
-        app.tabs[app.active_tab].scene.selected.contains(&second),
+        app.tabs[app.active_tab].scene.session.selection_set.selected.contains(&second),
         "the repeated Escape must not clear the selection"
     );
 }
@@ -905,15 +909,15 @@ fn open_dynamic_value_list_swallows_escape_enter_and_the_arrows() {
             shortcut: "UP".into(),
             extend_selection: false,
         },
-        Message::CommandLineArrowProbe {
+        Message::CommandLine(CommandLineMsg::ArrowProbe {
             direction: ArrowKey::Down,
             extend_selection: false,
-        },
-        Message::CommandFinalize,
-        Message::CommandSubmit,
-        Message::CommandSpace,
-        Message::ShortcutPressed("ENTER".into()),
-        Message::ShortcutPressed("SPACE".into()),
+        }),
+        Message::CommandLine(CommandLineMsg::Finalize),
+        Message::CommandLine(CommandLineMsg::Submit),
+        Message::CommandLine(CommandLineMsg::Space),
+        Message::Shortcut(ShortcutMsg::Pressed("ENTER".into())),
+        Message::Shortcut(ShortcutMsg::Pressed("SPACE".into())),
     ] {
         assert!(
             app.intercept_property_list_key(&msg).is_some(),
@@ -925,18 +929,18 @@ fn open_dynamic_value_list_swallows_escape_enter_and_the_arrows() {
         .open_block_picker
         .is_some());
     assert!(app
-        .intercept_property_list_key(&Message::PropBlockPickerToggle {
+        .intercept_property_list_key(&Message::Prop(PropMsg::BlockPickerToggle {
             key: block_parameter_key(),
             quick: false,
-        })
+        }))
         .is_none());
 }
 
 #[test]
 fn escape_closes_the_dynamic_value_list_and_keeps_the_selection() {
     for escape in [
-        Message::CommandEscape,
-        Message::ShortcutPressed("ESCAPE".into()),
+        Message::CommandLine(CommandLineMsg::Escape),
+        Message::Shortcut(ShortcutMsg::Pressed("ESCAPE".into())),
     ] {
         let mut app = fixture();
         let handle = select_editor_line(&mut app);
@@ -944,7 +948,7 @@ fn escape_closes_the_dynamic_value_list_and_keeps_the_selection() {
         let _ = app.update(escape);
         let panel = &app.tabs[app.active_tab].properties;
         assert_eq!(panel.open_block_picker, None);
-        assert!(app.tabs[app.active_tab].scene.selected.contains(&handle));
+        assert!(app.tabs[app.active_tab].scene.session.selection_set.selected.contains(&handle));
     }
 }
 
@@ -954,7 +958,7 @@ fn enter_does_not_reach_the_command_line_while_the_list_is_open() {
     open_dynamic_value_list(&mut app);
     app.command_line.history_open = true;
     app.command_line.input = "LINE".into();
-    let _ = app.update(Message::CommandSubmit);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
     // Submitting would close the history and run the typed command.
     assert!(app.command_line.history_open);
     assert_eq!(app.command_line.input, "LINE");
@@ -970,23 +974,23 @@ fn a_printable_key_belongs_to_the_open_list() {
             let _ = open_dynamic_value_list(app);
         },
         |app: &mut OpenCADStudio| {
-            let _ = app.update(Message::PropChoiceToggle {
+            let _ = app.update(Message::Prop(PropMsg::ChoiceToggle {
                 field: "bedit_units",
                 quick: false,
-            });
+            }));
             assert!(app.tabs[app.active_tab].properties.open_choice.is_some());
         },
     ] {
         let mut app = fixture();
         open(&mut app);
         let before = app.command_line.input.clone();
-        let _ = app.update(Message::CommandAppendChar("M".into()));
+        let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("M".into())));
         assert_eq!(
             app.command_line.input, before,
             "a printable key belongs to the open list"
         );
-        let _ = app.update(Message::CommandEscape);
-        let _ = app.update(Message::CommandAppendChar("M".into()));
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
+        let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("M".into())));
         assert_eq!(
             app.command_line.input,
             format!("{before}M"),
@@ -1064,14 +1068,14 @@ fn a_parameter_value_written_through_the_control_surface_moves_the_reference() {
     );
     let record = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get("AUTOMATED")
         .unwrap();
     let definition = record.handle;
     let target = record.entity_handles[0];
     let parameter = distance::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         definition,
         distance::Kind::Linear,
         Vector3::ZERO,
@@ -1080,7 +1084,7 @@ fn a_parameter_value_written_through_the_control_surface_moves_the_reference() {
     )
     .unwrap();
     actions::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         definition,
         actions::Kind::Move,
         parameter,
@@ -1090,7 +1094,7 @@ fn a_parameter_value_written_through_the_control_surface_moves_the_reference() {
     .unwrap();
     let insert = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new("AUTOMATED", Vector3::ZERO)))
         .unwrap();
     app.tabs[i].scene.select_entity(insert, true);
@@ -1126,7 +1130,7 @@ fn a_parameter_value_written_through_the_control_surface_moves_the_reference() {
     // definition it came from is the one thing that must stay as it was.
     let EntityType::Insert(reference) = app.tabs[i]
         .scene
-        .document
+        .session.document
         .get_entity(insert)
         .unwrap()
         .clone()
@@ -1140,7 +1144,7 @@ fn a_parameter_value_written_through_the_control_surface_moves_the_reference() {
     let lines = |name: &str| -> Vec<(Vector3, Vector3)> {
         let record = app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get(name)
             .unwrap_or_else(|| panic!("no block named {name}"));
@@ -1148,7 +1152,7 @@ fn a_parameter_value_written_through_the_control_surface_moves_the_reference() {
             .entity_handles
             .iter()
             .filter_map(
-                |handle| match app.tabs[i].scene.document.get_entity(*handle) {
+                |handle| match app.tabs[i].scene.session.document.get_entity(*handle) {
                     Some(EntityType::Line(line)) => Some((line.start, line.end)),
                     _ => None,
                 },

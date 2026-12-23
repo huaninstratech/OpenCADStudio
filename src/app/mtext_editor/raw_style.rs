@@ -6,6 +6,7 @@ use super::raw_adapter::{EditError, Kind, SourceIndex};
 use super::raw_edit::editor_document;
 use super::raw_operations::apply_patches;
 use super::*;
+use document::entities::mtext_format::MTextScalar;
 use std::ops::Range;
 
 /// What the text style supplies when the source has no object default.
@@ -339,6 +340,13 @@ pub(in crate::app) enum ValueOrigin {
     Mixed,
 }
 
+/// A text height as the Height field shows it, in the drawing's units. The
+/// text is rounded to LUPREC; [`MTextEditorState::height_value`] has the
+/// height itself.
+fn height_text(height: f64) -> String {
+    crate::entities::common::format_length(height)
+}
+
 impl MTextEditorState {
     /// Fill the font and width fields and the style's defaults from the
     /// source and the current style.
@@ -363,6 +371,55 @@ impl MTextEditorState {
             }
         }
         self.font.clone()
+    }
+
+    /// What the Height field shows: the height of the selected characters
+    /// when they share one, else of the text typed at the caret (an inline
+    /// `\H` group it sits in sets it), else the object's height. A height
+    /// being typed for the whole text shows as typed, any other in the
+    /// drawing's units.
+    pub(in crate::app) fn height_field(&self) -> String {
+        if self.height_dirty {
+            return self.height.clone();
+        }
+        let base = self.height_value();
+        let size = |p: &SpanProperties| match p.height {
+            Some(MTextScalar::Factor(f)) => base * f,
+            Some(MTextScalar::Absolute(a)) => a,
+            None => base,
+        };
+        let range = self.selected_range();
+        let heights: Vec<f64> = if range.is_empty() {
+            // What a character typed here would be: the source decides.
+            let raw = self.content.text();
+            let typed = SourceIndex::new(&raw)
+                .replace(range.clone(), "x")
+                .ok()
+                .and_then(|edit| {
+                    let cells = doc_to_cells(&editor_document(&edit.raw));
+                    match cells.get(edit.caret.checked_sub(1)?) {
+                        Some(Cell::Char(_, p)) => Some(size(p)),
+                        _ => None,
+                    }
+                });
+            typed.into_iter().collect()
+        } else {
+            doc_to_cells(&self.doc)
+                .get(range)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|cell| match cell {
+                    Cell::Char(_, p) | Cell::Stack { props: p, .. } => Some(size(p)),
+                    Cell::Break(..) => None,
+                })
+                .collect()
+        };
+        match heights.split_first() {
+            Some((first, rest)) if rest.iter().all(|h| (h - first).abs() < 1e-9) => {
+                height_text(*first)
+            }
+            _ => height_text(base),
+        }
     }
 
     pub(in crate::app) fn value_origin(&self, field: &str) -> ValueOrigin {
@@ -404,7 +461,7 @@ impl MTextEditorState {
         let height = if !self.height_dirty && self.height_opened > 0. {
             Some(self.height_opened)
         } else {
-            self.height.trim().replace(',', ".").parse::<f64>().ok()
+            crate::ui::window::mtext_dialogs::typed::length(&self.height)
         };
         if height.is_none_or(|h| (h - style).abs() > 1e-9 * style.max(1.)) {
             return Some(ValueOrigin::Custom);
@@ -481,12 +538,7 @@ impl crate::app::OpenCADStudio {
         let Some(ed) = self.mtext_editor.as_mut() else {
             return;
         };
-        let number = value
-            .trim()
-            .replace(',', ".")
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.);
+        let number = crate::ui::window::mtext_dialogs::typed::factor(&value).filter(|v| *v > 0.);
         let raw = ed.content.text();
         let style = ed.object_style.width;
         ed.width = value;
@@ -581,7 +633,7 @@ impl crate::app::OpenCADStudio {
             return;
         };
         let raw = ed.content.text();
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let style = ObjectStyle::of(doc, &name);
         let result = if leading_controls(&raw, 'W').is_empty() {
             Ok(raw.clone())
@@ -663,7 +715,7 @@ mod tests {
         app.tabs
             .push(crate::app::tab_document::DocumentTab::new_drawing(1));
         app.active_tab = 1;
-        let doc = &mut app.tabs[1].scene.document;
+        let doc = &mut app.tabs[1].scene.session.document;
         let mut wide = document::tables::TextStyle::new("Wide");
         wide.handle = doc.allocate_handle();
         wide.width_factor = 2.;
@@ -861,7 +913,7 @@ mod tests {
     #[test]
     fn a_whole_text_colour_without_an_object_colour_is_a_leading_control() {
         let mut app = app(r"a{\C1;b}\Pc");
-        app.command_mtext_input = true;
+        app.command_line_ui.command_mtext_input = true;
         app.mtext_apply_color(document::types::Color::Index(3));
         assert_eq!(raw(&app), r"\C3;a{\C1;b}\Pc");
         assert_eq!(ed(&app).color_aci, 3);

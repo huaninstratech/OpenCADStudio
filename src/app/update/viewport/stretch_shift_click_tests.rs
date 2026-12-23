@@ -12,7 +12,7 @@ fn shift_click_takes_a_whole_object_out_of_stretch() {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
     let i = app.active_tab;
-    app.show_ucs_icon = false;
+    app.prefs.show_ucs_icon = false;
     let line = Line::from_points(Vector3::new(-10.0, 0.0, 0.0), Vector3::new(10.0, 0.0, 0.0));
     let handle = app.tabs[i].scene.add_entity(EntityType::Line(line));
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
@@ -26,12 +26,12 @@ fn shift_click_takes_a_whole_object_out_of_stretch() {
         vec![window],
         Vec::new(),
     )));
-    app.tabs[i].scene.selected.insert(handle);
-    app.shift_down = true;
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
+    app.keys.shift_down = true;
 
     let _ = app.on_viewport_left_press();
     assert!(
-        !app.tabs[i].scene.selected.contains(&handle),
+        !app.tabs[i].scene.session.selection_set.selected.contains(&handle),
         "the highlight is dropped"
     );
     // Enter has nothing left to stretch.

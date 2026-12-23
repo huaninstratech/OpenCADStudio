@@ -56,7 +56,7 @@ fn write_export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::fs::write(path, bytes).map_err(|e| e.to_string())
+        crate::io::write_file_atomic(path, bytes).map_err(|e| e.to_string())
     }
 }
 
@@ -66,13 +66,11 @@ pub(in crate::app) fn raster_page_rgba(
     width: u32,
     height: u32,
 ) -> Result<image::RgbaImage, String> {
-    let svg = crate::io::svg_export::build_svg(page, None)?;
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
-    let mut options = resvg::usvg::Options::default();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        options.fontdb = crate::scene::text::sysfont::fontdb_snapshot();
-    }
+    let svg = crate::output::svg_export::build_svg(page, None)?;
+    let options = resvg::usvg::Options {
+        fontdb: crate::scene::text::sysfont::fontdb_snapshot(),
+        ..Default::default()
+    };
     let tree = resvg::usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
     let mut pixmap =
         resvg::tiny_skia::Pixmap::new(width, height).ok_or("image size out of range")?;
@@ -112,11 +110,12 @@ pub(in crate::app) fn raster_page(
     Ok(bytes)
 }
 
-/// Run `work` on a worker thread and map its result into a `Message`.
+/// Run `work` on a worker thread, its parallel iterators on the background
+/// pool ([`crate::par::background`]), and map its result into a `Message`.
 ///
 /// `context` names the operation for error reporting. A worker panic never
 /// reaches the UI thread: it is caught on the worker and re-surfaced as
-/// [`Message::BackgroundTaskFailed`] so a crashing export or import reports
+/// [`Message::Background(BackgroundMsg::BackgroundTaskFailed)`] so a crashing export or import reports
 /// on the command line instead of killing the application.
 pub(in crate::app) fn background_task<T, F, M>(
     context: impl Into<String>,
@@ -128,26 +127,54 @@ where
     F: FnOnce() -> T + Send + 'static,
     M: FnOnce(T) -> Message + Send + 'static,
 {
+    background_task_with_progress(context, None, work, map)
+}
+
+/// [`background_task`] for work that reports how far it has got: `progress`
+/// is the percent done (0 to 100), written by `work` and shown in the
+/// status bar while this is the only job running.
+pub(in crate::app) fn background_task_with_progress<T, F, M>(
+    context: impl Into<String>,
+    progress: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
+    work: F,
+    map: M,
+) -> Task<Message>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    M: FnOnce(T) -> Message + Send + 'static,
+{
     #[cfg(not(target_arch = "wasm32"))]
     {
         let context = context.into();
+        // Listed in the status bar until the result is produced. The guard
+        // lives in the future below, so it is released on every arm and also
+        // if the task is dropped before it ends.
+        let job = crate::app::background_jobs::register(context.clone(), progress);
         let (tx, rx) = iced::futures::channel::oneshot::channel();
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            // Its parallel work runs apart from the UI thread's, which would
+            // otherwise wait for it (a frame stalled for seconds behind an
+            // open's sheet preparation).
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::par::background(work)
+            }));
             let _ = tx.send(result);
         });
         Task::perform(
             async move {
-                match rx.await {
+                let result = rx.await;
+                drop(job);
+                match result {
                     Ok(Ok(value)) => map(value),
-                    Ok(Err(payload)) => Message::BackgroundTaskFailed {
+                    Ok(Err(payload)) => Message::Background(BackgroundMsg::BackgroundTaskFailed {
                         context,
                         detail: panic_detail(payload),
-                    },
-                    Err(_) => Message::BackgroundTaskFailed {
+                    }),
+                    Err(_) => Message::Background(BackgroundMsg::BackgroundTaskFailed {
                         context,
                         detail: "worker stopped without reporting a result".to_string(),
-                    },
+                    }),
                 }
             },
             |message| message,
@@ -155,7 +182,7 @@ where
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = context;
+        let _ = (context, progress);
         Task::perform(async move { work() }, map)
     }
 }
@@ -173,7 +200,7 @@ pub(in crate::app) fn panic_detail(payload: Box<dyn std::any::Any + Send>) -> St
     }
 }
 
-use crate::io::pdf_export::{PdfPageInput, PlotContent};
+use crate::output::pdf_export::{PdfPageInput, PlotContent};
 
 mod settings;
 mod open;
@@ -187,6 +214,8 @@ pub(crate) use self::open::*;
 pub(crate) use self::save::*;
 pub(crate) use self::autosave::*;
 pub(crate) use self::plot::*;
+use crate::ui::messages::WebMsg;
+use crate::ui::messages::BackgroundMsg;
 
 #[cfg(test)]
 mod plot_owner_aci_tests;
@@ -208,7 +237,7 @@ impl OpenCADStudio {
                 bytes,
                 read_only,
             } => {
-                if self.opening.is_some() {
+                if self.file_jobs.opening.is_some() {
                     host_bridge::requeue_front(HostCommand::Open {
                         name,
                         bytes,
@@ -230,12 +259,12 @@ impl OpenCADStudio {
                 }
                 self.active_tab = 0;
                 host_bridge::clear_pending_saves();
-                self.read_only = read_only;
+                self.lifecycle.read_only = read_only;
                 self.active_modal = None;
-                self.update(Message::WebFileDropped(name, bytes, None))
+                self.update(Message::Web(WebMsg::FileDropped(name, bytes, None, !read_only)))
             }
             HostCommand::RequestSave { format } => {
-                if self.read_only {
+                if self.lifecycle.read_only {
                     host_bridge::emit_error("read_only", "Read-only session: saving is disabled.");
                     return Task::none();
                 }
@@ -258,17 +287,17 @@ impl OpenCADStudio {
                 };
                 let is_dxf = fmt.eq_ignore_ascii_case("dxf");
                 let ext = if is_dxf { "dxf" } else { "dwg" };
-                self.save_plain_reuse_fs_handle = false;
-                self.save_dialog_format =
-                    crate::io::format_for_version(tab.scene.document.version, is_dxf);
+                self.save_dialog.save_plain_reuse_fs_handle = false;
+                self.save_dialog.save_dialog_format =
+                    crate::io::format_for_version(tab.scene.session.document.version, is_dxf);
                 let stem = tab
                     .current_path
                     .as_ref()
                     .and_then(|p| p.file_stem())
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| tab.tab_display_name());
-                self.save_dialog_filename = format!("{stem}.{ext}");
-                self.aec_drop_acknowledged = false;
+                self.save_dialog.save_dialog_filename = format!("{stem}.{ext}");
+                self.save_warnings.aec_drop_acknowledged = false;
                 self.on_save_dialog_confirm()
             }
             HostCommand::SaveAck {
@@ -288,9 +317,9 @@ impl OpenCADStudio {
                             if let Some(ref label) = saved_label {
                                 tab.current_path = Some(std::path::PathBuf::from(label));
                             }
-                            if tab.scene.geometry_epoch == p.geometry_epoch
+                            if tab.scene.epochs.geometry_epoch == p.geometry_epoch
                                 && tab.edit_revision == p.edit_revision
-                                && tab.scene.camera_generation == p.camera_generation
+                                && tab.scene.epochs.camera_generation == p.camera_generation
                             {
                                 tab.dirty = false;
                                 tab.scene.note_tables_saved();
@@ -331,6 +360,15 @@ mod plot_link_tests;
 #[cfg(test)]
 mod plot_device_persistence_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod plot_transparency_persistence_tests;
+
+#[cfg(test)]
+mod plot_missing_style_tests;
+
+#[cfg(test)]
+mod plot_print_all_setup_tests;
+
 #[cfg(test)]
 mod background_task_tests;
 
@@ -353,7 +391,7 @@ impl OpenCADStudio {
         let names = unresolved.join(", ");
         self.command_line.push_warning(
             crate::tf!(
-                "XREF  Unresolved external references: {names} — drop the referenced DWG/DXF files on the page to register them, then reopen this drawing or run XRELOAD."
+                "XREF  Unresolved external references: {names} — drop the referenced DWG/DXF/IFC files on the page to register them, then reopen this drawing or run XRELOAD."
             )
             .as_ref(),
         );
@@ -427,3 +465,6 @@ fn session_running(id: &str) -> bool {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod opened_layout_view_tests;

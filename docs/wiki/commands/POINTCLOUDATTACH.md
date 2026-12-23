@@ -11,8 +11,8 @@ web: Point cloud files cannot be attached in the web app.
 3. Click **Attach**.
 4. For each placement value left on **On screen**, answer the command-line prompt:
    - `Specify insertion point <0,0>:` pick or type a point. Enter uses the origin of the current UCS.
-   - `Specify scale factor <1>:` type a positive number. Enter uses 1.
-   - `Specify rotation angle <0>:` type an angle, or pick a second point to give the angle from the insertion point. Enter uses 0.
+   - `Specify scale factor <1>:` type a positive factor. Arithmetic works (`=1/2`); a unit name does not. Enter uses 1.
+   - `Specify rotation angle <0>:` type an angle in the drawing's angle unit, or name a unit (`100g`). You can also pick a second point to give the angle from the insertion point. Enter uses 0.
 
 The command line reports `1 point cloud attached`.
 
@@ -35,6 +35,7 @@ The command line reports `1 point cloud attached`.
 `POINTCLOUDATTACH` followed by a file name, or with [`FILEDIA`](FILEDIA-System-Variable) set to 0, also uses these prompts.
 
 ## Notes
+- In the dialog, the insertion point takes lengths with unit names and arithmetic, the scale a factor, and the rotation an angle. A box whose text does not read has a red edge; rest the pointer on it to see why.
 - The command-line form stores the path relative to the drawing. If the drawing has not been saved yet, the full path is stored and made relative on the first save.
 - From the command line, the cloud is locked when the `POINTCLOUDLOCK` variable is 1.
 - If the file cannot be read, the command line reports `All scans are not found or invalid.` and nothing is attached.

@@ -54,7 +54,7 @@ impl OpenCADStudio {
         if tab.active_block_edit_session().is_none() {
             return Some("BACTIONBAR requires an active Block Editor session.");
         }
-        if !self.block_editor_preferences.action_bars {
+        if !self.prefs.block_editor.action_bars {
             return Some("Set BACTIONBARMODE to 1 to display action bars.");
         }
         None
@@ -62,16 +62,16 @@ impl OpenCADStudio {
 
     pub(super) fn action_bar_layout(&self, bounds: Rectangle) -> Vec<(Group, Point, Vector, f32)> {
         let tab = &self.tabs[self.active_tab];
-        if !self.block_editor_preferences.action_bars {
+        if !self.prefs.block_editor.action_bars {
             return vec![];
         }
         let Some(session) = tab.active_block_edit_session() else {
             return vec![];
         };
-        let camera = tab.scene.camera.borrow();
+        let camera = tab.scene.view_state.camera.borrow();
         let width = 360.0_f32.min(bounds.width.max(1.0));
         let mut placed: Vec<Rectangle> = vec![];
-        bars::groups(&tab.scene.document, session.br_handle)
+        bars::groups(&tab.scene.session.document, session.br_handle)
             .into_iter()
             .filter_map(|group| {
                 if tab.action_bars.hidden.contains(&group.parameter) {
@@ -120,13 +120,13 @@ impl OpenCADStudio {
     ) -> Task<Message> {
         let i = self.active_tab;
         let tab = &self.tabs[i];
-        if !self.block_editor_preferences.action_bars || tab.active_cmd.is_some() {
+        if !self.prefs.block_editor.action_bars || tab.active_cmd.is_some() {
             return Task::none();
         }
         let Some(session) = tab.active_block_edit_session() else {
             return Task::none();
         };
-        let entry = bars::groups(&tab.scene.document, session.br_handle)
+        let entry = bars::groups(&tab.scene.session.document, session.br_handle)
             .into_iter()
             .filter(|group| !tab.action_bars.hidden.contains(&group.parameter))
             .flat_map(|group| group.entries)
@@ -135,7 +135,7 @@ impl OpenCADStudio {
             return Task::none();
         };
         self.tabs[i].selected_authoring = Some(handle);
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         self.refresh_properties();
         if !edit {
             return Task::none();
@@ -145,7 +145,7 @@ impl OpenCADStudio {
             EntryKind::Orphan(_) => self.start_block_action_association(),
             EntryKind::Lookup => {
                 let task = self.open_lookup_table("");
-                if let Some(state) = self.block_lookup.as_mut() {
+                if let Some(state) = self.block_dialogs.block_lookup.as_mut() {
                     if let Some(index) = state
                         .drafts
                         .iter()
@@ -162,7 +162,7 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn move_action_bar(&mut self, handle: Handle, offset: Vector) {
         let tab = &mut self.tabs[self.active_tab];
-        if !self.block_editor_preferences.action_bars
+        if !self.prefs.block_editor.action_bars
             || tab.active_cmd.is_some()
             || !offset.x.is_finite()
             || !offset.y.is_finite()
@@ -170,7 +170,7 @@ impl OpenCADStudio {
             return;
         }
         if tab.active_block_edit_session().is_some_and(|session| {
-            bars::groups(&tab.scene.document, session.br_handle)
+            bars::groups(&tab.scene.session.document, session.br_handle)
                 .iter()
                 .any(|group| group.parameter == handle)
         }) {
@@ -191,11 +191,11 @@ impl OpenCADStudio {
                 .active_block_edit_session()
                 .map(|session| session.br_handle)
                 != Some(definition)
-            || !self.block_editor_preferences.action_bars
+            || !self.prefs.block_editor.action_bars
         {
             return Task::none();
         }
-        let groups = bars::groups(&tab.scene.document, definition);
+        let groups = bars::groups(&tab.scene.session.document, definition);
         if parameters
             .iter()
             .any(|handle| !groups.iter().any(|group| group.parameter == *handle))
@@ -228,7 +228,7 @@ impl OpenCADStudio {
         let i = self.active_tab;
         let tab = &self.tabs[i];
         let definition = tab.active_block_edit_session().unwrap().br_handle;
-        let groups = bars::groups(&tab.scene.document, definition);
+        let groups = bars::groups(&tab.scene.session.document, definition);
         let selected = tab.selected_authoring.and_then(|selected| {
             groups
                 .iter()

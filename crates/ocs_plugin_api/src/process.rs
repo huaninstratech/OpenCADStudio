@@ -22,9 +22,9 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use interprocess::local_socket::traits::Listener;
@@ -35,7 +35,7 @@ use crate::host::{
 };
 use crate::ipc::protocol::{
     Document, EntityType, Handle, HostRequest, HostResponse, HostToPlugin, InteractiveEvent,
-    PLUGIN_TOKEN_ENV, PluginToHost, RunnerHandshake,
+    PluginToHost, RunnerHandshake, PLUGIN_TOKEN_ENV,
 };
 use crate::ipc::server::handle_plugin_request;
 use crate::ipc::transport::{recv, send};
@@ -45,9 +45,16 @@ use crate::ribbon::owned::{OwnedPluginManifest, OwnedRibbonGroup as OwnedRibbonG
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 
+mod entity_hooks;
 mod manager;
+mod region;
 mod v4;
-pub use manager::{AttachOutcome, DispatchResult, NotificationHandler, PluginManager};
+pub use entity_hooks::XdataProperties;
+pub use region::RegionDecoderSpec;
+pub use manager::{
+    AttachOutcome, DispatchResult, NotificationHandler, PluginManager, RecordSchemaLookup,
+    RecordSchemaRef,
+};
 
 /// An owned Windows kernel HANDLE that stays usable from any thread. The host
 /// hands runner spawn handles (the kill-on-close Job Object) between threads
@@ -109,9 +116,9 @@ fn create_kill_on_close_job(child: &Child) -> windows_sys::Win32::Foundation::HA
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     // SAFETY: all calls use plain OS handles and zeroed-parameter patterns
@@ -260,6 +267,142 @@ impl HostApi for NullHost {
     }
 }
 
+/// The host surface of one step of an interactive command or one action of
+/// its open dialog. The step may read the real drawing and change its symbol
+/// tables (a dialog button that adds, renames or copies a layout); everything
+/// else answers like [`NullHost`]: commands, selection and undo groups wait for
+/// the command's end, entities reach the drawing in the step's result, and
+/// command-line messages are held so they keep their order.
+pub(crate) struct StepHost<'h> {
+    host: &'h mut dyn HostApi,
+    null: NullHost,
+}
+
+impl HostApi for StepHost<'_> {
+    fn tab_index(&self) -> usize {
+        self.host.tab_index()
+    }
+    fn tab_id(&self) -> u64 {
+        self.host.tab_id()
+    }
+    fn document(&self) -> &Document {
+        self.host.document()
+    }
+    fn document_mut(&mut self) -> &mut Document {
+        self.null.document_mut()
+    }
+    fn document_reader(&self) -> Box<dyn crate::host::DocumentReader + '_> {
+        self.host.document_reader()
+    }
+    fn document_view(&mut self) -> Option<crate::shm::DocumentViewInfo> {
+        self.host.document_view()
+    }
+    fn document_view_v4(&mut self, tab_id: u64) -> Option<crate::shm::DocumentViewInfo> {
+        self.host.document_view_v4(tab_id)
+    }
+    fn close_document_view_v4(&mut self, tab_id: u64) {
+        self.host.close_document_view_v4(tab_id)
+    }
+    fn document_path(&self, tab_id: u64) -> Option<std::path::PathBuf> {
+        self.host.document_path(tab_id)
+    }
+    fn system_variable(&self, name: &str) -> Option<crate::host::HostSettingValue> {
+        self.host.system_variable(name)
+    }
+    fn query_entities(&mut self, query: &str) -> Result<crate::host::EntityPage, String> {
+        self.host.query_entities(query)
+    }
+    fn entities_batch(&self, handles: &[Handle]) -> Result<Vec<Option<EntityType>>, String> {
+        self.host.entities_batch(handles)
+    }
+    fn read_record(
+        &self,
+        handle: Handle,
+        app_name: &str,
+    ) -> Option<&crate::ipc::protocol::ExtendedDataRecord> {
+        self.host.read_record(handle, app_name)
+    }
+    fn read_xrecord(
+        &self,
+        dictionary_path: &[&str],
+        name: &str,
+    ) -> Result<Vec<crate::host::XRecordEntry>, String> {
+        self.host.read_xrecord(dictionary_path, name)
+    }
+    fn read_xrecords(
+        &self,
+        reads: &[crate::host::XRecordRead],
+    ) -> Result<Vec<Result<Vec<crate::host::XRecordEntry>, String>>, String> {
+        self.host.read_xrecords(reads)
+    }
+    fn list_xrecords(&self, dictionary_path: &[&str]) -> Result<Vec<String>, String> {
+        self.host.list_xrecords(dictionary_path)
+    }
+    fn list_xrecords_with_entries(
+        &self,
+        dictionary_path: &[&str],
+    ) -> Result<Vec<(String, Vec<crate::host::XRecordEntry>)>, String> {
+        self.host.list_xrecords_with_entries(dictionary_path)
+    }
+    fn xrefs(&mut self) -> Result<Vec<crate::host::XrefInfo>, String> {
+        self.host.xrefs()
+    }
+    fn plot_media_names(&mut self, device: &str) -> Result<Vec<String>, String> {
+        self.host.plot_media_names(device)
+    }
+    fn table_operation(&mut self, operation: crate::host::TableOperation) -> Result<Handle, String> {
+        self.host.table_operation(operation)
+    }
+    fn add_layer(&mut self, config: crate::host::LayerConfig) -> Option<Handle> {
+        self.host.add_layer(config)
+    }
+    fn modify_layer(&mut self, config: crate::host::LayerConfig) -> bool {
+        self.host.modify_layer(config)
+    }
+    fn add_entity(&mut self, entity: EntityType) -> Handle {
+        self.null.add_entity(entity)
+    }
+    fn bump_geometry(&mut self) {}
+    fn write_record(
+        &mut self,
+        handle: Handle,
+        record: crate::ipc::protocol::ExtendedDataRecord,
+    ) -> bool {
+        self.null.write_record(handle, record)
+    }
+    fn remove_record(&mut self, handle: Handle, app_name: &str) -> bool {
+        self.null.remove_record(handle, app_name)
+    }
+    fn push_undo(&mut self, _label: &str) {}
+    fn set_dirty(&mut self) {}
+    fn push_info(&mut self, msg: &str) {
+        self.null.push_info(msg)
+    }
+    fn push_output(&mut self, msg: &str) {
+        self.null.push_output(msg)
+    }
+    fn push_error(&mut self, msg: &str) {
+        self.null.push_error(msg)
+    }
+    fn start_interactive(&mut self, _command: Box<dyn crate::host::InteractiveCommand>) {}
+    fn plugin_state_any(&self, _plugin_id: &str) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
+    fn plugin_state_any_mut(
+        &mut self,
+        _plugin_id: &str,
+    ) -> Option<&mut (dyn std::any::Any + Send + Sync)> {
+        None
+    }
+    fn ensure_plugin_state_any(
+        &mut self,
+        _plugin_id: &'static str,
+        _init: &mut dyn FnMut() -> Box<dyn std::any::Any + Send + Sync>,
+    ) -> Option<&mut (dyn std::any::Any + Send + Sync)> {
+        None
+    }
+}
+
 struct NullReader;
 impl crate::host::DocumentReader for NullReader {
     fn entity_count(&self) -> usize {
@@ -372,8 +515,16 @@ fn base_max_floor(base: Duration, kind: &'static str) -> Duration {
         return base.max(Duration::from_secs(secs));
     }
     let floor = match kind {
-        "GetManifest" | "GetRibbon" => Duration::from_secs(5),
-        "Dispatch" | "CustomGripSettle" => Duration::from_secs(10),
+        "GetManifest"
+        | "GetRibbon"
+        | "GetRibbonTabs"
+        | "GetRibbonTitle"
+        | "GetDeclarations"
+        | "RegionInfo" => Duration::from_secs(5),
+        // A region decode runs on a worker or plot thread, never in the UI
+        // loop; a large source region read at full resolution takes seconds.
+        "DecodeRegion" => Duration::from_secs(60),
+        "Dispatch" | "CustomGripSettle" | "DoubleClick" | "ContextMenu" => Duration::from_secs(10),
         "InteractiveEvent" | "GetPrompt" | "NeedsEntityPick" | "CustomGripBegin"
         | "CustomGripCancel" => Duration::from_secs(2),
         "CursorMove" | "CustomGripMove" => Duration::from_millis(500),
@@ -404,6 +555,7 @@ fn ui_blocking_cap(kind: &'static str) -> Option<Duration> {
         "InteractiveEvent"
         | "GetPrompt"
         | "GetInputKind"
+        | "GetDraftingBase"
         | "NeedsEntityPick"
         | "IsSelectionGathering"
         | "AcceptsDragSelection"
@@ -423,6 +575,9 @@ pub(crate) fn request_kind(req: &HostRequest) -> &'static str {
     match req {
         HostRequest::GetManifest => "GetManifest",
         HostRequest::GetRibbon => "GetRibbon",
+        HostRequest::GetRibbonTabs => "GetRibbonTabs",
+        HostRequest::GetDeclarations => "GetDeclarations",
+        HostRequest::GetRibbonTitle => "GetRibbonTitle",
         HostRequest::Dispatch { .. } => "Dispatch",
         HostRequest::InteractiveEvent { .. } => "InteractiveEvent",
         HostRequest::GetPrompt { .. } => "GetPrompt",
@@ -445,9 +600,18 @@ pub(crate) fn request_kind(req: &HostRequest) -> &'static str {
         HostRequest::ListTools => "ListTools",
         HostRequest::CallTool { .. } => "CallTool",
         HostRequest::GetInputKind { .. } => "GetInputKind",
+        HostRequest::DoubleClick { .. } => "DoubleClick",
+        HostRequest::ContextMenu { .. } => "ContextMenu",
+        HostRequest::RegionInfo { .. } => "RegionInfo",
+        HostRequest::DecodeRegion { .. } => "DecodeRegion",
+        HostRequest::GetDraftingBase { .. } => "GetDraftingBase",
         HostRequest::Shutdown => "Shutdown",
     }
 }
+
+/// Called from a connection's reader thread while a dispatch runs without
+/// the host waiting for it ([`PluginProcess::begin_dispatch`]).
+pub use crate::ipc::v4::server::DispatchWaker;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
@@ -481,10 +645,153 @@ pub struct PluginProcess {
     id: String,
     manifest: OwnedPluginManifest,
     ribbon: Vec<OwnedRibbonGroupAlias>,
+    /// Extra ribbon tabs (API v31); empty for older plugins.
+    ribbon_tabs: Vec<crate::ribbon::owned::OwnedRibbonTab>,
+    /// The plugin's declarations as JSON text (API v47); `None` for a plugin
+    /// without declarations or compiled before v47.
+    declarations: Option<String>,
+    /// The plugin's declarations parsed once at spawn (API v47); `None` when
+    /// there is no text or the text is not valid JSON. The record-write gate
+    /// reads this value and refuses what it cannot read.
+    declarations_json: Option<serde_json::Value>,
+    /// The plugin's declared commands, parsed and validated once at spawn
+    /// (API v47, S07) from the declarations' `commands` key. A command that
+    /// failed validation was dropped with an error line for the plugin; the
+    /// registry read `ops.commands@1` and the bridge list and run these.
+    commands: Vec<crate::ops::DeclaredCommand>,
+    /// Unique identity of this spawned process (API v47): the record-write
+    /// gate's compiled-validator cache keys on it. Never reused, so a
+    /// reloaded plugin is never served its predecessor's validator.
+    serial: u64,
+    /// The main tab's title from the ribbon module (API v34); `None` for
+    /// older plugins, whose tab carries the manifest's name.
+    ribbon_title: Option<String>,
     io_lines: Mutex<Option<mpsc::Receiver<PluginIoLine>>>,
     /// Command-line messages the plugin sent during calls that had no host
     /// surface, in order. `replay_held_messages` shows them.
     held_messages: Mutex<Vec<HeldMessage>>,
+    /// Temp shadow copy of the cdylib so the OS does not lock the original
+    /// binary while the runner is alive (enables live rebuild + reload on Windows).
+    shadow_copy: Option<PathBuf>,
+}
+
+static SHADOW_COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Source of the per-spawn process identity ([`PluginProcess::serial`]).
+static PROCESS_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_process_serial() -> u64 {
+    PROCESS_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Copy `cdylib_path` into a process-unique temp file so the runner loads the
+/// shadow copy and leaves the original binary unlocked for live rebuilds.
+///
+/// A plugin in a folder the user cannot write (an install under Program
+/// Files) cannot be rebuilt in place, so it loads from there: one antivirus
+/// exception for the install folder then covers it, where a per-process
+/// copy in the temp folder is a new file on every start (#4881).
+fn shadow_copy_cdylib(cdylib_path: &Path) -> Option<PathBuf> {
+    if !cdylib_path.parent().is_some_and(folder_is_writable) {
+        return None;
+    }
+    let dir = std::env::temp_dir().join("ocs-plugin-shadow");
+    std::fs::create_dir_all(&dir).ok()?;
+    remove_stale_shadow_copies(&dir);
+    let file_name = cdylib_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "plugin.bin".to_string());
+    let seq = SHADOW_COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dest = dir.join(format!("{}-{seq}-{file_name}", std::process::id()));
+    std::fs::copy(cdylib_path, &dest).ok()?;
+    // Windows and macOS give the copy the age of the original.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&dest)
+        .and_then(|copy| copy.set_modified(std::time::SystemTime::now()));
+    Some(dest)
+}
+
+/// Removes the copies a host that was killed or crashed left in `dir`: one
+/// that ends normally removes its own. A running instance keeps what it has
+/// loaded, since Windows refuses to remove a loaded library and the other
+/// systems keep a removed one until it is unloaded; the age leaves the copies
+/// alone that another instance is still about to load.
+fn remove_stale_shadow_copies(dir: &Path) {
+    const STALE: Duration = Duration::from_secs(60 * 60);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether a file can be made in `dir`: a probe file created and removed.
+fn folder_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".ocs-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+static HOST_LANGUAGE: Mutex<String> = Mutex::new(String::new());
+
+// One desktop host drains all the plugin queues. Reader threads and output
+// pumps set this after enqueueing; a burst needs only one host update.
+static BACKGROUND_WORK: AtomicBool = AtomicBool::new(false);
+
+/// Counts every [`note_background_work`], so a waiter can sleep until the
+/// next frame from any runner instead of polling on a timer.
+static WORK_ARRIVALS: (std::sync::Mutex<u64>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+pub(crate) fn note_background_work() {
+    BACKGROUND_WORK.store(true, Ordering::Release);
+    let (count, arrived) = &WORK_ARRIVALS;
+    *count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    arrived.notify_all();
+}
+
+/// How many times runner work has arrived so far: pass it to
+/// [`wait_background_work`].
+pub fn background_work_count() -> u64 {
+    *WORK_ARRIVALS.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Block (off the UI thread) until runner work arrives after `seen` (a
+/// [`background_work_count`]) or `timeout` passes.
+pub fn wait_background_work(seen: u64, timeout: std::time::Duration) {
+    let (count, arrived) = &WORK_ARRIVALS;
+    let guard = count.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = arrived.wait_timeout_while(guard, timeout, |count| *count == seen);
+}
+
+/// Take the signal that a runner has queued work or disconnected. The desktop
+/// timer calls this before scheduling the drain, so work arriving during that
+/// drain leaves a fresh signal for the next tick.
+pub fn take_background_work() -> bool {
+    BACKGROUND_WORK.swap(false, Ordering::AcqRel)
+}
+
+/// The UI language plugin runners started from now on are told
+/// ([`crate::host_language`]).
+pub fn set_host_language(tag: &str) {
+    *HOST_LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()) = tag.to_string();
 }
 
 impl PluginProcess {
@@ -498,6 +805,8 @@ impl PluginProcess {
         host: &mut dyn HostApi,
         notification_handler: NotificationHandler,
         expected_plugin_id: Option<&str>,
+        known_kind: &dyn Fn(&str) -> bool,
+        field_catalog: &dyn Fn(&str, &str) -> crate::recipe::RecipeFieldFact,
     ) -> Result<Self, PluginError> {
         let socket_name = generate_socket_name();
         let socket_name_ref: interprocess::local_socket::Name = socket_name
@@ -516,11 +825,22 @@ impl PluginProcess {
         // Create the listener before spawning so the runner can connect immediately.
         let listener = ListenerOptions::new().name(socket_name_ref).create_sync()?;
 
+        let shadow_copy = shadow_copy_cdylib(cdylib_path);
+        let load_path = shadow_copy.as_deref().unwrap_or(cdylib_path);
         let mut command = Command::new(&runner_path);
+        let language = HOST_LANGUAGE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         command
+            .env(crate::HOST_LANGUAGE_ENV, language)
+            // Preserve the original installed cdylib path even when the runner
+            // loads a temp shadow copy so plugins can find sibling binaries and
+            // assets (e.g. OCIDE, locales/, tutorials/).
+            .env("OCS_PLUGIN_CDYLIB_PATH", cdylib_path)
             .arg("--ocs-plugin-runner")
             .arg(&socket_name)
-            .arg(cdylib_path)
+            .arg(load_path)
             .env(PLUGIN_TOKEN_ENV, &token)
             .env(
                 crate::version_info::WIRE_SCHEMA_ENV,
@@ -647,6 +967,11 @@ impl PluginProcess {
         let no_op = &mut |_| {};
         let manifest;
         let ribbon;
+        let mut ribbon_tabs = Vec::new();
+        let mut declarations = None;
+        let mut declarations_json = None;
+        let mut commands = Vec::new();
+        let mut ribbon_title = None;
         let v4: Option<V4Connection>;
         if is_v4 {
             // V4 path: split the stream into reader/writer halves and start
@@ -693,6 +1018,62 @@ impl PluginProcess {
                 HostResponse::Ribbon(r) => r,
                 other => return Err(PluginError::UnexpectedResponse(Box::new(other))),
             };
+            // A runner older than v31 cannot decode the request.
+            if manifest.api_version >= 31 {
+                ribbon_tabs = match v4_conn.call(host, HostRequest::GetRibbonTabs, no_op)? {
+                    HostResponse::RibbonTabs(tabs) => tabs,
+                    other => return Err(PluginError::UnexpectedResponse(Box::new(other))),
+                };
+            }
+            // A runner older than v47 cannot decode the request.
+            declarations = if manifest.api_version >= 47 {
+                match v4_conn.call(host, HostRequest::GetDeclarations, no_op)? {
+                    HostResponse::Declarations(text) => text,
+                    other => return Err(PluginError::UnexpectedResponse(Box::new(other))),
+                }
+            } else {
+                None
+            };
+            // The declarations are parsed once, here at spawn; the record
+            // gate reads the parsed value. Text that does not parse stays
+            // unread (`None`), which the gate refuses.
+            declarations_json =
+                declarations.as_deref().and_then(|text| serde_json::from_str(text).ok());
+            // The declared commands are parsed and validated once at spawn
+            // too (API v47, S07): a command that fails validation is dropped
+            // with one error line for the plugin — the channel the
+            // record-write gate reports its problems through — and never
+            // stops the other commands or the plugin. `known_kind` is the
+            // host's kind registry: an `applies_to` naming an unserved kind
+            // drops its command the same way, and the field catalog the
+            // caller names checks every path a recipe step names (S04).
+            let (parsed_commands, command_problems) = declarations_json
+                .as_ref()
+                .map(|json| {
+                    crate::ops::parse_declared_commands(
+                        json,
+                        &crate::ops::DeclaredCommandGate::host(
+                            manifest.api_version,
+                            known_kind,
+                            field_catalog,
+                        ),
+                    )
+                })
+                .unwrap_or_else(|| (Vec::new(), Vec::new()));
+            for problem in &command_problems {
+                host.push_error(&format!(
+                    "[plugin] {}: declared command dropped: {problem}",
+                    manifest.id
+                ));
+            }
+            commands = parsed_commands;
+            // A runner older than v34 cannot decode the request.
+            if manifest.api_version >= 34 {
+                ribbon_title = match v4_conn.call(host, HostRequest::GetRibbonTitle, no_op)? {
+                    HostResponse::Text(title) => Some(title).filter(|t| !t.trim().is_empty()),
+                    other => return Err(PluginError::UnexpectedResponse(Box::new(other))),
+                };
+            }
             v4 = Some(v4_conn);
         } else {
             // The runner first answers GetManifest and GetRibbon so the host can
@@ -745,8 +1126,15 @@ impl PluginProcess {
             id,
             manifest,
             ribbon,
+            ribbon_tabs,
+            declarations,
+            declarations_json,
+            commands,
+            serial: next_process_serial(),
+            ribbon_title,
             io_lines: Mutex::new(Some(io_rx)),
             held_messages: Mutex::new(Vec::new()),
+            shadow_copy,
         })
     }
 
@@ -760,6 +1148,36 @@ impl PluginProcess {
 
     pub fn ribbon(&self) -> &[OwnedRibbonGroupAlias] {
         &self.ribbon
+    }
+
+    /// The plugin's extra ribbon tabs (API v31).
+    pub fn ribbon_tabs(&self) -> &[crate::ribbon::owned::OwnedRibbonTab] {
+        &self.ribbon_tabs
+    }
+
+    /// The plugin's declarations as JSON text (API v47): `None` for a
+    /// plugin without declarations or compiled before v47.
+    pub fn declarations(&self) -> Option<&str> {
+        self.declarations.as_deref()
+    }
+
+    /// The plugin's declarations parsed once at spawn (API v47): `None` when
+    /// there is no text or the text is not valid JSON. The record-write gate
+    /// reads this value; what it cannot read, it refuses.
+    pub fn declarations_json(&self) -> Option<&serde_json::Value> {
+        self.declarations_json.as_ref()
+    }
+
+    /// The plugin's declared commands, parsed and validated once at spawn
+    /// (API v47, S07): empty for a plugin without commands.
+    pub fn commands(&self) -> &[crate::ops::DeclaredCommand] {
+        &self.commands
+    }
+
+    /// The title of the plugin's main ribbon tab: its ribbon module's title
+    /// for plugins declaring v34, the manifest's name otherwise.
+    pub fn tab_title(&self) -> &str {
+        self.ribbon_title.as_deref().unwrap_or(&self.manifest.name)
     }
 
     /// Drain any stdout/stderr lines that have accumulated from the plugin
@@ -779,6 +1197,9 @@ impl PluginProcess {
                 Ok(line) => out.push(line),
                 Err(_) => break,
             }
+        }
+        if out.len() == MAX_IO_LINES_PER_DRAIN {
+            note_background_work();
         }
         out
     }
@@ -956,8 +1377,67 @@ impl PluginProcess {
             held.append(&mut host.messages);
             let excess = held.len().saturating_sub(HELD_MESSAGE_LIMIT);
             held.drain(..excess);
+            note_background_work();
         }
         result
+    }
+
+    /// Make a V4 call for one step of an interactive command, or one action
+    /// of its dialog, with `host`'s tab behind it: see [`StepHost`]. Messages
+    /// are held like [`Self::call_unhosted`]'s.
+    fn call_stepped(
+        &self,
+        v4: &V4Connection,
+        host: &mut dyn HostApi,
+        req: HostRequest,
+    ) -> Result<HostResponse, PluginError> {
+        let mut step_host = StepHost {
+            host,
+            null: NullHost::default(),
+        };
+        let result = v4.call_step(&mut step_host, req);
+        if !step_host.null.messages.is_empty() {
+            let mut held = self.held_messages.lock().unwrap_or_else(|e| e.into_inner());
+            held.append(&mut step_host.null.messages);
+            let excess = held.len().saturating_sub(HELD_MESSAGE_LIMIT);
+            held.drain(..excess);
+            note_background_work();
+        }
+        result
+    }
+
+    /// [`Self::interactive_event`] with `host`'s tab behind the step: the
+    /// command may read the drawing and change its symbol tables meanwhile.
+    pub fn interactive_event_hosted(
+        &self,
+        host: &mut dyn HostApi,
+        command_id: u64,
+        event: InteractiveEvent,
+    ) -> Result<CommandStep, PluginError> {
+        let Some(v4) = &self.v4 else {
+            return self.interactive_event(command_id, event);
+        };
+        match self.call_stepped(v4, host, HostRequest::InteractiveEvent { command_id, event })? {
+            HostResponse::CommandStep(s) => Ok(*s),
+            other => Err(PluginError::UnexpectedResponse(Box::new(other))),
+        }
+    }
+
+    /// [`Self::dialog_action`] with `host`'s tab behind the action: a dialog
+    /// button may read the drawing and change its symbol tables.
+    pub fn dialog_action_hosted(
+        &self,
+        host: &mut dyn HostApi,
+        command_id: u64,
+        event: crate::dialog::DialogEvent,
+    ) -> Result<crate::dialog::DialogActionResponse, PluginError> {
+        let Some(v4) = &self.v4 else {
+            return self.dialog_action(command_id, event);
+        };
+        match self.call_stepped(v4, host, HostRequest::DialogAction { command_id, event })? {
+            HostResponse::DialogAction(answer) => Ok(answer),
+            other => Err(PluginError::UnexpectedResponse(Box::new(other))),
+        }
     }
 
     /// Show the command-line messages held from calls that had no host
@@ -1063,6 +1543,26 @@ impl PluginProcess {
                     other => Err(Box::new(other)),
                 },
             )
+        }
+    }
+
+    /// Ask the plugin process for the point an interactive command's ortho and
+    /// polar tracking measure from (API v71). `None` for an older plugin.
+    pub fn get_drafting_base(&self, command_id: u64) -> Result<Option<[f64; 3]>, PluginError> {
+        if self.manifest.api_version < 71 {
+            return Ok(None);
+        }
+        let request = HostRequest::GetDraftingBase { command_id };
+        if let Some(v4) = &self.v4 {
+            match self.call_unhosted(v4, request, &mut |_| {})? {
+                HostResponse::DraftingBase(base) => Ok(base),
+                other => Err(PluginError::UnexpectedResponse(Box::new(other))),
+            }
+        } else {
+            self.call_simple(request, "GetDraftingBase", "get_drafting_base", |resp| match resp {
+                HostResponse::DraftingBase(base) => Ok(base),
+                other => Err(Box::new(other)),
+            })
         }
     }
 
@@ -1326,6 +1826,49 @@ impl PluginProcess {
         self.v4.is_some()
     }
 
+    /// Dispatch `cmd` without waiting for the answer (#3650): `waker` is
+    /// called from the connection's reader thread whenever the plugin sends
+    /// something, and [`Self::poll_dispatch`] serves it. `Ok(None)`: this
+    /// process cannot (no V4 connection); dispatch it the waiting way.
+    #[allow(clippy::result_large_err)]
+    pub fn begin_dispatch(
+        &self,
+        cmd: &str,
+        waker: DispatchWaker,
+    ) -> Result<Option<u64>, PluginError> {
+        vlog!("[plugin] dispatching {cmd} without waiting");
+        match &self.v4 {
+            Some(v4) => v4.begin_dispatch(cmd, waker).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Serve the dispatch started with [`Self::begin_dispatch`]: nested
+    /// requests are answered with `host`; `Ok(Some(handled))` once the plugin
+    /// answered, `Ok(None)` while it still runs.
+    #[allow(clippy::result_large_err)]
+    pub fn poll_dispatch(
+        &self,
+        host: &mut dyn HostApi,
+        on_start_interactive: &mut dyn FnMut(u64),
+    ) -> Result<Option<bool>, PluginError> {
+        let Some(v4) = &self.v4 else {
+            return Err(PluginError::Runner(
+                "no command of this plugin is running".into(),
+            ));
+        };
+        match v4.poll_dispatch(host, on_start_interactive)? {
+            None => Ok(None),
+            Some(HostResponse::Bool(handled)) => Ok(Some(handled)),
+            Some(other) => Err(PluginError::UnexpectedResponse(Box::new(other))),
+        }
+    }
+
+    /// Whether a dispatch of this process runs without the host waiting.
+    pub fn dispatch_running(&self) -> bool {
+        self.v4.as_ref().is_some_and(V4Connection::dispatch_running)
+    }
+
     /// Send a best-effort host-to-plugin notification. Requires V4; on V3
     /// processes this returns an error.
     pub fn notify_plugin(
@@ -1409,6 +1952,9 @@ impl PluginProcess {
 impl Drop for PluginProcess {
     fn drop(&mut self) {
         self.shutdown();
+        if let Some(ref shadow) = self.shadow_copy {
+            let _ = std::fs::remove_file(shadow);
+        }
     }
 }
 
@@ -1506,11 +2052,14 @@ fn pump_stream_lines(
             }
         }
         let id = plugin_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let _ = io_tx.try_send(PluginIoLine {
+        let queued = io_tx.try_send(PluginIoLine {
             source,
             plugin_id: id,
             text,
         });
+        if queued.is_ok() {
+            note_background_work();
+        }
     }
 
     let mut buffer: Vec<u8> = Vec::new();
@@ -1887,13 +2436,24 @@ fn generate_socket_name() -> String {
     // would re-open the guessing/squatting the suffix exists to close): the
     // pid+counter name alone stays unique within this host process, matching
     // the pre-hardening shape.
-    match getrandom::fill(&mut bytes) {
+    let name = match getrandom::fill(&mut bytes) {
         Ok(()) => format!(
             "ocs_plugin_{}_{n}_{:016x}",
             std::process::id(),
             u64::from_le_bytes(bytes)
         ),
         Err(_) => format!("ocs_plugin_{}_{n}", std::process::id()),
+    };
+    snap_socket_name(std::env::var("SNAP_INSTANCE_NAME").ok().as_deref(), name)
+}
+
+/// A strictly confined snap may bind only abstract sockets named
+/// `@snap.<instance>.*` (#4934). The runner connects to the name it is
+/// handed, so only the host's name needs the prefix.
+fn snap_socket_name(instance: Option<&str>, name: String) -> String {
+    match instance {
+        Some(instance) if !instance.is_empty() => format!("snap.{instance}.{name}"),
+        _ => name,
     }
 }
 
@@ -1951,8 +2511,15 @@ impl PluginProcess {
             id: manifest.id.clone(),
             manifest,
             ribbon: vec![],
+            ribbon_tabs: vec![],
+            declarations: None,
+            declarations_json: None,
+            commands: Vec::new(),
+            serial: next_process_serial(),
+            ribbon_title: None,
             io_lines: Mutex::new(None),
             held_messages: Mutex::new(Vec::new()),
+            shadow_copy: None,
         }
     }
 }
@@ -2012,9 +2579,50 @@ mod tests {
             "NullHost ensure_plugin_state must degrade, not panic: {:?}",
             outcome.err()
         );
+        assert!(null
+            .ensure_plugin_state_any("opencad.demo", &mut || Box::new(7u32))
+            .is_none());
+    }
+}
+
+#[cfg(test)]
+mod shadow_copy_tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    /// A file last written `minutes` ago.
+    fn file_of_age(path: PathBuf, minutes: u64) -> PathBuf {
+        let file = std::fs::File::create(&path).unwrap();
+        let written = SystemTime::now() - Duration::from_secs(minutes * 60);
+        file.set_modified(written).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_start_clears_the_copies_of_ended_hosts() {
+        let copies = std::env::temp_dir().join("ocs-plugin-shadow");
+        std::fs::create_dir_all(&copies).unwrap();
+        let host = std::process::id();
+        let left = file_of_age(copies.join(format!("{host}-left-libexample.so")), 120);
+        let starting = file_of_age(copies.join(format!("{host}-starting-libexample.so")), 1);
+        let plugins = std::env::temp_dir().join(format!("ocs-shadow-test-{host}"));
+        std::fs::create_dir_all(&plugins).unwrap();
+        let plugin = file_of_age(plugins.join("libexample.so"), 24 * 60);
+
+        let copy = shadow_copy_cdylib(&plugin).unwrap();
+        let left_stays = left.exists();
+        let starting_stays = starting.exists();
+        let age = copy.metadata().unwrap().modified().unwrap().elapsed();
+        for file in [left, starting, copy] {
+            let _ = std::fs::remove_file(file);
+        }
+        let _ = std::fs::remove_dir_all(&plugins);
+
+        assert!(!left_stays, "the copy of an ended host is removed");
+        assert!(starting_stays, "another host is about to load this one");
         assert!(
-            null.ensure_plugin_state_any("opencad.demo", &mut || Box::new(7u32))
-                .is_none()
+            age.unwrap_or_default() < Duration::from_secs(60 * 60),
+            "the copy of an old plugin is new"
         );
     }
 }
@@ -2033,11 +2641,11 @@ mod timeout_tests {
     use document::xdata::ExtendedDataRecord;
     use document::{Document, EntityType, Handle};
     use interprocess::local_socket::{
-        GenericNamespaced, ListenerOptions, Stream, ToNsName,
         traits::{Listener, Stream as StreamTrait},
+        GenericNamespaced, ListenerOptions, Stream, ToNsName,
     };
-    use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex as StdMutex;
     use std::thread;
     use std::time::Instant;
 
@@ -2056,7 +2664,7 @@ mod timeout_tests {
         }
     }
 
-    struct DummyHost {
+    pub(super) struct DummyHost {
         doc: Document,
         push_info_messages: StdMutex<Vec<String>>,
         /// Every command-line message in arrival order, tagged with its kind.
@@ -2064,7 +2672,7 @@ mod timeout_tests {
     }
 
     impl DummyHost {
-        fn new(doc: Document) -> Self {
+        pub(super) fn new(doc: Document) -> Self {
             Self {
                 doc,
                 push_info_messages: StdMutex::new(Vec::new()),
@@ -2147,7 +2755,7 @@ mod timeout_tests {
         format!("ocs_plugin_timeout_test_{}_{}", std::process::id(), n)
     }
 
-    fn connected_pair() -> (Stream, Stream) {
+    pub(super) fn connected_pair() -> (Stream, Stream) {
         let name = unique_socket_name();
         let name_ref = name
             .clone()
@@ -2200,7 +2808,7 @@ mod timeout_tests {
         }
     }
 
-    fn fake_process() -> (PluginProcess, Stream) {
+    pub(super) fn fake_process() -> (PluginProcess, Stream) {
         let (host_stream, runner_stream) = connected_pair();
         let process = PluginProcess {
             stream: Arc::new(Mutex::new(Some(host_stream))),
@@ -2209,8 +2817,15 @@ mod timeout_tests {
             id: "test.plugin".to_string(),
             manifest: fake_manifest(),
             ribbon: vec![],
+            ribbon_tabs: vec![],
+            declarations: None,
+            declarations_json: None,
+            commands: Vec::new(),
+            serial: next_process_serial(),
+            ribbon_title: None,
             io_lines: Mutex::new(None),
             held_messages: Mutex::new(Vec::new()),
+            shadow_copy: None,
         };
         (process, runner_stream)
     }
@@ -2236,6 +2851,8 @@ mod timeout_tests {
             &mut host,
             Arc::new(|_, _, _| {}),
             None,
+            &|_| true,
+            &|_, _| crate::recipe::RecipeFieldFact::UNLISTED,
         );
         let elapsed = start.elapsed();
 
@@ -2465,7 +3082,7 @@ mod timeout_tests {
         kill_fake_runner(&process);
     }
 
-    fn kill_fake_runner(process: &PluginProcess) {
+    pub(super) fn kill_fake_runner(process: &PluginProcess) {
         if let Some(mut runner) = process
             .child
             .lock()

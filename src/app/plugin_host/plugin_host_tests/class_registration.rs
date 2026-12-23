@@ -129,7 +129,7 @@ fn plugin_class_registry_survives_across_request_sessions() {
         .stage_plugin_class_instance("PLUGIN", &traverse_instance())
         .expect("the class outlives its declaring session");
     assert!(!handles.is_empty());
-    assert!(host.app.tabs[0].scene.is_reference_only(handles[0]));
+    assert!(host.app.tabs[0].scene.session.is_reference_only(handles[0]));
     assert!(!host.app.tabs[0].scene.native_edit_disabled(handles[0]));
     let stamp = host
         .read_record(handles[0], "PLUGIN_ALIGN_DISPLAY")
@@ -155,7 +155,7 @@ fn selectable_custom_instances_are_selectable_but_native_edit_disabled() {
         .expect("the selectable custom instance stages");
     assert!(!handles.is_empty());
     for &handle in &handles {
-        assert!(!host.app.tabs[0].scene.is_reference_only(handle));
+        assert!(!host.app.tabs[0].scene.session.is_reference_only(handle));
         assert!(host.app.tabs[0].scene.native_edit_disabled(handle));
         let stamp = host
             .read_record(handle, "PLUGIN_ALIGN_DISPLAY")
@@ -179,7 +179,7 @@ fn selectable_custom_instances_are_selectable_but_native_edit_disabled() {
 
     let handle = handles[0];
     host.app.tabs[0].scene.select_entity(handle, true);
-    assert!(host.app.tabs[0].scene.selected.contains(&handle));
+    assert!(host.app.tabs[0].scene.session.selection_set.selected.contains(&handle));
     assert!(host.app.property_target_handles(0).is_empty());
     let original = host.document().get_entity(handle).unwrap().clone();
     assert!(
@@ -251,7 +251,7 @@ fn plugin_class_instance_stages_reference_only_with_identity_stamp() {
             assert_eq!(record, "PLUGIN_ALIGN_DISPLAY");
             assert!(host.document().app_ids.contains("PLUGIN_ALIGN_DISPLAY"));
             assert!(
-                host.app.tabs[0].scene.is_reference_only(*handle),
+                host.app.tabs[0].scene.session.is_reference_only(*handle),
                 "staged class display must be reference-only"
             );
         }
@@ -261,7 +261,7 @@ fn plugin_class_instance_stages_reference_only_with_identity_stamp() {
     assert_eq!(app.tabs[0].history.undo_stack.len(), 1);
     app.undo_steps(1);
     for handle in &handles {
-        assert!(app.tabs[0].scene.document.get_entity(*handle).is_none());
+        assert!(app.tabs[0].scene.session.document.get_entity(*handle).is_none());
     }
 }
 
@@ -327,7 +327,7 @@ fn class_stamp_and_display_set_survive_dxf_and_dwg_round_trips() {
                 "{name}: the class stamp must be byte-identical"
             );
             assert!(
-                crate::plugin::entity_labels::native_edit_disabled(
+                crate::entities::owner_stamp::native_edit_disabled(
                     back.get_entity(*handle).expect("flagged entity survives"),
                 ),
                 "{name}: the selectable-custom flag survives"
@@ -336,14 +336,14 @@ fn class_stamp_and_display_set_survive_dxf_and_dwg_round_trips() {
     }
     round_trip(
         &Dxf,
-        &app.tabs[0].scene.document,
+        &app.tabs[0].scene.session.document,
         &handles,
         &read_stamp,
         "DXF",
     );
     round_trip(
         &Dwg,
-        &app.tabs[0].scene.document,
+        &app.tabs[0].scene.session.document,
         &handles,
         &read_stamp,
         "DWG",
@@ -360,7 +360,7 @@ fn plugin_class_instance_refusals_change_nothing_and_record_no_steps() {
         host.register_plugin_class("PLUGIN", &traverse_class())
             .is_ok()
     );
-    let epoch_before = host.app.tabs[0].scene.geometry_epoch;
+    let epoch_before = host.app.tabs[0].scene.epochs.geometry_epoch;
     // Unregistered class.
     let mut ghost = traverse_instance();
     ghost.class_id = "GHOST".to_owned();
@@ -384,5 +384,5 @@ fn plugin_class_instance_refusals_change_nothing_and_record_no_steps() {
             .is_err()
     );
     assert_eq!(host.document().entities().count(), 0);
-    assert_eq!(host.app.tabs[0].scene.geometry_epoch, epoch_before);
+    assert_eq!(host.app.tabs[0].scene.epochs.geometry_epoch, epoch_before);
 }

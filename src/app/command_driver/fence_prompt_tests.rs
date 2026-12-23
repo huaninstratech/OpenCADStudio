@@ -5,6 +5,8 @@ use super::super::*;
 use document::entities::Line;
 use document::types::Vector3;
 use document::Handle;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::command_line::CommandLineMsg;
 
 fn drawing() -> (OpenCADStudio, Handle, Handle, Handle) {
     let mut app = OpenCADStudio::new_for_test();
@@ -23,7 +25,7 @@ fn drawing() -> (OpenCADStudio, Handle, Handle, Handle) {
     let crossing = line([9.0, 5.0], [14.0, 5.0]);
     let away = line([30.0, 30.0], [32.0, 30.0]);
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 900.);
-    app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         glam::DVec3::new(-2., -2., 0.),
         glam::DVec3::new(34., 34., 0.),
         1600. / 900.,
@@ -33,13 +35,13 @@ fn drawing() -> (OpenCADStudio, Handle, Handle, Handle) {
 
 fn feed(app: &mut OpenCADStudio, text: &str) {
     let _ = app.update(Message::CommandInput(text.to_string()));
-    let _ = app.update(Message::CommandSubmit);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Submit));
 }
 
 fn exists(app: &OpenCADStudio, h: Handle) -> bool {
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .get_entity(h)
         .is_some()
 }
@@ -84,14 +86,14 @@ fn erase_fence_takes_what_the_line_cuts() {
 /// A left click at a world point, as the mouse gives it.
 fn click(app: &mut OpenCADStudio, x: f64, y: f64) {
     let s = screen(app, x, y);
-    let _ = app.update(Message::ViewportLeftPressAt(s));
-    let _ = app.update(Message::ViewportLeftRelease);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(s)));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
 }
 
 /// The cursor moved over a world point.
 fn hover(app: &mut OpenCADStudio, x: f64, y: f64) {
     let s = screen(app, x, y);
-    let _ = app.update(Message::ViewportMove(s));
+    let _ = app.update(Message::Viewport(ViewportMsg::Move(s)));
 }
 
 fn screen(app: &OpenCADStudio, x: f64, y: f64) -> iced::Point {
@@ -99,7 +101,7 @@ fn screen(app: &OpenCADStudio, x: f64, y: f64) -> iced::Point {
     let (w, h) = scene.selection.borrow().view.vp_size;
     let b = scene.active_model_tile_bounds(w, h);
     let s = scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(
             glam::DVec3::new(x, y, 0.0),
@@ -124,7 +126,7 @@ fn history(app: &OpenCADStudio) -> String {
 }
 
 fn selected(app: &OpenCADStudio, h: Handle) -> bool {
-    app.tabs[app.active_tab].scene.selected.contains(&h)
+    app.tabs[app.active_tab].scene.session.selection_set.selected.contains(&h)
 }
 
 /// Click a box corner in empty space with no command running, type the
@@ -247,7 +249,7 @@ fn a_vertex_click_keeps_the_path_highlights() {
         app.tabs[app.active_tab]
             .active_cmd
             .as_ref()
-            .is_some_and(|command| command.selection_path().is_some()),
+            .is_some_and(|command| command.selection_options().and_then(|c| c.selection_path()).is_some()),
         "the path goes on after the click"
     );
 }
@@ -261,7 +263,7 @@ fn escape_drops_a_path_and_its_highlights() {
     click(&mut app, 10.0, 8.0);
     hover(&mut app, 2.0, 8.0);
     assert!(highlighted(&app, inside));
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     assert!(app.tabs[app.active_tab].active_cmd.is_none());
     assert!(app.tabs[app.active_tab]
         .scene
@@ -306,7 +308,7 @@ fn a_clicked_box_asks_with_the_paths_as_its_options() {
     feed(&mut app, "F");
     assert!(!box_prompt_pinned(&app), "{:?}", pinned_prompt(&app));
     assert_ne!(option_keywords(&app), ["F", "WP", "CP"]);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     assert!(option_keywords(&app).is_empty());
 }
 
@@ -319,10 +321,10 @@ fn letters_typed_at_a_clicked_box_open_no_command_suggestions() {
     let _ = app.update(Message::CommandInput("F".to_string()));
     assert!(!app.autocomplete_allowed());
     // Escape takes the typed letter first and the box second, as anywhere.
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     assert!(app.command_line.input.is_empty());
     assert!(!app.autocomplete_allowed());
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     assert!(app.autocomplete_allowed());
 }
 
@@ -331,7 +333,7 @@ fn escape_at_a_clicked_box_takes_its_options_away() {
     let (mut app, _, _, _) = drawing();
     click(&mut app, 2.0, 2.0);
     assert_eq!(option_keywords(&app), ["F", "WP", "CP"]);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     assert!(option_keywords(&app).is_empty());
     assert!(!box_prompt_pinned(&app), "{:?}", pinned_prompt(&app));
 }
@@ -340,7 +342,7 @@ fn escape_at_a_clicked_box_takes_its_options_away() {
 fn a_path_button_at_a_clicked_box_starts_from_the_clicked_point() {
     let (mut app, inside, crossing, away) = drawing();
     click(&mut app, 2.0, 2.0);
-    let _ = app.update(Message::CommandOptionPick("CP".to_string()));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::OptionPick("CP".to_string())));
     click(&mut app, 10.0, 2.0);
     click(&mut app, 10.0, 8.0);
     click(&mut app, 2.0, 8.0);
@@ -353,4 +355,290 @@ fn a_path_button_at_a_clicked_box_starts_from_the_clicked_point() {
     assert!(selected(&app, inside), "{}", history(&app));
     assert!(selected(&app, crossing));
     assert!(!selected(&app, away));
+}
+
+#[test]
+fn stretch_cpolygon_wpolygon_fence_box_and_remove_work_end_to_end() {
+    // 1. CP polygon stretches only vertices inside the polygon.
+    let (mut app, inside, crossing, away) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "CP");
+    for pt in ["2,2", "10,2", "10,8", "2,8"] {
+        feed(&mut app, pt);
+    }
+    feed(&mut app, ""); // close polygon
+    feed(&mut app, ""); // end selection
+    feed(&mut app, "0,0");
+    feed(&mut app, "3,0");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+
+    let line_pts = |app: &OpenCADStudio, h: Handle| {
+        let document::EntityType::Line(l) = app.tabs[app.active_tab]
+            .scene.session.document
+            .get_entity(h)
+            .unwrap()
+        else {
+            panic!("line");
+        };
+        (l.start, l.end)
+    };
+    let (in_a, in_b) = line_pts(&app, inside);
+    assert_eq!(in_a, Vector3::new(7.0, 4.0, 0.0));
+    assert_eq!(in_b, Vector3::new(9.0, 6.0, 0.0));
+    let (cr_a, cr_b) = line_pts(&app, crossing);
+    assert_eq!(cr_a, Vector3::new(12.0, 5.0, 0.0)); // (9,5) was inside CP, moved by +3
+    assert_eq!(cr_b, Vector3::new(14.0, 5.0, 0.0)); // (14,5) was outside CP, stayed
+    let (aw_a, aw_b) = line_pts(&app, away);
+    assert_eq!(aw_a, Vector3::new(30.0, 30.0, 0.0));
+    assert_eq!(aw_b, Vector3::new(32.0, 30.0, 0.0));
+
+    // 2. WP polygon ignores `crossing` (partially outside) and stretches only `inside`.
+    let (mut app, inside, crossing, _) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "WP");
+    for pt in ["2,2", "10,2", "10,8", "2,8"] {
+        feed(&mut app, pt);
+    }
+    feed(&mut app, "");
+    feed(&mut app, "");
+    feed(&mut app, "0,0");
+    feed(&mut app, "0,2");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+    let (in_a, _) = line_pts(&app, inside);
+    assert_eq!(in_a, Vector3::new(4.0, 6.0, 0.0));
+    let (cr_a, _) = line_pts(&app, crossing);
+    assert_eq!(cr_a, Vector3::new(9.0, 5.0, 0.0));
+
+    // 3. F fence crosses `crossing` and moves the whole line.
+    let (mut app, inside, crossing, _) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "F");
+    feed(&mut app, "12,0");
+    feed(&mut app, "12,10");
+    feed(&mut app, "");
+    feed(&mut app, "");
+    feed(&mut app, "0,0");
+    feed(&mut app, "1,2");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+    let (cr_a, cr_b) = line_pts(&app, crossing);
+    assert_eq!(cr_a, Vector3::new(10.0, 7.0, 0.0));
+    assert_eq!(cr_b, Vector3::new(15.0, 7.0, 0.0));
+    let (in_a, _) = line_pts(&app, inside);
+    assert_eq!(in_a, Vector3::new(4.0, 4.0, 0.0));
+
+    // 4. BOX right-to-left (crossing) + Remove (R) fence removes one object before stretch.
+    let (mut app, inside, crossing, _) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "BOX");
+    feed(&mut app, "11,7");
+    feed(&mut app, "3,3"); // right-to-left => crossing
+    feed(&mut app, "R");
+    feed(&mut app, "F");
+    feed(&mut app, "12,0");
+    feed(&mut app, "12,10");
+    feed(&mut app, ""); // finish fence
+    feed(&mut app, ""); // finish selection
+    feed(&mut app, "0,0");
+    feed(&mut app, "2,0");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+    let (in_a, _) = line_pts(&app, inside);
+    assert_eq!(in_a, Vector3::new(6.0, 4.0, 0.0));
+    let (cr_a, _) = line_pts(&app, crossing);
+    assert_eq!(
+        cr_a,
+        Vector3::new(9.0, 5.0, 0.0),
+        "removed crossing line stayed"
+    );
+}
+
+#[test]
+fn stretch_window_and_left_to_right_box_only_move_fully_enclosed_objects() {
+    // A user types W or draws a left-to-right BOX: only objects entirely
+    // inside are selected, so the crossing line stays put.
+    for keyword in ["W", "BOX"] {
+        let (mut app, inside, crossing, away) = drawing();
+        let _ = app.run_command_line("STRETCH");
+        feed(&mut app, keyword);
+        feed(&mut app, "3,3");
+        feed(&mut app, "7,7");
+        feed(&mut app, ""); // end selection
+        feed(&mut app, "0,0");
+        feed(&mut app, "1,0");
+        assert!(
+            app.tabs[app.active_tab].active_cmd.is_none(),
+            "{keyword}: {}",
+            history(&app)
+        );
+
+        let line_pts = |app: &OpenCADStudio, h: Handle| {
+            let document::EntityType::Line(l) = app.tabs[app.active_tab]
+                .scene.session.document
+                .get_entity(h)
+                .unwrap()
+            else {
+                panic!("line");
+            };
+            (l.start, l.end)
+        };
+        let (a, b) = line_pts(&app, inside);
+        assert_eq!(a, Vector3::new(5.0, 4.0, 0.0), "{keyword}");
+        assert_eq!(b, Vector3::new(7.0, 6.0, 0.0), "{keyword}");
+        let (cr_a, cr_b) = line_pts(&app, crossing);
+        assert_eq!(cr_a, Vector3::new(9.0, 5.0, 0.0), "{keyword}");
+        assert_eq!(cr_b, Vector3::new(14.0, 5.0, 0.0), "{keyword}");
+        let (aw_a, _) = line_pts(&app, away);
+        assert_eq!(aw_a, Vector3::new(30.0, 30.0, 0.0), "{keyword}");
+    }
+}
+
+#[test]
+fn stretch_remove_then_add_reinstates_the_objects() {
+    // R (remove) followed by A (add) must put the whole selection back, so the
+    // rigid preselection moves every object again.
+    let (mut app, inside, crossing, away) = drawing();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "ALL");
+    feed(&mut app, "R");
+    feed(&mut app, "ALL"); // empty the set
+    feed(&mut app, "A");
+    feed(&mut app, "ALL"); // put it back
+    feed(&mut app, ""); // continue
+    feed(&mut app, "0,0");
+    feed(&mut app, "1,1");
+    assert!(
+        app.tabs[app.active_tab].active_cmd.is_none(),
+        "{}",
+        history(&app)
+    );
+
+    let line_pts = |app: &OpenCADStudio, h: Handle| {
+        let document::EntityType::Line(l) = app.tabs[app.active_tab]
+            .scene.session.document
+            .get_entity(h)
+            .unwrap()
+        else {
+            panic!("line");
+        };
+        (l.start, l.end)
+    };
+    let (a, b) = line_pts(&app, inside);
+    assert_eq!(a, Vector3::new(5.0, 5.0, 0.0));
+    assert_eq!(b, Vector3::new(7.0, 7.0, 0.0));
+    let (a, b) = line_pts(&app, crossing);
+    assert_eq!(a, Vector3::new(10.0, 6.0, 0.0));
+    assert_eq!(b, Vector3::new(15.0, 6.0, 0.0));
+    let (a, b) = line_pts(&app, away);
+    assert_eq!(a, Vector3::new(31.0, 31.0, 0.0));
+    assert_eq!(b, Vector3::new(33.0, 31.0, 0.0));
+}
+
+#[test]
+fn a_window_that_touches_no_vertex_changes_neither_dirty_nor_undo() {
+    // A crossing polygon around the middle of a line selects the line but
+    // contains none of its points, so STRETCH must be a no-op: no dirty mark,
+    // no undo entry.
+    let (mut app, _inside, crossing, _away) = drawing();
+    app.tabs[app.active_tab].dirty = false;
+    let undo_before = app.tabs[app.active_tab].history.undo_stack.len();
+    let _ = app.run_command_line("STRETCH");
+    feed(&mut app, "CP");
+    for pt in ["10.5,4.5", "11.5,4.5", "11.5,5.5", "10.5,5.5"] {
+        feed(&mut app, pt);
+    }
+    feed(&mut app, ""); // close polygon
+    feed(&mut app, ""); // continue
+    feed(&mut app, "0,0");
+    feed(&mut app, "1,0");
+    assert!(app.tabs[app.active_tab].active_cmd.is_none());
+    assert!(
+        !app.tabs[app.active_tab].dirty,
+        "a no-op must not mark dirty"
+    );
+    assert_eq!(
+        app.tabs[app.active_tab].history.undo_stack.len(),
+        undo_before,
+        "a no-op must not push an undo entry"
+    );
+    let document::EntityType::Line(l) = app.tabs[app.active_tab]
+        .scene.session.document
+        .get_entity(crossing)
+        .unwrap()
+    else {
+        panic!("line");
+    };
+    assert_eq!(l.start, Vector3::new(9.0, 5.0, 0.0));
+}
+
+/// STRETCH moves the corners of a hatch that follows no boundary; the drawn
+/// fill goes with them, comes back on undo, and REGEN draws it from the
+/// drawing again.
+#[test]
+fn stretch_undo_and_regen_redraw_a_hatch_without_associativity() {
+    use document::entities::{BoundaryEdge, BoundaryPath, Hatch, PolylineEdge};
+    let mut app = OpenCADStudio::new_for_test();
+    app.automation_op(r#"{"op":"new"}"#);
+    let i = app.active_tab;
+    let mut hatch = Hatch::new();
+    hatch.is_associative = false;
+    for (low, high) in [(0.0, 100.0), (2.0, 98.0)] {
+        let corners = [(low, low), (high, low), (high, high), (low, high)]
+            .map(|(x, y)| document::types::Vector2::new(x, y));
+        let mut path = BoundaryPath::new();
+        path.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(corners.to_vec(), true)));
+        hatch.paths.push(path);
+    }
+    let handle = app.tabs[i]
+        .scene
+        .add_entity(document::EntityType::Hatch(Box::new(hatch)));
+    app.tabs[i].scene.populate_hatches_from_document();
+    let drawn_to = |app: &OpenCADStudio| {
+        let model = &app.tabs[i].scene.models.hatches[&handle];
+        model
+            .boundary
+            .iter()
+            .map(|p| p[0] as f64 + model.world_origin[0])
+            .filter(|x| !x.is_nan())
+            .fold(f64::MIN, f64::max)
+    };
+    assert!((drawn_to(&app) - 100.0).abs() < 1e-3);
+    let drawn_before = app.tabs[i].scene.models.hatches[&handle].clone();
+
+    let _ = app.run_command_line("STRETCH");
+    for text in ["C", "90,-5", "110,105", "", "0,0", "50,0"] {
+        feed(&mut app, text);
+    }
+    assert!(app.tabs[i].active_cmd.is_none(), "{}", history(&app));
+    assert!((drawn_to(&app) - 150.0).abs() < 1e-3, "stretch: {}", drawn_to(&app));
+
+    app.tabs[i].scene.models.hatches.insert(handle, drawn_before);
+    let _ = app.run_command_line("REGEN");
+    assert!((drawn_to(&app) - 150.0).abs() < 1e-3, "regen: {}", drawn_to(&app));
+
+    app.undo_active_tab();
+    assert!((drawn_to(&app) - 100.0).abs() < 1e-3, "undo: {}", drawn_to(&app));
+}
+
+/// Without a window the canvas has no size; typed corners and paths still
+/// name the same objects.
+#[test]
+fn typed_corners_and_paths_select_without_a_canvas() {
+    let erased = |answers: &[&str]| {
+        let (mut app, inside, crossing, away) = drawing();
+        let i = app.active_tab;
+        app.tabs[i].scene.selection.borrow_mut().view.vp_size = (0.0, 0.0);
+        let _ = app.run_command_line("ERASE");
+        for answer in answers {
+            feed(&mut app, answer);
+        }
+        feed(&mut app, "");
+        assert!(app.tabs[i].active_cmd.is_none(), "ERASE must finish: {answers:?}");
+        [inside, crossing, away].map(|h| !exists(&app, h))
+    };
+    assert_eq!(erased(&["W", "2,2", "10,8"]), [true, false, false]);
+    assert_eq!(erased(&["C", "2,2", "10,8"]), [true, true, false]);
+    // Without a keyword the direction decides.
+    assert_eq!(erased(&["2,2", "10,8"]), [true, false, false]);
+    assert_eq!(erased(&["10,8", "2,2"]), [true, true, false]);
+    assert_eq!(erased(&["F", "12,2", "12,8", ""]), [false, true, false]);
+    assert_eq!(erased(&["CP", "2,2", "10,2", "10,8", "2,8", ""]), [true, true, false]);
 }

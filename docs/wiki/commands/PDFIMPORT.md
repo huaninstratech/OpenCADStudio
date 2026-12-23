@@ -1,6 +1,6 @@
 ---
 summary: Turns the vector content of a PDF underlay or PDF file into drawing objects.
-related: PDFATTACH, PDFSHXTEXT, TXT2MTXT, PDFCLIP
+related: DOCXIMPORT, PDFATTACH, PDFSHXTEXT, TXT2MTXT, PDFCLIP
 ribbon: Insert tab › Import panel
 ---
 
@@ -18,6 +18,8 @@ To import from a file (the **File** option, or the Import panel button):
 2. In the import dialog, choose the page, the placement (insertion point, scale, rotation) and, with **Options...**, the import settings.
 3. Click **Import**. If the insertion point is set to **On screen**, specify it.
 
+On desktop, you can also drop a PDF onto an open drawing. The file opens in the same PDF Import dialog with its pages ready to select.
+
 ## Options
 | Option | What it does |
 |---|---|
@@ -34,6 +36,8 @@ The import settings choose:
 - Which layers to use: the PDF's own layers, one layer per kind of object, or the current layer.
 - Whether to import as a block, join line and arc segments, turn solid fills into hatches, apply lineweights, and infer linetypes.
 
+When importing from a PDF file with **Import as block**, select the placed block and drag its upper-right corner grip to scale it proportionally about the lower-left corner. Undo restores the previous size in one step.
+
 ## Command-line form
 `-PDFIMPORT` works the same way, but the **File** option asks on the command line instead of opening dialogs:
 
@@ -46,10 +50,12 @@ The import settings choose:
 It suits scripts. `PDFIMPORT` also uses these prompts when [`FILEDIA`](FILEDIA-System-Variable) is 0.
 
 ## Notes
+- In the dialog, the scale takes a factor with arithmetic (`=1/50`) but no unit names; a scale that does not read has a red edge.
 - With the PDF layers setting, content on a PDF layer goes to a layer named `PDF_<layer name>`. Other content goes to `PDF_Geometry`, `PDF_Solid Fills`, `PDF_Text` and `PDF_Images`.
 - Straight strokes that meet become polylines. Curves that are circular become arcs or circles; other curves become splines.
 - Text becomes multiline text in a text style named after the PDF font.
-- Raster images are saved as PNG files and attached as images.
+- Raster images are saved as PNG files and attached by default. Select **Embed images in DWG** to convert logos and other flat-color images to colored SOLID entities. A print shop can plot these directly from the DWG without a separate image folder or an OLE renderer. Detailed images can produce large drawings. Images requiring more than 32,768 solids each are skipped with a warning.
 - The import settings are kept for the rest of the session.
 - Text drawn as strokes (from SHX fonts) is imported as geometry. Use [`PDFSHXTEXT`](PDFSHXTEXT-Command) to turn it back into text.
 - You can undo the import.
+- A typed scale takes arithmetic (`=1/50`), and a rotation any angle unit (`100g`); see [Typing numbers](Precision-Drawing#typing-numbers).

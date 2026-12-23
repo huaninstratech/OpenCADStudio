@@ -13,7 +13,7 @@ use crate::scene::model::object::GripApply;
 use crate::scene::pick::grip::{
     find_hit_grip, find_hit_grip_paper, find_hit_grip_rte, GripEdit, GripEditMode, GripTarget,
 };
-use crate::scene::pick::interaction_index::ChainedWireSource;
+use crate::snap::wire_source::ChainedWireSource;
 use crate::scene::{
     self, hover_id, CubeRegion, Scene, VIEWCUBE_DRAW_PX, VIEWCUBE_PAD, VIEWCUBE_PX,
 };
@@ -23,6 +23,19 @@ use document::{EntityType as AcadEntityType, Handle};
 use iced::time::Instant;
 use iced::{mouse, Point, Task};
 use std::sync::Arc;
+
+impl OpenCADStudio {
+    fn with_entered_viewport_snap_clip(
+        &mut self,
+        pick: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> Task<Message> {
+        let clip = self.tabs[self.active_tab].scene.active_viewport_snap_clip();
+        let previous = self.snapper.replace_viewport_clip(clip);
+        let task = pick(self);
+        self.snapper.replace_viewport_clip(previous);
+        task
+    }
+}
 
 /// Pixel radius for grabbing a UCS-icon grip (origin dot or an axis tip).
 const UCS_GRIP_HIT_PX: f32 = 9.0;
@@ -187,23 +200,38 @@ const ZOOM_DIR_FLIP_PX: f32 = 2.0;
 
 /// Scroll zooms unless the user has enabled touchpad panning.
 ///
-/// Delta units are not a reliable device identifier: smooth-scrolling mice
-/// can report pixels on macOS too. Honor the explicit touchpad option for
-/// both kinds of delta, with Ctrl+scroll always available for zooming and
-/// Shift+scroll orbiting instead of panning.
+/// Delta units alone are not a reliable device identifier: smooth-scrolling
+/// mice can report pixels on macOS too. When the platform exposes scroll
+/// provenance (`ScrollSource::Wheel` for macOS scroll events with no gesture
+/// or momentum phase), mouse wheels keep zooming even with `touchpad_pan`
+/// enabled; trackpad gestures pan (or orbit with Shift) unless Ctrl is held.
+/// Without provenance, whole wheel lines count as a mouse wheel.
 fn scroll_intent(
     delta: mouse::ScrollDelta,
     touchpad_pan: bool,
     ctrl: bool,
     shift: bool,
+    source: crate::input::trackpad::ScrollSource,
 ) -> ScrollIntent {
     /// Screen pixels one wheel line pans.
     const LINE_PX: f32 = 40.0;
-    // A notched wheel reports lines and a trackpad never does there, so on
-    // macOS a line delta zooms even with touchpad panning on.
-    let wheel_notch =
-        cfg!(target_os = "macos") && matches!(delta, mouse::ScrollDelta::Lines { .. });
-    if touchpad_pan && !ctrl && !wheel_notch {
+    // A notched wheel reports lines on macOS and a trackpad never does; a
+    // smooth-scrolling mouse reports pixels with no gesture/momentum phase
+    // (`ScrollSource::Wheel`). Both stay on the zoom path even when touchpad
+    // panning is enabled (#2734).
+    // Elsewhere the platform does not say which device scrolled; a wheel
+    // notch arrives as whole lines on one axis, a touchpad as fractions or
+    // pixels, so the wheel keeps zooming with touchpad panning on (#4763).
+    // ponytail: a touchpad step of exactly one line zooms one notch; a
+    // high-resolution wheel in fractional lines pans.
+    let wheel_scroll = source == crate::input::trackpad::ScrollSource::Wheel
+        || match delta {
+            mouse::ScrollDelta::Lines { x, y } => {
+                cfg!(target_os = "macos") || (x == 0.0 && y != 0.0 && y.fract() == 0.0)
+            }
+            mouse::ScrollDelta::Pixels { .. } => false,
+        };
+    if touchpad_pan && !ctrl && !wheel_scroll {
         let (dx, dy) = match delta {
             mouse::ScrollDelta::Pixels { x, y } => (x, y),
             mouse::ScrollDelta::Lines { x, y } => (x * LINE_PX, y * LINE_PX),
@@ -440,6 +468,7 @@ mod pointer_move;
 mod preview;
 mod navigation;
 mod panes;
+mod selection_cycle;
 mod buttons;
 mod double_click;
 mod input;
@@ -461,15 +490,26 @@ mod table_grip_picture_tests;
 
 #[cfg(test)]
 mod selection_click_wobble_tests;
+#[cfg(test)]
+mod tab_menu_release_tests;
 
 #[cfg(test)]
 mod hatch_double_click_tests;
+
+#[cfg(test)]
+mod entity_activated_tests;
 
 #[cfg(test)]
 mod scroll_intent_tests;
 
 #[cfg(test)]
 mod rapid_drawing_tests;
+
+#[cfg(test)]
+mod snap_cycle_tests;
+
+#[cfg(test)]
+mod cursor_list_tests;
 
 #[cfg(test)]
 mod zoom_dynamic_cursor_tests;
@@ -479,6 +519,12 @@ mod snap_elevation_tests;
 
 #[cfg(test)]
 mod selection_preview_tests;
+
+#[cfg(test)]
+mod selection_cycle_hover_tests;
+
+#[cfg(test)]
+mod selection_cycle_vertex_tests;
 
 #[cfg(test)]
 mod behind_eye_snap_tests;
@@ -502,11 +548,21 @@ impl OpenCADStudio {
     /// OSNAPZ: object snaps land on the current UCS at the current
     /// elevation while it is on.
     pub(in crate::app) fn sync_osnap_z_plane(&mut self, i: usize) {
-        self.snapper.osnap_z_plane = self.osnap_z.then(|| {
+        self.snapper.osnap_z_plane = self.prefs.osnap_z.then(|| {
             let (origin, _, _, normal) = self.tabs[i].ucs_xform().axes();
-            let elevation = self.tabs[i].scene.document.header.elevation;
+            let elevation = self.tabs[i].scene.session.document.header.elevation;
             (origin + normal * elevation, normal)
         });
+    }
+
+    /// ELEVATION: the height of the drafting plane above the current UCS
+    /// that unsnapped model-space picks land on. Paper space draws at 0.
+    pub(in crate::app) fn drafting_elevation(&self, i: usize) -> f64 {
+        if self.tabs[i].editing_model_space() {
+            self.tabs[i].scene.session.document.header.elevation
+        } else {
+            0.0
+        }
     }
 }
 
@@ -517,6 +573,14 @@ mod stretch_shift_click_tests;
 mod grip_mtp_tests;
 
 #[cfg(test)]
+mod grip_perpendicular_tests;
+#[cfg(test)]
+mod grip_click_hold_tests;
+
+#[cfg(test)]
+mod grip_typed_point_tests;
+
+#[cfg(test)]
 mod pointer_move_coalescing_tests;
 
 #[cfg(test)]
@@ -524,3 +588,9 @@ mod selection_drag_tracking_tests;
 
 #[cfg(test)]
 mod box_preview_schedule_tests;
+
+#[cfg(test)]
+mod intersection_at_line_end_tests;
+
+#[cfg(test)]
+mod snap_marker_flicker_tests;

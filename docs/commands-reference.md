@@ -4,8 +4,8 @@ Generated from the command registry of OpenCADStudio `main` (commit f664c42, 202
 
 | | Count |
 |---|---|
-| Registered commands (typed names, `-` command-line forms and internal sub-command tokens) | 700 |
-| System variables | 202 |
+| Registered commands (typed names, `-` command-line forms and internal sub-command tokens) | 701 |
+| System variables | 203 |
 | Command aliases in the default `ocad.pgp` | 247 |
 
 ## How to read this
@@ -244,6 +244,7 @@ Generated from the command registry of OpenCADStudio `main` (commit f664c42, 202
 | `BOUNDARY` | `BO` | Creates a region or closed polyline automatically from an enclosed area by clicking an internal point. *Tip:* Far faster than tracing complex overlapping geometry. Similar to the pick-point behavior in HATCH. |
 | `BSAVE` | `BS` | Ribbon: Save Block. |
 | `BSAVEAS` | — | Ribbon: Save Block As. |
+| `BSAVEFILE` | — | Ribbon: Save Block to File. |
 | `BYLAYER` | — | Ribbon: ByLayer. |
 | `CHANGELOG` | — | Displays commit history and recent feature release notes. |
 | `CIRCLE` | `C` | Creates a circle using center-radius, center-diameter, 2-point, 3-point, or Tangent-Tangent-Radius (TTR). *Tip:* Default prompt asks for center and radius; enter D to specify diameter instead. Use 2P for fitting between two parallel lines. |
@@ -256,6 +257,7 @@ Generated from the command registry of OpenCADStudio `main` (commit f664c42, 202
 | `CONSTRUCTIONLINE` | — | Alias of XLINE. † |
 | `COPYCLIP` | `CC` | Copies selected drawing objects into the operating system clipboard buffer (DWG vector + image). |
 | `COPYTOLAYER` | — | Menu: Copy Objects to New Layer. |
+| `CUTBASE` | — | Menu: Cut with Base Point. |
 | `CUTCLIP` | `CX` | Copies selected entities to clipboard and immediately erases them from drawing. |
 | `DIVIDE` | `DIV` | Places evenly spaced point objects or blocks along the length of an entity. *Tip:* Does not physically cut the object; it inserts point nodes. Use the Blo (B) option to insert repeating symbols along a curve. |
 | `DONUT` | `DO` | Draws a filled circle or solid wide ring by specifying inside and outside diameters. *Tip:* Set inside diameter to 0 to create a solid filled circular dot (commonly used for electrical terminal points). |
@@ -602,13 +604,13 @@ Generated from the command registry of OpenCADStudio `main` (commit f664c42, 202
 | Command | Aliases | Description |
 |---|---|---|
 | `SPACEMOUSE` | — | Opens the 3Dconnexion SpaceMouse settings. † |
-| `SPACEMOUSE3D` | — | SpaceMouse: 3D navigation mode. † |
-| `SPACEMOUSEAUTO` | — | SpaceMouse: automatic mode. † |
-| `SPACEMOUSEPAN` | — | SpaceMouse: pan only. † |
-| `SPACEMOUSEPANZOOM` | — | SpaceMouse: pan and zoom. † |
+| `SPACEMOUSE3D` | — | SpaceMouse: 3D. † |
+| `SPACEMOUSEAUTO` | — | SpaceMouse: 3D, as `SPACEMOUSE3D`. † |
+| `SPACEMOUSEPAN` | — | SpaceMouse: 2D, pan only. † |
+| `SPACEMOUSEPANZOOM` | — | SpaceMouse: 2D, pan and zoom. † |
 | `SPACEMOUSEPAUSE` | — | SpaceMouse: pauses input. † |
 
-### System & Utilities (64)
+### System & Utilities (65)
 
 | Command | Aliases | Description |
 |---|---|---|
@@ -636,6 +638,7 @@ Generated from the command registry of OpenCADStudio `main` (commit f664c42, 202
 | `HYPERLINKBASE` | — | Sets the base path for relative hyperlinks. † |
 | `HYPERLINKOPTIONS` | — | Sets hyperlink cursor and tooltip display. † |
 | `IM` | — | Alias of IMAGE. † |
+| `INTERFACESETTINGS` | — | Opens the Interface Settings popover (also the button right of the search box): Ribbon or Toolbar layout, colour theme, Quick Access Toolbar, menu bar, file tabs, command line, status bar, the ribbon's options and the floating toolbars. |
 | `ISAVEBAK` | — | Dispatched all along, but absent from the registry, so command-line completion never offered them. |
 | `LIMITS` | — | Menu: Drawing Limits. |
 | `MEASUREANGLE` | — | Measures an angle (MEASUREGEOM option). † |
@@ -885,6 +888,8 @@ Type a name to read it and be prompted for a new value (`OSMODE <4133>`). A dash
 | `DWGNAME` | Drawing1.dwg | String Read-Only | Stores the file name of the currently active drawing document. Tip: Referenced dynamically by Fields inside title blocks to auto-print sheet file names. |
 | `DWGPREFIX` | C:\Drawings\ | String Read-Only | Stores the drive and directory folder path of the active drawing document. Tip: Used in title block sheet metadata fields and AutoLISP directory routing. |
 | `DYNCONSTRAINTDISPLAY` | — | — | — |
+| `DYNDIGRIP` | 31 (All) | Bitmask Read/Write | Which dimensions Dynamic Input shows while a line end, an arc end or middle, or a polyline vertex is stretched: 1=resulting length, 2=length change, 4=angle, 8=angle change, 16=arc radius, at arc grips only. |
+| `DYNDIVIS` | 1 (Two) | Integer Read/Write | How many of the DYNDIGRIP dimensions show at once: 0=one, 1=two, 2=all. Tip: Tab goes through all of them, those that do not show included. |
 | `DYNMODE` | — | — | — |
 | `ELEVATION` | 0.0 | Real Read/Write | Sets default Z-elevation for newly drawn entities relative to the current UCS plane. Tip: If geometry refuses to snap to 2D Z=0, check ELEVATION and set back to 0. |
 | `FACETRES` | 0.5 | Real Read/Write | Adjusts smoothness of shaded 3D solids, curves, and rendered views (0.01 to 10.0). Tip: Set to 5.0 or 10.0 for publication-quality shaded 3D exports with silky smooth curved surfaces. |
@@ -920,6 +925,7 @@ Type a name to read it and be prompted for a new value (`OSMODE <4133>`). A dash
 | `LWDEFAULT` | 25 (0.25mm) | Integer Read/Write | Sets the default lineweight value in hundredths of a millimeter for objects on Default lineweight. Tip: Standard default is 25 (0.25mm). |
 | `LWDISPLAY` | 0 (Off) | Boolean Read/Write | Controls whether real lineweights (thicknesses) are visually displayed in Model and Paper space. Tip: Toggle on to verify pen weights before plotting, toggle off for crisp pixel-perfect vertex snapping. |
 | `MAXACTVP` | 64 | Integer Read/Write | Sets maximum number of layout viewports that can be simultaneously active and regenerated. Tip: If some viewports on a multi-detail sheet appear blank, increase MAXACTVP (up to 64). |
+| `MBUTTONPAN` | 1 | Boolean Read/Write | What the middle mouse button does: 1=press and drag pans; 0=a middle click opens the snap override menu at the cursor (object snaps, From, Temporary track point, Tracking). |
 | `MENUBAR` | — | — | — |
 | `MIRRTEXT` | 0 (Off) | Boolean Read/Write | Controls how the MIRROR command reflects text: 0=retains text reading direction (left-to- right), 1=mirrors text backwards like a mirror image. Tip: Always keep MIRRTEXT=0 so mirrored floor plans or symmetrical parts do not produce backwards unreadable notes. |
 | `MSLTSCALE` | 1 (On) | Boolean Read/Write | Scales linetypes displayed on the model tab by the current annotation scale (CANNOSCALE). Tip: Set to 1 so dashed lines preview accurately in Model Space as you change annotation scale. |
@@ -927,6 +933,7 @@ Type a name to read it and be prompted for a new value (`OSMODE <4133>`). A dash
 | `ORTHOMODE` | 0 (Off) | Boolean Read/Write | Constrains cursor movement strictly to horizontal and vertical axes (F8 toggle). Tip: Hold Shift temporarily while drawing to invert Ortho mode on the fly. |
 | `OSMODE` | 4133 | Bitmask Read/Write | Sets running Object Snap (Osnap) modes using bitcode sum (1=Endpoint, 2=Midpoint, 4=Center, 8=Node, 16=Quadrant, 32=Intersection, 64=Insertion, 128=Perpendicular, 256=Tangent, 512=Nearest, 1024=Apparent, 2048=Extension, 4096=Parallel). Tip: Add 16384 to suppress running osnaps without losing your configured bitmask. 0 turns all osnaps off. |
 | `OSNAPZ` | — | — | — |
+| `PROJMODE` | 1 | Integer Read/Write | The plane TRIM and EXTEND cut and extend in: 0 or 1=the current UCS, 2=the current view. With 2, or with a UCS aligned to the view (UCS View), objects at different depths are trimmed where they cross on screen. A UCS seen edge-on uses the view as with 2. |
 | `PDFFRAME` | 1 | Integer Read/Write | Controls underlay boundary frame display for attached PDF documents (0=hidden, 1=plotted, 2=visible but not plotted). Tip: Set to 2 to work with attached PDF underlays without visible rectangular plot borders. |
 | `PDFIMPORTFILTER` | — | — | — |
 | `PDFIMPORTIMAGEPATH` | — | — | — |
@@ -994,6 +1001,7 @@ Type a name to read it and be prompted for a new value (`OSMODE <4133>`). A dash
 | `SPLFRAME` | — | — | — |
 | `SPLINESEGS` | — | — | — |
 | `SPLINETYPE` | — | — | — |
+| `STATUSBAR` | 1 (On) | Boolean Read/Write | Shows (1) or hides (0) the status bar along the bottom of the window. Also in Interface Settings, Options › Display › Window Elements and the Quick Access User Interface menu. |
 | `STARTUP` | 3 | Integer Read/Write | Controls startup behavior when launching OCS (0=blank drawing, 1=Startup dialog box, 2=no drawing, 3=Start tab screen). Tip: Set to 0 to bypass the Start tab and immediately open a default template. |
 | `SURFACEASSOCIATIVITY` | — | — | — |
 | `SURFTYPE` | 6 (Cubic B- spline) | Integer Read/Write | Surface fitting type for smoothed polygon meshes: 5=Quadratic B-spline, 6=Cubic B- spline, 8=Bezier surface. Tip: Used with the EDGECUT and REVSURF mesh modeling tools. |

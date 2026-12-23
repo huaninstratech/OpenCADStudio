@@ -3,6 +3,7 @@
 
 use super::super::util::*;
 use super::*;
+use crate::ui::messages::IfcMsg;
 
 impl OpenCADStudio {
     /// Build the entity + resident mesh set for an imported mesh model.
@@ -26,8 +27,8 @@ impl OpenCADStudio {
         // Feature edges make the solid pickable (normal selection tests
         // B-rep-style feature edges) and give wireframe views real edges.
         let (high, low) = crate::io::meshutil::feature_edges(&set.lods[0].verts);
-        set.edge_verts = high;
-        set.edge_verts_low = low;
+        set.edge_verts = high.into();
+        set.edge_verts_low = low.into();
 
         // XDATA: one record per property (set, name, value) plus GlobalId.
         let mut extended_data = document::xdata::ExtendedData::new();
@@ -122,7 +123,7 @@ impl OpenCADStudio {
                     .await
                     .map(|h| crate::sys::handle_path(&h))
             },
-            Message::IfcExportPath,
+            |path| Message::Ifc(IfcMsg::IfcExportPath(path)),
         )
     }
 
@@ -131,7 +132,7 @@ impl OpenCADStudio {
         let i = self.active_tab;
         let mut elements = Vec::new();
         for (handle, record) in &self.tabs[i].scene.ifc_elements {
-            let Some(set) = self.tabs[i].scene.meshes.get(handle) else {
+            let Some(set) = self.tabs[i].scene.models.meshes.get(handle) else {
                 continue;
             };
             let Some(mesh) = set.lods.first() else {
@@ -139,7 +140,7 @@ impl OpenCADStudio {
             };
             let props: Vec<(String, String, String)> = self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .get_entity(*handle)
                 .map(|entity| {
                     entity
@@ -190,7 +191,7 @@ impl OpenCADStudio {
                 let text = crate::io::ifc_write::write_ifc(&model)?;
                 std::fs::write(&worker_path, text).map_err(|e| e.to_string())
             },
-            move |result| Message::IfcExportFinished(path, result),
+            move |result| Message::Ifc(IfcMsg::IfcExportFinished(path, result)),
         )
     }
 
@@ -199,7 +200,7 @@ impl OpenCADStudio {
         let progress = std::sync::Arc::new(crate::io::OpenProgressState::new(
             crate::app::OPEN_PHASE_READING,
         ));
-        self.opening = Some(crate::app::OpenProgress {
+        self.file_jobs.opening = Some(crate::app::OpenProgress {
             id: self.next_open_id(),
             name: path
                 .file_name()
@@ -273,13 +274,13 @@ impl OpenCADStudio {
         // current bounding-box centre and slide the stored placement along.
         let old_center = self.tabs[i]
             .scene
-            .meshes
+            .models.meshes
             .get(&handle)
             .and_then(|s| s.lods.first())
             .and_then(|m| Self::ifc_mesh_center(&m.verts));
         let color = self.tabs[i]
             .scene
-            .meshes
+            .models.meshes
             .get(&handle)
             .and_then(|s| s.lods.first())
             .map(|m| m.color)
@@ -310,7 +311,7 @@ impl OpenCADStudio {
             }
         }
         if let Some(document::EntityType::PolyfaceMesh(pm)) =
-            self.tabs[i].scene.document.get_entity_mut(handle)
+            self.tabs[i].scene.session.document.get_entity_mut(handle)
         {
             pm.vertices.clear();
             pm.faces.clear();
@@ -324,9 +325,9 @@ impl OpenCADStudio {
         let mut set = crate::scene::MeshLodSet::from_single(new_mesh);
         set.lods[0].name = handle.value().to_string();
         let (high, low) = crate::io::meshutil::feature_edges(&set.lods[0].verts);
-        set.edge_verts = high;
-        set.edge_verts_low = low;
-        self.tabs[i].scene.meshes.insert(handle, set);
+        set.edge_verts = high.into();
+        set.edge_verts_low = low.into();
+        self.tabs[i].scene.models.meshes.insert(handle, set);
         self.tabs[i].dirty = true;
         self.refresh_properties();
         self.command_line.push_output(&format!(
@@ -340,6 +341,7 @@ impl OpenCADStudio {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.begin_model_import_progress(&path, size);
         let progress = self
+            .file_jobs
             .opening
             .as_ref()
             .map(|p| p.state.clone())
@@ -356,7 +358,7 @@ impl OpenCADStudio {
                 crate::io::ifc::IfcImportResult::parse_ifc_with_progress(&bytes, Some(&progress))
                     .map(Box::new)
             },
-            move |result| Message::IfcImportFinished(tab_id, path, result),
+            move |result| Message::Ifc(IfcMsg::IfcImportFinished(tab_id, path, result)),
         )
     }
 
@@ -366,7 +368,7 @@ impl OpenCADStudio {
         path: std::path::PathBuf,
         result: Result<Box<crate::io::ifc::IfcImportResult>, String>,
     ) -> Task<Message> {
-        self.opening = None;
+        self.file_jobs.opening = None;
         match result {
             Err(error) => self.command_line.push_error(&format!("IMPORTIFC: {error}")),
             Ok(import) => {
@@ -398,15 +400,15 @@ impl OpenCADStudio {
                 for out in import.meshes {
                     let props = props_by_guid.get(out.guid.as_str()).copied().unwrap_or(&[]);
                     let (entity, mut set) = Self::build_mesh_import(out.mesh, &out.guid, props);
-                    set.edge_verts = out.edges.0;
-                    set.edge_verts_low = out.edges.1;
+                    set.edge_verts = out.edges.0.into();
+                    set.edge_verts_low = out.edges.1.into();
                     let handle = self.tabs[i].scene.add_entity(entity);
                     if !handle.is_null() {
                         // The pick pipeline resolves the owning entity by
                         // parsing the resident mesh's name as a handle —
                         // element names live in the IFC XDATA section instead.
                         set.lods[0].name = handle.value().to_string();
-                        self.tabs[i].scene.meshes.insert(handle, set);
+                        self.tabs[i].scene.models.meshes.insert(handle, set);
                         guid_handles.push((out.guid, handle));
                         added += 1;
                     }
@@ -429,7 +431,7 @@ impl OpenCADStudio {
                 self.tabs[i].scene.fit_all();
                 // Surface the Properties panel so the IFC Properties section
                 // (XDATA) is visible right after the import.
-                self.show_properties = true;
+                self.panels_shown.show_properties = true;
                 self.ribbon.set_properties(true);
                 self.refresh_properties();
                 self.command_line.push_output(&format!(
@@ -457,6 +459,7 @@ impl OpenCADStudio {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.begin_model_import_progress(&path, size);
         let progress = self
+            .file_jobs
             .opening
             .as_ref()
             .map(|p| p.state.clone())
@@ -476,7 +479,7 @@ impl OpenCADStudio {
                 )
                 .map(Box::new)
             },
-            move |result| Message::StepImportFinished(tab_id, path, result),
+            move |result| Message::Ifc(IfcMsg::StepImportFinished(tab_id, path, result)),
         )
     }
 
@@ -486,7 +489,7 @@ impl OpenCADStudio {
         path: std::path::PathBuf,
         result: Result<Box<crate::io::step_read::StepImportResult>, String>,
     ) -> Task<Message> {
-        self.opening = None;
+        self.file_jobs.opening = None;
         match result {
             Err(error) => self
                 .command_line
@@ -504,7 +507,7 @@ impl OpenCADStudio {
                     let handle = self.tabs[i].scene.add_entity(entity);
                     if !handle.is_null() {
                         set.lods[0].name = handle.value().to_string();
-                        self.tabs[i].scene.meshes.insert(handle, set);
+                        self.tabs[i].scene.models.meshes.insert(handle, set);
                         added += 1;
                     }
                 }
@@ -536,7 +539,7 @@ impl OpenCADStudio {
                 let bytes = std::fs::read(&worker_path).map_err(|e| e.to_string())?;
                 crate::io::ifc::properties_csv_string(&bytes)
             },
-            Message::IfcDataExportBuilt,
+            |result| Message::Ifc(IfcMsg::IfcDataExportBuilt(result)),
         )
     }
 
@@ -561,7 +564,7 @@ impl OpenCADStudio {
                             .await
                             .map(|h| crate::sys::handle_path(&h))
                     },
-                    move |picked| Message::IfcDataExportSaveResult(csv, picked),
+                    move |picked| Message::Ifc(IfcMsg::IfcDataExportSaveResult(csv, picked)),
                 )
             }
         }
@@ -579,7 +582,159 @@ impl OpenCADStudio {
         background_task(
             crate::t!("IFC data save"),
             move || std::fs::write(&worker_path, csv.as_bytes()).map_err(|e| e.to_string()),
-            move |result| Message::IfcDataWriteFinished(path, result),
+            move |result| Message::Ifc(IfcMsg::IfcDataWriteFinished(path, result)),
         )
+    }
+}
+
+
+// ─────────────────────────────────────────────────────────────────────
+// How the application handles `IfcMsg`, the messages of `crate::ui::messages`.
+
+impl OpenCADStudio {
+    pub(in crate::app::update) fn update_ifc(&mut self, msg: IfcMsg) -> Task<Message> {
+        match msg {
+            // ── IFC import ──
+            IfcMsg::IfcImport => Task::perform(
+                async {
+                    crate::sys::file_dialog()
+                        .set_title("Import IFC Model")
+                        .add_filter("IFC Files", &["ifc", "IFC"])
+                        .add_filter("All Files", &["*"])
+                        .pick_file()
+                        .await
+                        .map(|h| crate::sys::handle_path(&h))
+                },
+                |path| Message::Ifc(IfcMsg::IfcImportPath(path)),
+            ),
+
+            IfcMsg::IfcImportPath(Some(path)) => self.on_ifc_import_path_some(path),
+
+            IfcMsg::IfcImportPath(None) => Task::none(),
+
+            IfcMsg::IfcImportFinished(tab_id, path, result) => {
+                self.on_ifc_import_finished(tab_id, path, result)
+            }
+
+            // ── STEP import ──
+            IfcMsg::StepImport => Task::perform(
+                async {
+                    crate::sys::file_dialog()
+                        .set_title("Import STEP Model")
+                        .add_filter("STEP Files", &["step", "stp", "STEP", "STP"])
+                        .add_filter("All Files", &["*"])
+                        .pick_file()
+                        .await
+                        .map(|h| crate::sys::handle_path(&h))
+                },
+                |path| Message::Ifc(IfcMsg::StepImportPath(path)),
+            ),
+
+            IfcMsg::StepImportPath(Some(path)) => self.on_step_import_path_some(path),
+
+            IfcMsg::StepImportPath(None) => Task::none(),
+
+            IfcMsg::StepImportFinished(tab_id, path, result) => {
+                self.on_step_import_finished(tab_id, path, result)
+            }
+
+            // ── IFC property extraction ──
+            IfcMsg::IfcDataExport => Task::perform(
+                async {
+                    crate::sys::file_dialog()
+                        .set_title("Select an IFC file to extract data from")
+                        .add_filter("IFC Files", &["ifc", "IFC"])
+                        .add_filter("All Files", &["*"])
+                        .pick_file()
+                        .await
+                        .map(|h| crate::sys::handle_path(&h))
+                },
+                |path| Message::Ifc(IfcMsg::IfcDataExportSource(path)),
+            ),
+
+            IfcMsg::IfcDataExportSource(Some(path)) => self.on_ifc_data_source_some(path),
+
+            IfcMsg::IfcDataExportSource(None) => Task::none(),
+
+            IfcMsg::IfcDataExportBuilt(result) => self.on_ifc_data_built(result),
+
+            IfcMsg::IfcDataExportSaveResult(csv, picked) => self.on_ifc_data_save(csv, picked),
+
+            IfcMsg::IfcDataWriteFinished(path, result) => {
+                match result {
+                    Ok(()) => self
+                        .command_line
+                        .push_output(&format!("IFCDATA: report written to {}", path.display())),
+                    Err(error) => self.command_line.push_error(&format!("IFCDATA: {error}")),
+                }
+                Task::none()
+            }
+
+            // ── Generic mesh import ──
+            IfcMsg::Import => Task::perform(
+                async {
+                    crate::sys::file_dialog()
+                        .set_title("Import IFC / STEP / OBJ Model")
+                        .add_filter(
+                            "Mesh Models",
+                            &["ifc", "IFC", "step", "stp", "STEP", "STP", "obj", "OBJ"],
+                        )
+                        .add_filter("All Files", &["*"])
+                        .pick_file()
+                        .await
+                        .map(|h| crate::sys::handle_path(&h))
+                },
+                |path| Message::Ifc(IfcMsg::ImportByPath(path)),
+            ),
+
+            IfcMsg::ImportByPath(Some(path)) => {
+                let ext = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                match ext.as_str() {
+                    "ifc" | "ifczip" => self.on_ifc_import_path_some(path),
+                    "stp" | "step" => self.on_step_import_path_some(path),
+                    "obj" => self.on_obj_import_path_some(path),
+                    _ => {
+                        self.command_line.push_error(&format!(
+                            "IMPORT: unsupported model format .{ext} (use IFC, STEP or OBJ)"
+                        ));
+                        Task::none()
+                    }
+                }
+            }
+
+            IfcMsg::ImportByPath(None) => Task::none(),
+
+            IfcMsg::IfcExport => self.on_ifc_export(),
+            IfcMsg::IfcExportPath(Some(path)) => self.on_ifc_export_path_some(path),
+            IfcMsg::IfcExportPath(None) => Task::none(),
+            IfcMsg::IfcExportFinished(path, result) => {
+                match result {
+                    Ok(()) => self
+                        .command_line
+                        .push_output(&format!("EXPORTIFC: model written to {}", path.display())),
+                    Err(error) => self.command_line.push_error(&format!("EXPORTIFC: {error}")),
+                }
+                Task::none()
+            }
+            IfcMsg::IfcSelectLevel(level) => {
+                self.ifc_select_level = level;
+                Task::none()
+            }
+
+            IfcMsg::IfcTreeSelect(guid) => {
+                let i = self.active_tab;
+                let Some(handle) = self.tabs[i].scene.ifc_handle_by_guid.get(&guid).copied() else {
+                    return Task::none();
+                };
+                self.tabs[i].scene.session.deselect_all();
+                self.tabs[i].scene.select_entity(handle, false);
+                self.tabs[i].dirty = true;
+                self.refresh_properties();
+                Task::none()
+            }
+        }
     }
 }

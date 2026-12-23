@@ -180,7 +180,7 @@ impl OpenCADStudio {
     /// the drawing, so undo, another drawing and a file just opened are
     /// right (#2610).
     pub(in crate::app) fn load_layer_filters(&mut self, i: usize) {
-        let stored = super::layer_filter_store::stored_layer_filters(&self.tabs[i].scene.document);
+        let stored = super::layer_filter_store::stored_layer_filters(&self.tabs[i].scene.session.document);
         fn build(
             parent: Option<&str>,
             stored: &[super::layer_filter_store::StoredLayerFilter],
@@ -223,7 +223,7 @@ impl OpenCADStudio {
                 });
             }
         }
-        self.layer_filters = filters;
+        self.layer_manager.layer_filters = filters;
     }
 
     /// Write the session's layer filters into the drawing, one undo step
@@ -244,13 +244,13 @@ impl OpenCADStudio {
             }
         }
         let mut wanted = Vec::new();
-        flatten(&self.layer_filters, None, &mut wanted);
-        let document = &self.tabs[i].scene.document;
+        flatten(&self.layer_manager.layer_filters, None, &mut wanted);
+        let document = &self.tabs[i].scene.session.document;
         if super::layer_filter_store::stored_layer_filters(document) == wanted {
             return;
         }
         self.push_undo_snapshot(i, label);
-        super::layer_filter_store::write_layer_filters(&mut self.tabs[i].scene.document, &wanted);
+        super::layer_filter_store::write_layer_filters(&mut self.tabs[i].scene.session.document, &wanted);
         self.tabs[i].dirty = true;
     }
 
@@ -296,7 +296,7 @@ impl OpenCADStudio {
     fn matching_layers(&self, i: usize, filter: &LayerFilter) -> Vec<String> {
         self.tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .iter()
             .filter(|layer| filter.matches(layer))
@@ -305,19 +305,19 @@ impl OpenCADStudio {
     }
 
     fn find_layer_filter(&self, name: &str) -> Option<usize> {
-        self.layer_filters
+        self.layer_manager.layer_filters
             .iter()
             .position(|filter| filter.name.eq_ignore_ascii_case(name))
     }
 
     fn list_layer_filters(&mut self, i: usize) {
-        if self.layer_filters.is_empty() {
+        if self.layer_manager.layer_filters.is_empty() {
             self.command_line
                 .push_output(crate::t!("No layer filters.").as_ref());
             return;
         }
         let lines: Vec<String> = self
-            .layer_filters
+            .layer_manager.layer_filters
             .iter()
             .map(|filter| {
                 format!(
@@ -349,8 +349,8 @@ impl OpenCADStudio {
         };
         let matches = self.matching_layers(i, &filter).len();
         match self.find_layer_filter(name) {
-            Some(index) => self.layer_filters[index] = filter,
-            None => self.layer_filters.push(filter),
+            Some(index) => self.layer_manager.layer_filters[index] = filter,
+            None => self.layer_manager.layer_filters.push(filter),
         }
         self.command_line.push_output(
             crate::tf!(
@@ -410,9 +410,9 @@ impl OpenCADStudio {
                 return;
             }
         };
-        self.layer_filters[index].predicates.push(predicate);
-        let matches = self.matching_layers(i, &self.layer_filters[index]).len();
-        let count = self.layer_filters[index].predicates.len();
+        self.layer_manager.layer_filters[index].predicates.push(predicate);
+        let matches = self.matching_layers(i, &self.layer_manager.layer_filters[index]).len();
+        let count = self.layer_manager.layer_filters[index].predicates.len();
         self.command_line.push_output(
             crate::tf!(
                 "LAYERFILTER: '{}' has {} predicate(s), {} layer(s) match.",
@@ -433,7 +433,7 @@ impl OpenCADStudio {
         };
         let Some(child_filter) = self
             .find_layer_filter(child)
-            .map(|index| self.layer_filters[index].clone())
+            .map(|index| self.layer_manager.layer_filters[index].clone())
         else {
             self.command_line
                 .push_error(crate::tf!("LAYERFILTER: '{}' not found.", child).as_ref());
@@ -444,9 +444,9 @@ impl OpenCADStudio {
                 .push_error(crate::tf!("LAYERFILTER: '{}' not found.", parent).as_ref());
             return;
         };
-        self.layer_filters[parent_index].children.push(child_filter);
+        self.layer_manager.layer_filters[parent_index].children.push(child_filter);
         let matches = self
-            .matching_layers(i, &self.layer_filters[parent_index])
+            .matching_layers(i, &self.layer_manager.layer_filters[parent_index])
             .len();
         self.command_line.push_output(
             crate::tf!(
@@ -466,7 +466,7 @@ impl OpenCADStudio {
         };
         let Some(filter) = self
             .find_layer_filter(name)
-            .map(|index| self.layer_filters[index].clone())
+            .map(|index| self.layer_manager.layer_filters[index].clone())
         else {
             self.command_line
                 .push_error(crate::tf!("LAYERFILTER: '{}' not found.", name).as_ref());
@@ -493,7 +493,7 @@ impl OpenCADStudio {
         };
         match self.find_layer_filter(name) {
             Some(index) => {
-                self.layer_filters.remove(index);
+                self.layer_manager.layer_filters.remove(index);
                 self.command_line
                     .push_output(crate::tf!("LAYERFILTER: '{}' removed.", name).as_ref());
             }
@@ -515,7 +515,7 @@ impl OpenCADStudio {
         };
         let Some(filter) = self
             .find_layer_filter(name)
-            .map(|index| self.layer_filters[index].clone())
+            .map(|index| self.layer_manager.layer_filters[index].clone())
         else {
             self.command_line
                 .push_error(crate::tf!("LAYERFILTER: '{}' not found.", name).as_ref());
@@ -605,7 +605,7 @@ impl LayerRefreshBenchHarness {
     fn new_app() -> OpenCADStudio {
         let mut app = OpenCADStudio::new();
         app.apply_config(crate::app::config::AppConfig::default());
-        app.last_saved_config = Some(app.current_config());
+        app.lifecycle.last_saved_config = Some(app.current_config());
         app
     }
 
@@ -620,12 +620,12 @@ impl LayerRefreshBenchHarness {
         for k in 0..layers {
             let name = format!("LAYER_{k:04}");
             let mut layer = document::tables::Layer::new(&name);
-            layer.handle = app.tabs[i].scene.document.allocate_handle();
+            layer.handle = app.tabs[i].scene.session.document.allocate_handle();
             layer.color = Color::Index((k % 7 + 1) as u8);
             layer.line_type = if k % 2 == 0 { "Continuous" } else { "Dashed" }.to_string();
             layer.description = format!("bench layer {k} description text");
             layer.is_plottable = k % 3 != 0;
-            let _ = app.tabs[i].scene.document.layers.add(layer);
+            let _ = app.tabs[i].scene.session.document.layers.add(layer);
             names.push(name);
         }
         let mut handles = Vec::with_capacity(entities);
@@ -638,7 +638,7 @@ impl LayerRefreshBenchHarness {
             handles.push(app.tabs[i].scene.add_entity(EntityType::Line(line)));
         }
         for h in handles.iter().take(selected) {
-            app.tabs[i].scene.selected.insert(*h);
+            app.tabs[i].scene.session.selection_set.selected.insert(*h);
         }
         let mut built = Vec::with_capacity(filters);
         for f in 0..filters {
@@ -649,10 +649,10 @@ impl LayerRefreshBenchHarness {
                 ..Default::default()
             });
         }
-        app.layer_filters = built;
+        app.layer_manager.layer_filters = built;
         app.persist_layer_filters(i, "BENCH FILTERS");
-        app.show_layers = true;
-        app.dock.float(crate::ui::dock::FloatPanel::new(
+        app.panels_shown.show_layers = true;
+        app.dock_ui.dock.float(crate::ui::dock::FloatPanel::new(
             crate::ui::dock::PanelId::Layers,
             50.0,
             50.0,
@@ -696,7 +696,7 @@ impl LayerRefreshBenchHarness {
     fn layer_count(&self) -> usize {
         self.0.tabs[self.0.active_tab]
             .scene
-            .document
+            .session.document
             .layers
             .iter()
             .count()

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::modules::insert::dgn_import::{
-    DgnImportError, DgnImportOptions, DgnImportRequest, PreparedImport,
+    BuiltImport, DgnImportError, DgnImportOptions, DgnImportRequest, PreparedImport,
 };
 
 fn optional_string<'a>(req: &'a Value, key: &str) -> Result<Option<&'a str>, Value> {
@@ -110,27 +110,48 @@ impl OpenCADStudio {
                 return Task::none();
             }
         };
-        let i = if request.current_drawing {
-            let Some(i) = self.import_target(tab_id, generation) else {
-                self.set_control_failure(failure(
-                    "document_closed",
-                    "The drawing to import into was closed or replaced during the read",
-                ));
-                return Task::none();
-            };
-            i
-        } else {
-            self.active_tab
+        // Into a new drawing: built off the UI thread, and the operation
+        // settles when it is in (`finish_control_dgn_build`).
+        if !request.current_drawing {
+            return self.build_dgn_import(request, prepared, true);
+        }
+        let Some(i) = self.import_target(tab_id, generation) else {
+            self.set_control_failure(failure(
+                "document_closed",
+                "The drawing to import into was closed or replaced during the read",
+            ));
+            return Task::none();
         };
-        let result_path = request.path.clone();
-        let canonical_model = request.model.clone();
         let (task, entities) = self.place_dgn_import(i, &request, prepared);
+        self.set_dgn_import_result(&request, entities);
+        task
+    }
+
+    /// The end of the operation's import into a new drawing: the drawing
+    /// built off the UI thread is installed, the operation follows the tab
+    /// that holds it (another new one when the drawing it was built for was
+    /// closed or changed meanwhile), and its result is set.
+    pub(in crate::app) fn finish_control_dgn_build(
+        &mut self,
+        tab_id: u64,
+        generation: u64,
+        undo_steps: usize,
+        request: DgnImportRequest,
+        built: BuiltImport,
+    ) -> Task<Message> {
+        let (task, i, entities) =
+            self.finish_dgn_import_build(tab_id, generation, undo_steps, &request, built);
+        self.control_follow_document(i);
+        self.set_dgn_import_result(&request, entities);
+        task
+    }
+
+    fn set_dgn_import_result(&mut self, request: &DgnImportRequest, entities: usize) {
         self.set_control_result(json!({
             "entities": entities,
-            "model": canonical_model,
-            "path": result_path,
+            "model": request.model,
+            "path": request.path,
         }));
-        task
     }
 }
 
@@ -219,7 +240,7 @@ mod tests {
         let mut census = BTreeMap::new();
         let mut serialized = Vec::new();
         for entity in scene
-            .document
+            .session.document
             .entities()
             .filter(|entity| entity.common().owner_handle == space)
         {
@@ -325,7 +346,7 @@ mod tests {
             .any(|name| name.eq_ignore_ascii_case("LINE")));
         assert_eq!(direct_census, legacy_census);
         let scene = &direct.tabs[direct.active_tab].scene;
-        let line = scene.document.entities().find_map(|entity| match entity {
+        let line = scene.session.document.entities().find_map(|entity| match entity {
             document::EntityType::Line(line) => Some(line),
             _ => None,
         });
@@ -350,7 +371,7 @@ mod tests {
                 app.tabs.len(),
                 tab.id,
                 tab.edit_revision,
-                tab.scene.geometry_epoch,
+                tab.scene.epochs.geometry_epoch,
                 tab.history.undo_stack.len(),
                 tab.active_cmd.is_some(),
                 entity_census(app),
@@ -446,6 +467,89 @@ mod tests {
         );
     }
 
+    /// Drives the operation's `task` up to the end of its read, lets
+    /// `meanwhile` change the app while the new drawing is built, then
+    /// drives the rest.
+    fn build_with(
+        app: &mut OpenCADStudio,
+        task: Task<Message>,
+        meanwhile: impl FnOnce(&mut OpenCADStudio),
+    ) {
+        use iced::futures::StreamExt;
+        let mut stream = iced_runtime::task::into_stream(task).expect("a task");
+        let next = |stream: &mut _| loop {
+            match iced::futures::executor::block_on(StreamExt::next(stream)) {
+                Some(iced_runtime::Action::Output(message)) => return Some(message),
+                Some(_) => {}
+                None => return None,
+            }
+        };
+        let read = next(&mut stream).expect("the read's message");
+        let build = app.update(read);
+        meanwhile(app);
+        app.drive_headless_task(build).expect("the build");
+        while let Some(message) = next(&mut stream) {
+            let task = app.update(message);
+            app.drive_headless_task(task).expect("the rest");
+        }
+    }
+
+    /// The new drawing an import was built for was changed or closed during
+    /// the build: the import goes into another new drawing, which the
+    /// request follows, and the changed one is left alone.
+    #[test]
+    fn the_operation_follows_the_drawing_its_import_went_into() {
+        for (case, close) in [("changed", false), ("closed", true)] {
+            let mut app = fresh_drawing();
+            let _settings = import_settings(0);
+            let path = format!("memory://dgn-op-{case}-{}.dgn", std::process::id());
+            crate::scene::model::pdf_raster::register_source(
+                &path,
+                std::sync::Arc::new(minimal_v7_line()),
+            );
+            let document_id = app.tabs[app.active_tab].id;
+            let request_id = format!("dgn-op-{case}");
+            let (_, task) = app.control_request(json!({
+                "protocol":1,"op":"dgn_import","request_id":request_id,
+                "document_id":document_id,"path":path,
+            }));
+            let mut built_for = 0;
+            build_with(&mut app, task, |app| {
+                let i = app.active_tab;
+                built_for = app.tabs[i].id;
+                assert_ne!(built_for, document_id, "{case}: the new drawing is open");
+                if close {
+                    let _ = app.update(Message::Tab(TabMsg::Close(built_for)));
+                } else {
+                    app.tabs[i].dirty = true;
+                }
+            });
+            let settled = settled(&app, &request_id);
+            assert_eq!(settled["ok"], true, "{case}: {settled}");
+            assert_eq!(settled["result"]["entities"], 1, "{case}: {settled}");
+            let holder = app.tabs[app.active_tab].id;
+            assert_ne!(holder, built_for, "{case}: another new drawing");
+            assert_eq!(
+                settled["state"]["document_id"].as_u64(),
+                Some(holder),
+                "{case}: the request follows the drawing with the import"
+            );
+            let lines = |i: usize| {
+                app.tabs[i]
+                    .scene
+                    .session
+                    .document
+                    .entities()
+                    .filter(|e| matches!(e, document::EntityType::Line(_)))
+                    .count()
+            };
+            assert_eq!(lines(app.active_tab), 1, "{case}");
+            if let Some(i) = app.tabs.iter().position(|t| t.id == built_for) {
+                assert_eq!(lines(i), 0, "{case}: the changed drawing is left alone");
+            }
+        }
+    }
+
     /// An import into the current drawing fails with `document_closed`
     /// when that drawing was replaced during the read, and places nothing.
     #[test]
@@ -538,7 +642,7 @@ mod tests {
         let task = app.update(message);
         app.drive_headless_task(task).expect("the operation's task");
         assert!(on_worker, "the worker writes the drawing");
-        let document = &app.tabs[app.active_tab].scene.document;
+        let document = &app.tabs[app.active_tab].scene.session.document;
         assert!(document.block_records.get("site - Default").is_some());
         assert!(
             document
@@ -563,6 +667,7 @@ mod tests {
             document_id: None,
             origin_document: app.tabs[app.active_tab].id,
             geometry_revision: 0,
+            undo_depth: 0,
             result: json!({}),
             cancelled: false,
             failure: None,

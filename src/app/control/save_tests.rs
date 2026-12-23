@@ -3,6 +3,10 @@ use crate::app::{ModalKind, SaveContinuation, SavePurpose};
 use crate::io::edit_lock::FileFingerprint;
 use serde_json::json;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use crate::ui::messages::ControlMsg;
+#[cfg(unix)]
+use crate::ui::messages::SaveMsg;
 
 struct Scratch(PathBuf);
 
@@ -47,7 +51,7 @@ fn open_drawing(path: &Path, windowed: bool) -> OpenCADStudio {
 
 fn reopen_drawing(path: &Path, windowed: bool) -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
-    app.backup_on_save = false;
+    app.prefs.backup_on_save = false;
     let opened = request(&mut app, json!({"op":"open","path":path}));
     assert_eq!(opened["ok"], true, "{opened}");
     let tab = &app.tabs[app.active_tab];
@@ -63,7 +67,7 @@ fn reopen_drawing(path: &Path, windowed: bool) -> OpenCADStudio {
             crate::ui::wrap_bar::dropdown_bounds(crate::app::view::VIEWPORT_CAPTURE_BOUNDS_ID)
                 .is_none()
         );
-        app.main_window = Some(iced::window::Id::unique());
+        app.windows.main_window = Some(iced::window::Id::unique());
     }
     app
 }
@@ -97,7 +101,7 @@ fn control_save_current_path_preserves_the_opening_fingerprint() {
         assert_eq!(saved["ok"], false, "{saved}");
         if windowed {
             assert_eq!(app.active_modal, Some(ModalKind::ExternalChange));
-            assert_eq!(app.pending_external_change.as_ref().unwrap().path, path);
+            assert_eq!(app.pending.pending_external_change.as_ref().unwrap().path, path);
         } else {
             assert_eq!(saved["code"], "save_failed", "{saved}");
         }
@@ -132,14 +136,14 @@ fn control_save_current_path_respects_another_editors_lock() {
         );
         assert!(app.tabs[i].edit_lock_conflict);
         if windowed {
-            app.main_window = Some(iced::window::Id::unique());
+            app.windows.main_window = Some(iced::window::Id::unique());
         }
         edit(&mut app);
         let saved = request(&mut app, json!({"op":"save","path":path,"overwrite":true}));
         assert_eq!(saved["ok"], false, "{saved}");
         if windowed {
             assert_eq!(app.active_modal, Some(ModalKind::FileInUse));
-            assert_eq!(app.pending_save_failure.as_ref().unwrap().path, path);
+            assert_eq!(app.pending.pending_save_failure.as_ref().unwrap().path, path);
         }
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(app.tabs[i].dirty);
@@ -147,7 +151,7 @@ fn control_save_current_path_respects_another_editors_lock() {
         // A lock conflict on A must still allow the edited copy to escape
         // to a new destination B, without touching the owner's A.
         app.active_modal = None;
-        app.pending_save_failure = None;
+        app.pending.pending_save_failure = None;
         let copy = scratch.0.join("copy.dxf");
         let saved = request(&mut app, json!({"op":"save","path":copy}));
         assert_eq!(saved["ok"], true, "{saved}");
@@ -199,7 +203,7 @@ fn control_save_different_existing_path_requires_explicit_overwrite() {
         let loaded = crate::io::load_file(&destination).unwrap();
         assert_eq!(
             loaded.entities().count(),
-            tab.scene.document.entities().count()
+            tab.scene.session.document.entities().count()
         );
     }
 }
@@ -216,7 +220,7 @@ fn control_save_after_native_save_as_cannot_replace_the_previous_path() {
     let task = app.queue_native_save(
         i,
         destination.clone(),
-        app.tabs[i].scene.document.version,
+        app.tabs[i].scene.session.document.version,
         SavePurpose::SaveAs,
         SaveContinuation::None,
         true,
@@ -351,13 +355,13 @@ fn control_save_file_alias_preserves_the_target_and_symlink() {
                     std::fs::read(&alias).unwrap()
                 );
                 assert!(!app.tabs[app.active_tab].dirty);
-                let count = app.tabs[app.active_tab].scene.document.entities().count();
+                let count = app.tabs[app.active_tab].scene.session.document.entities().count();
                 drop(app);
                 let reopened = reopen_drawing(source, false);
                 assert_eq!(
                     reopened.tabs[reopened.active_tab]
                         .scene
-                        .document
+                        .session.document
                         .entities()
                         .count(),
                     count
@@ -404,7 +408,7 @@ fn control_save_missing_current_file_through_directory_alias_keeps_fingerprint()
 
 #[cfg(unix)]
 fn add_relative_xref(app: &mut OpenCADStudio, saved: &str) {
-    let doc = &mut app.tabs[app.active_tab].scene.document;
+    let doc = &mut app.tabs[app.active_tab].scene.session.document;
     let mut record = document::tables::BlockRecord::new("SAVE_ALIAS_REF");
     record.flags.is_xref = true;
     record.xref_path = saved.to_string();
@@ -419,7 +423,7 @@ fn assert_relative_xref(app: &OpenCADStudio, saved: &str, expected: &Path) {
     let tab = &app.tabs[app.active_tab];
     let record = tab
         .scene
-        .document
+        .session.document
         .block_records
         .get("SAVE_ALIAS_REF")
         .unwrap();
@@ -565,10 +569,10 @@ fn control_save_file_alias_refuses_retargeting_before_worker_or_completion() {
                 let iced_runtime::Action::Output(message) = action else {
                     panic!("expected a control output");
                 };
-                let crate::app::Message::ControlStep(_, step) = &message else {
+                let crate::app::Message::Control(ControlMsg::Step(_, step)) = &message else {
                     panic!("expected the tracked control step");
                 };
-                let crate::app::Message::SaveFinished(outcome) = step.as_ref() else {
+                let crate::app::Message::Save(SaveMsg::Finished(outcome)) = step.as_ref() else {
                     panic!("expected the native save completion inside ControlStep");
                 };
                 assert!(outcome.result.is_ok(), "{:?}", outcome.result);

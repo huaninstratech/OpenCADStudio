@@ -62,11 +62,12 @@ pub(super) fn message_name(debug: &str) -> String {
     name
 }
 
-/// The messages that carry a line of the command line.
-const COMMAND_LINES: [&str; 2] = ["ScriptLine", "CommandInput"];
+/// The messages that carry a line of the command line, as their `Debug`
+/// text starts.
+const COMMAND_LINES: [&str; 2] = ["Script(Line", "CommandInput"];
 
 /// The command that a command line message starts: the first word of its
-/// text (`ScriptLine("tilemode 0")` gives `TILEMODE`).
+/// text (`Script(Line("tilemode 0"))` gives `TILEMODE`).
 pub(super) fn command_word(debug: &str) -> Option<String> {
     let (variant, rest) = debug.split_once("(\"")?;
     if !COMMAND_LINES.contains(&variant) {
@@ -163,7 +164,7 @@ fn inner_answered(depth: u32) -> bool {
 }
 
 fn record_open(tab: &crate::app::DocumentTab) -> bool {
-    tab.history.pending.is_some() || tab.scene.is_recording_undo()
+    tab.history.pending.is_some() || tab.scene.session.is_recording_undo()
 }
 
 fn begin(app: &OpenCADStudio, name: String) -> Frame {
@@ -180,7 +181,7 @@ fn begin(app: &OpenCADStudio, name: String) -> Frame {
             .iter()
             .map(|tab| TabBefore {
                 id: tab.id,
-                document: tab.scene.document.clone(),
+                document: tab.scene.session.document.clone(),
                 undo_len: tab.history.undo_stack.len(),
                 redo_len: tab.history.redo_stack.len(),
                 edit_revision: tab.edit_revision,
@@ -307,7 +308,7 @@ pub(super) fn check(
         let Some(tab) = app.tabs.iter_mut().find(|tab| tab.id == before.id) else {
             continue;
         };
-        let Some(what) = difference(&mut before.document, &mut tab.scene.document) else {
+        let Some(what) = difference(&mut before.document, &mut tab.scene.session.document) else {
             continue;
         };
         let evidence = Evidence {

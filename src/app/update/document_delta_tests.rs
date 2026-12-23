@@ -53,6 +53,8 @@ use document::EntityType;
 use ocs_plugin_api::host::DocumentDeltaSnapshot;
 
 use crate::app::{Message, OpenCADStudio};
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::HistoryMsg;
 
 fn app() -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
@@ -125,7 +127,7 @@ fn document_delta_built_in_line_create_dispatches_added() {
     // message boundary (the boundary publisher runs at the end of update()).
     app.automation_op(r#"{"op":"run","cmd":"LINE 0,0 10,0"}"#);
     let i = tab(&app);
-    let epoch = app.tabs[i].scene.geometry_epoch;
+    let epoch = app.tabs[i].scene.epochs.geometry_epoch;
 
     let log = dispatch_log();
     let deltas = parse_boundary_deltas(&log);
@@ -259,7 +261,7 @@ fn document_delta_undo_redo_flips_a_created_entity_between_deleted_and_added() {
     let _ = dispatch_log();
 
     // The real undo message path: undo of the creation = the handle leaves.
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     let deltas = boundary_deltas_drained();
     assert_eq!(
         deltas
@@ -271,7 +273,7 @@ fn document_delta_undo_redo_flips_a_created_entity_between_deleted_and_added() {
     );
 
     // Redo re-creates it: the same handle rides back as added.
-    let _ = app.update(Message::Redo);
+    let _ = app.update(Message::History(HistoryMsg::Redo));
     let deltas = boundary_deltas_drained();
     assert_eq!(
         deltas
@@ -356,7 +358,7 @@ fn document_delta_plugin_writes_report_equivalent_deltas() {
     );
 
     // update_entity → ~1 (the same handle, modified).
-    let Some(EntityType::Line(mut moved)) = app.tabs[i].scene.document.get_entity(handle).cloned()
+    let Some(EntityType::Line(mut moved)) = app.tabs[i].scene.session.document.get_entity(handle).cloned()
     else {
         panic!("the plugin line exists");
     };
@@ -406,7 +408,7 @@ fn document_delta_plugin_entity_kinds_match_the_journal_replay_exactly() {
 fn document_delta_interleaved_tab_edits_stay_scoped_to_their_tab() {
     let mut app = app();
     let i = tab(&app);
-    let _ = app.update(Message::TabNew);
+    let _ = app.update(Message::Tab(TabMsg::New));
     let other = tab(&app);
     assert_ne!(
         app.tabs[i].id, app.tabs[other].id,
@@ -426,9 +428,9 @@ fn document_delta_interleaved_tab_edits_stay_scoped_to_their_tab() {
     // TabNew made the fresh tab active. Switch back to tab A: the switch
     // settles A's exact-empty boundary; then A's edit publishes its own +1;
     // the same round-trip for tab B.
-    let _ = app.update(Message::TabSwitch(i));
+    let _ = app.update(Message::Tab(TabMsg::Switch(i)));
     app.automation_op(r#"{"op":"run","cmd":"LINE 0,0 10,0"}"#);
-    let _ = app.update(Message::TabSwitch(other));
+    let _ = app.update(Message::Tab(TabMsg::Switch(other)));
     app.automation_op(r#"{"op":"run","cmd":"LINE 0,0 2,0"}"#);
 
     let log = dispatch_log();
@@ -607,7 +609,7 @@ fn document_delta_snapshot_correlation_matches_the_document_changed_v4_version()
         .scene
         .add_entity(line([0.0, 5.0, 0.0], [4.0, 5.0, 0.0]));
     assert!(!handle.is_null());
-    let doc = &app.tabs[i].scene.document;
+    let doc = &app.tabs[i].scene.session.document;
     let correlation: DocumentDeltaSnapshot =
         crate::plugin::v4_support::publish_document_view_v4(tab_id, doc)
             .expect("the V4 publish succeeds")
@@ -687,7 +689,7 @@ fn document_delta_plugin_record_writes_reach_the_delta() {
 
     // Exact tuple counterpart through the real boundary take: the records
     // the boundary drained are the (entity, app) pairs the write marked.
-    let epoch = app.tabs[i].scene.geometry_epoch;
+    let epoch = app.tabs[i].scene.epochs.geometry_epoch;
     app.tabs[i].mark_plugin_record_dirty(handle, "PLUGIN".to_string(), epoch);
     let boundary = app.tabs[i].take_document_boundary(None, false);
     assert_eq!(

@@ -78,7 +78,7 @@ impl Rig {
             let sections = self.app.graph_all_sections(self.i);
             let view = self.app.tabs[self.i]
                 .graph
-                .view(sections, self.app.node_graph_links);
+                .view(sections, self.app.prefs.node_graph_links, false);
             let cache = self.cache.take().expect("cache");
             let mut ui =
                 UserInterface::build(view, Size::new(1200.0, 800.0), cache, &mut self.renderer);
@@ -106,7 +106,7 @@ impl Rig {
         let sections = self.app.graph_all_sections(self.i);
         let view = self.app.tabs[self.i]
             .graph
-            .view(sections, self.app.node_graph_links);
+            .view(sections, self.app.prefs.node_graph_links, false);
         let cache = self.cache.take().expect("cache");
         let mut ui =
             UserInterface::build(view, Size::new(1200.0, 800.0), cache, &mut self.renderer);
@@ -218,7 +218,7 @@ impl Rig {
     /// The location of a Point object node's entity.
     fn location(&self, id: NodeId) -> [f64; 3] {
         let handle = self.app.tabs[self.i].graph.ui[&id].handles[0];
-        match self.app.tabs[self.i].scene.document.get_entity(handle) {
+        match self.app.tabs[self.i].scene.session.document.get_entity(handle) {
             Some(EntityType::Point(point)) => {
                 [point.location.x, point.location.y, point.location.z]
             }
@@ -638,7 +638,9 @@ fn coordinate_groups_refuse_text_on_commit() {
 fn object_number_fields_take_what_the_panel_takes() {
     for (text, expected) in [
         ("2*3", 6.0),
-        ("5'6\"", 66.0),
+        // Feet and inch marks convert to the drawing's unit: 66 inches in
+        // the new drawing's metres.
+        ("5'6\"", 1.6764),
         ("-12.75", -12.75),
         ("-2*3.5", -7.0),
     ] {
@@ -698,7 +700,7 @@ fn every_number_row_accepts_its_own_display() {
     let mut rig = Rig::new();
     let mut refused = Vec::new();
     for kind in crate::ui::node_graph::object_kinds() {
-        let Some(_) = kind.entity(&rig.app.tabs[rig.i].scene.document) else {
+        let Some(_) = kind.entity(&rig.app.tabs[rig.i].scene.session.document) else {
             continue;
         };
         let id = rig.object(*kind, Point::new(40.0, 40.0));
@@ -1320,4 +1322,224 @@ fn the_picker_and_the_readers_list_replace_each_other() {
     // Switching the mode closes it.
     rig.links(LinkDisplay::Wires);
     assert!(rig.app.tabs[rig.i].graph.readers.is_none());
+}
+
+// Renaming nodes (#3141 follow-up).
+
+impl Rig {
+    fn name(&self, id: NodeId) -> Option<String> {
+        self.app.tabs[self.i].graph.ui[&id].name.clone()
+    }
+
+    fn title(&self, id: NodeId) -> String {
+        let graph = &self.app.tabs[self.i].graph;
+        graph.title(graph.engine.node(id).expect("node"))
+    }
+
+    fn rename(&mut self, id: NodeId, typed: &str) {
+        let _ = self.app.on_graph(GraphMsg::RenameStart(id));
+        let _ = self.app.on_graph(GraphMsg::RenameInput(typed.to_owned()));
+        let _ = self.app.on_graph(GraphMsg::RenameCommit);
+    }
+}
+
+#[test]
+fn double_clicking_a_title_renames_the_node() {
+    let mut rig = Rig::new();
+    let range = rig.op("Range", Point::new(40.0, 40.0));
+    let header = rig.header(range);
+    rig.click(header);
+    rig.click(header);
+    let graph = &rig.app.tabs[rig.i].graph;
+    assert_eq!(graph.renaming, Some((range, "Range".to_owned())));
+    assert!(
+        graph.drag.is_none(),
+        "the double-click does not drag the card"
+    );
+
+    // Trimmed as it is kept.
+    let _ = rig
+        .app
+        .on_graph(GraphMsg::RenameInput("  Stations  ".to_owned()));
+    let _ = rig.app.on_graph(GraphMsg::RenameCommit);
+    assert_eq!(rig.name(range).as_deref(), Some("Stations"));
+    assert_eq!(rig.title(range), "Stations");
+    assert!(rig.app.tabs[rig.i].graph.renaming.is_none());
+
+    // One undo step brings the default back.
+    let _ = rig.app.automation_op(r#"{"op":"undo"}"#);
+    assert_eq!(rig.name(range), None);
+    assert_eq!(rig.title(range), "Range");
+}
+
+#[test]
+fn esc_in_the_title_keeps_the_old_name() {
+    let mut rig = Rig::new();
+    let range = rig.op("Range", Point::new(40.0, 40.0));
+    rig.rename(range, "Stations");
+    let header = rig.header(range);
+    rig.click(header);
+    rig.click(header);
+    // Into the field, then away with Esc.
+    rig.click(header);
+    rig.typed("Other");
+    rig.key(Named::Escape);
+    assert!(rig.app.tabs[rig.i].graph.renaming.is_none());
+    assert_eq!(rig.name(range).as_deref(), Some("Stations"));
+}
+
+#[test]
+fn a_press_elsewhere_keeps_the_typed_name() {
+    let mut rig = Rig::new();
+    let range = rig.op("Range", Point::new(40.0, 40.0));
+    let _ = rig.app.on_graph(GraphMsg::RenameStart(range));
+    let _ = rig
+        .app
+        .on_graph(GraphMsg::RenameInput("Stations".to_owned()));
+    rig.click(Point::new(800.0, 600.0));
+    assert_eq!(rig.name(range).as_deref(), Some("Stations"));
+}
+
+#[test]
+fn an_empty_name_goes_back_to_the_default() {
+    let mut rig = Rig::new();
+    let range = rig.op("Range", Point::new(40.0, 40.0));
+    rig.rename(range, "Stations");
+    rig.rename(range, "   ");
+    assert_eq!(rig.name(range), None);
+    assert_eq!(rig.title(range), "Range");
+    // An unchanged name makes no undo step: one undo removes the rename.
+    rig.rename(range, "Stations");
+    rig.rename(range, "Stations");
+    let _ = rig.app.automation_op(r#"{"op":"undo"}"#);
+    assert_eq!(rig.name(range), None);
+}
+
+#[test]
+fn a_renamed_object_node_keeps_its_count() {
+    let mut rig = Rig::new();
+    let id = rig.object(ObjectKind::Point, Point::new(40.0, 40.0));
+    rig.app.tabs[rig.i].graph.ui.get_mut(&id).unwrap().handles = vec![
+        document::Handle::new(0x9001),
+        document::Handle::new(0x9002),
+        document::Handle::new(0x9003),
+    ];
+    rig.rename(id, "Stations");
+    assert_eq!(rig.title(id), "Stations ×3");
+    // The field starts from the name alone.
+    let _ = rig.app.on_graph(GraphMsg::RenameStart(id));
+    assert_eq!(
+        rig.app.tabs[rig.i].graph.renaming,
+        Some((id, "Stations".to_owned()))
+    );
+}
+
+#[test]
+fn names_reach_the_labels_the_picker_and_the_readers() {
+    let mut rig = Rig::new();
+    let number = rig.op("Number", Point::new(40.0, 40.0));
+    let point = rig.op("Point", Point::new(400.0, 40.0));
+    rig.link(number, "value", point, "x");
+    rig.rename(number, "Length");
+    rig.rename(point, "Start");
+    let graph = &rig.app.tabs[rig.i].graph;
+    let sections = rig.app.graph_all_sections(rig.i);
+    let sources = graph.sources(&sections);
+    assert!(sources.iter().any(|source| source.name == "Length.value"));
+    let labels = graph.link_labels(&sections, &sources);
+    assert_eq!(labels.rows[&port(point, "x")], "Length.value");
+    let readers = graph.readers(&sections, &port(number, "value"));
+    assert_eq!(readers[0].1, "Start.x");
+}
+
+#[test]
+fn a_name_is_saved_only_when_set() {
+    let mut rig = Rig::new();
+    let range = rig.op("Range", Point::new(40.0, 40.0));
+    let plain = rig.op("Number", Point::new(40.0, 200.0));
+    rig.rename(range, "Stations");
+    let bytes = rig.app.graph_file_bytes(rig.i);
+    let file: Value = serde_json::from_slice(&bytes).unwrap();
+    let nodes = &file["canvas"]["nodes"];
+    assert_eq!(nodes[range.to_string()]["name"], "Stations");
+    assert!(nodes[plain.to_string()].get("name").is_none());
+
+    let (loaded, _) = crate::ui::node_graph::Graph::from_file(&bytes).unwrap();
+    assert_eq!(loaded.ui[&range].name.as_deref(), Some("Stations"));
+    assert_eq!(loaded.ui[&plain].name, None);
+}
+
+#[test]
+fn node_graph_mutations_capture_undo_before_mutating_and_unwind_restores_engine() {
+    use std::panic::AssertUnwindSafe;
+
+    let mut rig = Rig::new();
+    let num = rig.op("Number", Point::new(40.0, 40.0));
+    let pt = rig.op("Point", Point::new(320.0, 40.0));
+    rig.link(num, "value", pt, "x");
+    assert_eq!(rig.app.tabs[rig.i].graph.engine.links.len(), 1);
+
+    // 1. InPress detaches an existing link before Released; Undo must restore the link.
+    let _ = rig.app.on_graph(GraphMsg::InPress(port(pt, "x")));
+    let _ = rig.app.on_graph(GraphMsg::Released);
+    assert!(rig.app.tabs[rig.i].graph.engine.links.is_empty());
+    rig.app.undo_active_tab();
+    assert_eq!(
+        rig.app.tabs[rig.i].graph.engine.links.len(),
+        1,
+        "undo after detaching a link via InPress + Released must restore it"
+    );
+
+    // 2. NodeDelete removes the node inside graph_step; Undo must restore both nodes.
+    let _ = rig.app.on_graph(GraphMsg::NodeDelete(pt));
+    assert_eq!(rig.app.tabs[rig.i].graph.engine.nodes.len(), 1);
+    rig.app.undo_active_tab();
+    assert_eq!(
+        rig.app.tabs[rig.i].graph.engine.nodes.len(),
+        2,
+        "undo after NodeDelete must restore the deleted node"
+    );
+
+    // 3. graph_set records pre-mutation param value; Undo must restore prior value.
+    let _ = rig.app.graph_set(rig.i, port(num, "value"), Value::from(42.0));
+    assert_eq!(
+        rig.app.tabs[rig.i].graph.engine.node(num).unwrap().params.get("value"),
+        Some(&Value::from(42.0))
+    );
+    rig.app.undo_active_tab();
+    assert_ne!(
+        rig.app.tabs[rig.i].graph.engine.node(num).unwrap().params.get("value"),
+        Some(&Value::from(42.0))
+    );
+
+    // 4. PaletteRelease adds a node inside graph_step; Undo must remove it.
+    let spec = graph::LIBRARY
+        .iter()
+        .chain(ops::LIBRARY)
+        .find(|spec| spec.name == "Number")
+        .unwrap();
+    rig.app.tabs[rig.i].graph.drag = Some(crate::ui::node_graph::Drag::Palette(
+        PaletteItem::Op(spec),
+    ));
+    let _ = rig.app.on_graph(GraphMsg::PaletteRelease);
+    assert_eq!(rig.app.tabs[rig.i].graph.engine.nodes.len(), 3);
+    rig.app.undo_active_tab();
+    assert_eq!(
+        rig.app.tabs[rig.i].graph.engine.nodes.len(),
+        2,
+        "undo after PaletteRelease must remove the dropped node"
+    );
+
+    // 5. Panic during graph_evaluate must clear graph_undo_open and preserve engine.
+    let caught = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = rig.app.graph_evaluate(rig.i, |_| panic!("synthetic graph panic"));
+    }));
+    assert!(caught.is_err());
+    assert!(!rig.app.graph_undo_open);
+    assert_eq!(rig.app.tabs[rig.i].graph.engine.nodes.len(), 2);
+
+    // 6. take_back_failed_command also clears an abandoned graph_undo_open flag.
+    rig.app.graph_undo_open = true;
+    let _ = rig.app.take_back_failed_command(None);
+    assert!(!rig.app.graph_undo_open);
 }

@@ -4,6 +4,16 @@ use document::entities::Table;
 use document::types::Vector3;
 use document::{EntityType, Handle};
 use glam::DVec3;
+use crate::ui::window::shortcuts::ShortcutMsg;
+use crate::ui::messages::MTextMsg;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::SnapMsg;
+use crate::ui::messages::TableMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::HistoryMsg;
+use crate::ui::messages::ViewCubeMsg;
+use crate::ui::messages::SelectionEditMsg;
 
 pub(super) fn fixture(raw: &str) -> (OpenCADStudio, Handle) {
     let mut app = OpenCADStudio::new_for_test();
@@ -31,14 +41,14 @@ fn start(app: &mut OpenCADStudio, handle: Handle) {
         10.0, -5.0, 0.0,
     )));
     assert_eq!(
-        app.table_cell_editor.as_ref().map(|c| c.handle),
+        app.table_edit_ui.table_cell_editor.as_ref().map(|c| c.handle),
         Some(handle),
         "a visible editor must own the picked cell"
     );
 }
 
 fn source(app: &OpenCADStudio, handle: Handle) -> String {
-    let Some(EntityType::Table(table)) = app.tabs[app.active_tab].scene.document.get_entity(handle)
+    let Some(EntityType::Table(table)) = app.tabs[app.active_tab].scene.session.document.get_entity(handle)
     else {
         panic!("table")
     };
@@ -48,7 +58,7 @@ fn source(app: &OpenCADStudio, handle: Handle) -> String {
 /// The code of the formula field in cell A1, if the cell holds one.
 fn formula_code(app: &OpenCADStudio, handle: Handle) -> Option<String> {
     use document::objects::ObjectType;
-    let document = &app.tabs[app.active_tab].scene.document;
+    let document = &app.tabs[app.active_tab].scene.session.document;
     let Some(EntityType::Table(table)) = document.get_entity(handle) else {
         panic!("table")
     };
@@ -70,7 +80,7 @@ fn formula_code(app: &OpenCADStudio, handle: Handle) -> Option<String> {
 fn entities(app: &OpenCADStudio) -> Vec<EntityType> {
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .entities()
         .cloned()
         .collect()
@@ -80,17 +90,17 @@ fn entities(app: &OpenCADStudio) -> Vec<EntityType> {
 fn opens_with_source_caret_style_and_highlight_without_document_mutation() {
     let (mut app, handle) = fixture("=SUM(A1:D1)");
     let before = entities(&app);
-    let objects = app.tabs[app.active_tab].scene.document.objects.clone();
+    let objects = app.tabs[app.active_tab].scene.session.document.objects.clone();
     app.tabs[app.active_tab].dirty = false;
     start(&mut app, handle);
     let ed = app.mtext_editor.as_ref().unwrap();
     assert_eq!(ed.content.text(), "=SUM(A1:D1)");
     assert_eq!(ed.caret, "=SUM(A1:D1)".chars().count());
-    let cell = app.table_cell_editor.as_ref().unwrap();
+    let cell = app.table_edit_ui.table_cell_editor.as_ref().unwrap();
     assert_eq!(ed.height_value(), cell.picture.text.height);
     assert_eq!(ed.style, cell.picture.text.style);
     assert_eq!(
-        app.tabs[app.active_tab].scene.table_cells.unwrap().anchor,
+        app.tabs[app.active_tab].scene.session.selection_set.table_cells.unwrap().anchor,
         (0, 0)
     );
     let canvas = app.table_cell_canvas().expect("projected cell");
@@ -101,15 +111,15 @@ fn opens_with_source_caret_style_and_highlight_without_document_mutation() {
     assert!(canvas.contains(center));
     let (x, y) = canvas.unproject(canvas.project(1.25, -0.75));
     assert!((x - 1.25).abs() < 1e-4 && (y + 0.75).abs() < 1e-4);
-    let _ = app.update(Message::CommandAppendChar("x".into()));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("x".into())));
     assert_eq!(entities(&app), before, "typing changed the document");
-    assert_eq!(app.tabs[app.active_tab].scene.document.objects, objects);
+    assert_eq!(app.tabs[app.active_tab].scene.session.document.objects, objects);
     assert!(!app.tabs[app.active_tab].dirty);
     let _ = app.run_action("CANCEL");
-    assert!(app.table_cell_editor.is_none());
+    assert!(app.table_edit_ui.table_cell_editor.is_none());
     assert!(app.mtext_editor.is_none());
     assert_eq!(entities(&app), before);
-    assert!(app.tabs[app.active_tab].scene.preview_wires.is_empty());
+    assert!(app.tabs[app.active_tab].scene.previews.preview_wires.is_empty());
 }
 
 #[test]
@@ -121,24 +131,24 @@ fn formula_character_edit_outside_commit_and_drawing_undo() {
         shortcut: "LEFT".into(),
         extend_selection: false,
     });
-    let _ = app.update(Message::CommandBackspace);
-    let _ = app.update(Message::CommandAppendChar("2".into()));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Backspace));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("2".into())));
     assert_eq!(
         app.mtext_editor.as_ref().unwrap().content.text(),
         "=SUM(A1:D2)"
     );
     assert_eq!(source(&app, handle), "=SUM(A1:D1)");
-    let _ = app.update(Message::TableEditorClick(iced::Point::new(
+    let _ = app.update(Message::Table(TableMsg::EditorClick(iced::Point::new(
         -1000.0, -1000.0,
-    )));
+    ))));
     assert_eq!(
         formula_code(&app, handle).as_deref(),
         Some(r"\AcExpr (SUM(A1:D2))")
     );
-    assert!(app.table_cell_editor.is_none());
+    assert!(app.table_edit_ui.table_cell_editor.is_none());
     assert!(app.mtext_editor.is_none());
     assert!(app.tabs[app.active_tab].active_cmd.is_none());
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(source(&app, handle), "=SUM(A1:D1)");
     let _ = app.dispatch_command("LINE");
     assert_eq!(
@@ -152,31 +162,148 @@ fn empty_cell_commit_and_escape_have_different_effects() {
     let (mut app, handle) = fixture("keep");
     start(&mut app, handle);
     app.mtext_select_all();
-    let _ = app.update(Message::DeleteSelected);
+    let _ = app.update(Message::SelectionEdit(SelectionEditMsg::DeleteSelected));
     assert_eq!(app.mtext_editor.as_ref().unwrap().content.text(), "");
     assert!(app.commit_table_cell_editor());
     assert_eq!(source(&app, handle), "");
     start(&mut app, handle);
-    let _ = app.update(Message::CommandAppendChar("discard".into()));
-    let _ = app.update(Message::MTextCancel);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("discard".into())));
+    let _ = app.update(Message::MText(MTextMsg::Cancel));
     assert_eq!(source(&app, handle), "");
+}
+
+#[test]
+fn alt_enter_breaks_the_line_in_the_cell_and_enter_still_moves_down() {
+    let (mut app, handle) = fixture("a");
+    start(&mut app, handle);
+    app.mtext_select_all();
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("a".into())));
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ALT+ENTER".into())));
+    let cell = app.table_edit_ui.table_cell_editor.as_ref().expect("Alt+Enter keeps the cell editor open");
+    assert_eq!((cell.row, cell.column), (0, 0), "Alt+Enter must not leave the cell");
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("b".into())));
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("SHIFT+ENTER".into())));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("c".into())));
+    assert_eq!(app.mtext_editor.as_ref().unwrap().content.text(), r"a\Pb\Pc");
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ENTER".into())));
+    assert_eq!(source(&app, handle), r"a\Pb\Pc");
+    let cell = app.table_edit_ui.table_cell_editor.as_ref().unwrap();
+    assert_eq!((cell.row, cell.column), (1, 0), "plain Enter still moves down");
+}
+
+/// A new line opened under a middle aligned text moves the text up; the caret
+/// stands below it, not through it.
+#[test]
+fn the_caret_of_a_new_line_stands_clear_of_the_text_above() {
+    let (mut app, handle) = fixture("PUMP");
+    let i = app.active_tab;
+    if let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle) {
+        let style = table.cell_mut(0, 0).unwrap().style.get_or_insert_with(Default::default);
+        style.alignment = 5;
+        style.property_flags.insert(document::entities::table::CellStylePropertyFlags::ALIGNMENT);
+    }
+    start(&mut app, handle);
+    let ink = |app: &OpenCADStudio| {
+        app.mtext_editor
+            .as_ref()
+            .unwrap()
+            .preview_wires
+            .iter()
+            .flat_map(|wire| wire.points.iter())
+            .filter(|p| p[1].is_finite())
+            .fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])))
+    };
+    let before = ink(&app);
+    let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("ALT+ENTER".into())));
+    let after = ink(&app);
+    let editor = app.mtext_editor.as_ref().unwrap();
+    let caret = editor.glyph_boxes.iter().find(|b| b.vis == editor.caret).expect("a caret place");
+    assert!(after.0 > before.0, "the text makes room: {before:?} -> {after:?}");
+    assert!(
+        caret.ymax <= after.0 + 1e-4,
+        "caret {}..{} runs into the text {after:?}",
+        caret.ymin,
+        caret.ymax
+    );
+}
+
+/// A text taller than its cell is typed from the cell's top edge down, in a
+/// box that grows with it; the table itself waits for the end of the edit.
+#[test]
+fn the_typing_box_grows_down_from_the_top_of_the_cell() {
+    for (alignment, flow_up, typed) in
+        [(5, false, "WORD\n"), (2, false, "WORD\n"), (8, false, "WORD\n"), (5, true, "WORD\n")]
+    {
+        let what = format!("alignment {alignment}, flow up {flow_up}");
+        let (mut app, handle) = fixture("PUMP");
+        let i = app.active_tab;
+        if let Some(EntityType::Table(table)) =
+            app.tabs[i].scene.session.document.get_entity_mut(handle)
+        {
+            let style = table.cell_mut(0, 0).unwrap().style.get_or_insert_with(Default::default);
+            style.alignment = alignment;
+            style
+                .property_flags
+                .insert(document::entities::table::CellStylePropertyFlags::ALIGNMENT);
+            if flow_up {
+                let legacy = table.legacy_style_override.get_or_insert_with(Default::default);
+                legacy.flags |= 0x0004;
+                legacy.flow_direction = Some(1);
+            }
+        }
+        assert!(app.open_table_cell_editor(handle, 0, 0), "{what}");
+        let frame = |app: &OpenCADStudio| {
+            let canvas = app.table_cell_canvas().expect("a cell frame");
+            let ys = canvas.corners.map(|p| p.y);
+            let ink = app.mtext_editor.as_ref().unwrap().glyph_boxes.iter().fold(
+                (f32::MAX, f32::MIN),
+                |(top, bottom), b| {
+                    let a = canvas.project(b.xmin, b.ymax).y;
+                    let z = canvas.project(b.xmin, b.ymin).y;
+                    (top.min(a), bottom.max(z))
+                },
+            );
+            let top = ys.into_iter().fold(f32::MAX, f32::min);
+            let bottom = ys.into_iter().fold(f32::MIN, f32::max);
+            (top, bottom, ink, canvas)
+        };
+        let (top, bottom, ink, _) = frame(&app);
+        assert!(ink.0 >= top && ink.1 <= bottom, "{what}: the short text fits its cell");
+        let before = source(&app, handle);
+
+        app.mtext_type(&typed.repeat(60));
+        let (grown_top, grown_bottom, ink, canvas) = frame(&app);
+        assert!((grown_top - top).abs() < 0.01, "{what}: the top edge moved");
+        assert!(grown_bottom > bottom + 1.0, "{what}: the box did not grow");
+        assert!(
+            ink.0 > grown_top && ink.1 < grown_bottom,
+            "{what}: text {ink:?} leaves the box {grown_top}..{grown_bottom}"
+        );
+        let (above, below) = (ink.0 - grown_top, grown_bottom - ink.1);
+        assert!((above - below).abs() < 0.05, "{what}: margins {above} and {below}");
+        // A click in the part below the cell belongs to the text.
+        let x = (canvas.corners[0].x + canvas.corners[1].x) * 0.5;
+        assert!(canvas.contains(iced::Point::new(x, (bottom + grown_bottom) * 0.5)), "{what}");
+        assert!(canvas.fill.is_some_and(|fill| fill.a == 1.0), "{what}: the box is see-through");
+        assert_eq!(source(&app, handle), before, "{what}: the table changed while typing");
+    }
 }
 
 #[test]
 fn tab_enter_and_arrows_move_the_editor_and_highlight() {
     let (mut app, handle) = fixture("first");
     start(&mut app, handle);
-    let _ = app.update(Message::CommandAppendChar("!".into()));
-    let _ = app.update(Message::DynTabNext);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("!".into())));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::DynTabNext));
     assert_eq!(source(&app, handle), "first!");
-    let cell = app.table_cell_editor.as_ref().unwrap();
+    let cell = app.table_edit_ui.table_cell_editor.as_ref().unwrap();
     assert_eq!((cell.row, cell.column), (0, 1));
     assert_eq!(
         app.mtext_editor.as_ref().unwrap().content.text(),
         "neighbour"
     );
-    let _ = app.update(Message::CommandFinalize);
-    let cell = app.table_cell_editor.as_ref().unwrap();
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Finalize));
+    let cell = app.table_edit_ui.table_cell_editor.as_ref().unwrap();
     assert_eq!((cell.row, cell.column), (1, 1));
     let _ = app.update(Message::ArrowKeyPressed {
         direction: ArrowKey::Up,
@@ -184,12 +311,12 @@ fn tab_enter_and_arrows_move_the_editor_and_highlight() {
         extend_selection: false,
     });
     assert_eq!(
-        app.tabs[app.active_tab].scene.table_cells.unwrap().anchor,
+        app.tabs[app.active_tab].scene.session.selection_set.table_cells.unwrap().anchor,
         (0, 1)
     );
-    let _ = app.update(Message::DynTabPrev);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::DynTabPrev));
     assert_eq!(
-        app.tabs[app.active_tab].scene.table_cells.unwrap().anchor,
+        app.tabs[app.active_tab].scene.session.selection_set.table_cells.unwrap().anchor,
         (0, 0)
     );
 }
@@ -200,18 +327,18 @@ fn find_inserts_a_native_cell_field_and_editor_undo_is_local() {
     let (mut app, handle) = fixture("prefix ");
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .summary_info
         .custom_properties = vec![("Job No".into(), "42".into())];
     start(&mut app, handle);
     let before = source(&app, handle);
-    let _ = app.update(Message::CommandAppendChar("x".into()));
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("x".into())));
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(app.mtext_editor.as_ref().unwrap().content.text(), before);
     assert_eq!(source(&app, handle), before);
     let _ = app.run_action("FIND");
     assert!(
-        app.field_dialog.is_some(),
+        app.field_dialogs.field_dialog.is_some(),
         "FIND must insert a field while editing"
     );
     let category = CATEGORIES
@@ -220,7 +347,7 @@ fn find_inserts_a_native_cell_field_and_editor_undo_is_local() {
         .unwrap();
     let _ = app.on_field_dialog(FieldDialogMsg::Category(category));
     let pick = app
-        .field_dialog
+        .field_dialogs.field_dialog
         .as_ref()
         .unwrap()
         .entries()
@@ -234,7 +361,7 @@ fn find_inserts_a_native_cell_field_and_editor_undo_is_local() {
         "prefix 42"
     );
     assert!(app.commit_table_cell_editor());
-    let Some(EntityType::Table(table)) = app.tabs[app.active_tab].scene.document.get_entity(handle)
+    let Some(EntityType::Table(table)) = app.tabs[app.active_tab].scene.session.document.get_entity(handle)
     else {
         panic!("table")
     };
@@ -242,7 +369,7 @@ fn find_inserts_a_native_cell_field_and_editor_undo_is_local() {
     start(&mut app, handle);
     app.mtext_type(" suffix");
     assert!(app.commit_table_cell_editor());
-    let Some(EntityType::Table(table)) = app.tabs[app.active_tab].scene.document.get_entity(handle)
+    let Some(EntityType::Table(table)) = app.tabs[app.active_tab].scene.session.document.get_entity(handle)
     else {
         panic!("table")
     };
@@ -269,17 +396,17 @@ fn cursor_motion_with_nearest_snap_never_runs_snapping_during_editing() {
     app.snapper.snap_enabled = true;
     app.snapper.enabled.insert(crate::snap::SnapType::Nearest);
     start(&mut app, handle);
-    let epoch = app.tabs[app.active_tab].scene.geometry_epoch;
+    let epoch = app.tabs[app.active_tab].scene.epochs.geometry_epoch;
     for p in [
         iced::Point::new(400.0, 300.0),
         iced::Point::new(410.0, 320.0),
     ] {
-        let _ = app.update(Message::ViewportMove(p));
-        let _ = app.update(Message::SnapDwellTick);
+        let _ = app.update(Message::Viewport(ViewportMsg::Move(p)));
+        let _ = app.update(Message::Snap(SnapMsg::DwellTick));
         assert!(app.tabs[app.active_tab].snap_result.is_none());
-        assert!(app.snap_dwell.is_none());
+        assert!(app.snap_ui.snap_dwell.is_none());
     }
-    assert_eq!(app.tabs[app.active_tab].scene.geometry_epoch, epoch);
+    assert_eq!(app.tabs[app.active_tab].scene.epochs.geometry_epoch, epoch);
     assert_eq!(source(&app, handle), "typing");
 }
 
@@ -287,7 +414,7 @@ fn cursor_motion_with_nearest_snap_never_runs_snapping_during_editing() {
 fn scripted_table_edit_keeps_the_free_text_command_path() {
     let (mut app, handle) = fixture("before");
     let _ = app.run_command_line("TABLEDIT 10,-5 after");
-    assert!(app.table_cell_editor.is_none());
+    assert!(app.table_edit_ui.table_cell_editor.is_none());
     assert_eq!(source(&app, handle), "after");
     let _ = app.dispatch_command("-TABLEDIT");
     let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(
@@ -297,13 +424,13 @@ fn scripted_table_edit_keeps_the_free_text_command_path() {
         .active_cmd
         .as_ref()
         .unwrap()
-        .table_cell()
+        .host_display().and_then(|c| c.table_cell())
         .is_some());
     assert!(app.mtext_editor.is_none());
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     let _ = app.begin_table_cell_edit(app.active_tab, handle, DVec3::new(10.0, -5.0, 0.0));
     assert!(
-        app.table_cell_editor.is_some(),
+        app.table_edit_ui.table_cell_editor.is_some(),
         "a cancelled command-line edit must not change double-click editing"
     );
 }
@@ -312,13 +439,13 @@ fn scripted_table_edit_keeps_the_free_text_command_path() {
 fn double_click_entry_preserves_authored_text_geometry() {
     let (mut app, handle) = fixture("authored");
     let i = app.active_tab;
-    let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity(handle) else {
+    let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity(handle) else {
         panic!("table")
     };
     let picture =
-        crate::entities::table::cell_picture(&app.tabs[i].scene.document, table, 0, 0).unwrap();
+        crate::entities::table::cell_picture(&app.tabs[i].scene.session.document, table, 0, 0).unwrap();
     let member = picture.members[0];
-    if let Some(EntityType::MText(text)) = app.tabs[i].scene.document.get_entity_mut(member) {
+    if let Some(EntityType::MText(text)) = app.tabs[i].scene.session.document.get_entity_mut(member) {
         text.height = 2.25;
         text.rotation = 0.3;
         text.rectangle_width = 13.5;
@@ -348,7 +475,7 @@ fn pictureless_table_preview_and_cancel_never_create_document_entities() {
     let i = app.active_tab;
     let handle = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Table(Box::new(table)))
         .unwrap();
     let before = entities(&app);
@@ -364,7 +491,7 @@ fn tab_skips_merged_followers_and_locks_then_extends_the_last_row() {
     use document::entities::table::{CellRange, CellStateFlags};
     let (mut app, handle) = fixture("merged");
     let i = app.active_tab;
-    if let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity_mut(handle) {
+    if let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle) {
         table.merged_ranges.push(CellRange::new(0, 0, 0, 1));
         table
             .cell_mut(0, 2)
@@ -377,15 +504,15 @@ fn tab_skips_merged_followers_and_locks_then_extends_the_last_row() {
         .scene
         .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
     start(&mut app, handle);
-    let _ = app.update(Message::DynTabNext);
-    assert_eq!(app.tabs[i].scene.table_cells.unwrap().anchor, (0, 3));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::DynTabNext));
+    assert_eq!(app.tabs[i].scene.session.selection_set.table_cells.unwrap().anchor, (0, 3));
     assert!(app.open_table_cell_editor(handle, 2, 3));
-    let _ = app.update(Message::DynTabNext);
-    let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity(handle) else {
+    let _ = app.update(Message::CommandLine(CommandLineMsg::DynTabNext));
+    let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity(handle) else {
         panic!("table")
     };
     assert_eq!(table.row_count(), 4);
-    assert_eq!(app.tabs[i].scene.table_cells.unwrap().anchor, (3, 0));
+    assert_eq!(app.tabs[i].scene.session.selection_set.table_cells.unwrap().anchor, (3, 0));
     assert_eq!(app.mtext_editor.as_ref().unwrap().content.text(), "");
 }
 
@@ -395,7 +522,7 @@ fn a_value_type_question_returns_to_the_cell_or_commits_and_moves() {
     use document::entities::table::{CellStyle, CellStylePropertyFlags as P};
     let (mut app, handle) = fixture("12");
     let i = app.active_tab;
-    if let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity_mut(handle) {
+    if let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle) {
         let mut style = CellStyle::default();
         style.property_flags.insert(P::DATA_TYPE);
         style.value_data_type = 2;
@@ -404,15 +531,15 @@ fn a_value_type_question_returns_to_the_cell_or_commits_and_moves() {
     start(&mut app, handle);
     app.mtext_select_all();
     app.mtext_type("word");
-    let _ = app.update(Message::DynTabNext);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::DynTabNext));
     assert_eq!(app.active_modal, Some(super::ModalKind::TableCellEntry));
     assert_eq!(source(&app, handle), "12");
     let _ = app.update(Message::TableCellDialog(M::EntryValue));
-    assert!(app.table_cell_editor.is_some());
-    let _ = app.update(Message::DynTabNext);
+    assert!(app.table_edit_ui.table_cell_editor.is_some());
+    let _ = app.update(Message::CommandLine(CommandLineMsg::DynTabNext));
     let _ = app.update(Message::TableCellDialog(M::EntryType));
     assert_eq!(source(&app, handle), "word");
-    assert_eq!(app.tabs[i].scene.table_cells.unwrap().anchor, (0, 1));
+    assert_eq!(app.tabs[i].scene.session.selection_set.table_cells.unwrap().anchor, (0, 1));
 }
 
 #[test]
@@ -441,13 +568,13 @@ fn field_object_pick_suspends_the_surface_and_returns_to_the_same_draft() {
         DVec3::new(110.0, 100.0, 0.0),
     ));
     assert!(
-        app.table_cell_editor.is_some(),
+        app.table_edit_ui.table_cell_editor.is_some(),
         "the field callback committed the cell prematurely"
     );
     assert_eq!(app.mtext_editor.as_ref().unwrap().content.text(), "draft!");
     assert_eq!(source(&app, handle), "draft");
     assert_eq!(
-        app.field_dialog.as_ref().unwrap().target,
+        app.field_dialogs.field_dialog.as_ref().unwrap().target,
         FieldTarget::EditorInsert
     );
     app.close_field_dialog();
@@ -461,14 +588,14 @@ fn cursor_hover_keeps_the_draft_open_and_an_outside_viewport_click_commits() {
     let (mut app, handle) = fixture("draft");
     start(&mut app, handle);
     app.mtext_type("!");
-    let _ = app.update(Message::CursorMoved(iced::Point::new(2.0, 2.0), None));
+    let _ = app.update(Message::ViewCube(ViewCubeMsg::CursorMoved(iced::Point::new(2.0, 2.0), None)));
     assert!(
-        app.table_cell_editor.is_some(),
+        app.table_edit_ui.table_cell_editor.is_some(),
         "hover must not commit a draft"
     );
     assert_eq!(source(&app, handle), "draft");
-    let _ = app.update(Message::ViewportClick(None));
-    assert!(app.table_cell_editor.is_none());
+    let _ = app.update(Message::Viewport(ViewportMsg::Click(None)));
+    assert!(app.table_edit_ui.table_cell_editor.is_none());
     assert_eq!(source(&app, handle), "draft!");
 }
 
@@ -477,7 +604,7 @@ fn a_field_in_one_cell_leaves_the_other_cells_editable() {
     use crate::ui::window::field_dialog::{FieldDialogMsg, CATEGORIES};
     let (mut app, handle) = fixture("prefix ");
     let i = app.active_tab;
-    app.tabs[i].scene.document.summary_info.custom_properties =
+    app.tabs[i].scene.session.document.summary_info.custom_properties =
         vec![("Job No".into(), "42".into())];
     start(&mut app, handle);
     let _ = app.run_action("FIND");
@@ -487,7 +614,7 @@ fn a_field_in_one_cell_leaves_the_other_cells_editable() {
         .unwrap();
     let _ = app.on_field_dialog(FieldDialogMsg::Category(category));
     let pick = app
-        .field_dialog
+        .field_dialogs.field_dialog
         .as_ref()
         .unwrap()
         .entries()
@@ -501,7 +628,7 @@ fn a_field_in_one_cell_leaves_the_other_cells_editable() {
     let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(
         30.0, -15.0, 0.0,
     )));
-    let cell = app.table_cell_editor.as_ref().map(|c| (c.row, c.column));
+    let cell = app.table_edit_ui.table_cell_editor.as_ref().map(|c| (c.row, c.column));
     assert_eq!(cell, Some((1, 1)), "the plain cell B2 must be open");
     app.mtext_type("typed");
     assert_eq!(
@@ -510,7 +637,7 @@ fn a_field_in_one_cell_leaves_the_other_cells_editable() {
         "a field in A1 must not lock the plain cell B2"
     );
     assert!(app.commit_table_cell_editor());
-    let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity(handle) else {
+    let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity(handle) else {
         panic!("table")
     };
     assert_eq!(table.cell_text(1, 1), Some("typed"));
@@ -524,7 +651,7 @@ fn table_of_every_kind() -> (OpenCADStudio, Handle) {
     use crate::ui::window::field_dialog::{FieldDialogMsg, CATEGORIES};
     let (mut app, handle) = fixture("10");
     let i = app.active_tab;
-    app.tabs[i].scene.document.summary_info.custom_properties =
+    app.tabs[i].scene.session.document.summary_info.custom_properties =
         vec![("Job No".into(), "42".into())];
     let open = |app: &mut OpenCADStudio, row: usize, column: usize| {
         let _ = app.dispatch_command("TABLEDIT");
@@ -534,7 +661,7 @@ fn table_of_every_kind() -> (OpenCADStudio, Handle) {
             0.0,
         )));
         assert_eq!(
-            app.table_cell_editor
+            app.table_edit_ui.table_cell_editor
                 .as_ref()
                 .map(|c| (c.handle, c.row, c.column)),
             Some((handle, row, column)),
@@ -562,7 +689,7 @@ fn table_of_every_kind() -> (OpenCADStudio, Handle) {
         .unwrap();
     let _ = app.on_field_dialog(FieldDialogMsg::Category(category));
     let pick = app
-        .field_dialog
+        .field_dialogs.field_dialog
         .as_ref()
         .unwrap()
         .entries()
@@ -601,6 +728,7 @@ fn drawn_glyphs(document: &document::Document, table: &Table) -> Vec<[f64; 4]> {
         None,
         None,
         &none,
+        Default::default(),
     )
     .iter()
     .flat_map(|wire| wire.text_verts.iter())
@@ -782,7 +910,9 @@ fn copy_mismatches(
         let moved = glyphs_a
             .iter()
             .zip(&glyphs_b)
-            .filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| (p - q).abs() > 1e-3))
+            // Positions only: the UVs are places in the shared glyph atlas,
+            // which other tests running at the same time grow.
+            .filter(|(x, y)| x[..2].iter().zip(&y[..2]).any(|(p, q)| (p - q).abs() > 1e-3))
             .count();
         if moved > 0 {
             out.push(format!(
@@ -804,7 +934,7 @@ fn copy_mismatches(
 fn tables(app: &OpenCADStudio, tab: usize) -> Vec<Handle> {
     app.tabs[tab]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|e| matches!(e, EntityType::Table(_)))
         .map(|e| e.common().handle)
@@ -837,7 +967,7 @@ fn a_table_copy_keeps_every_kind_of_cell_by_every_route() {
     // The source itself: the formulas compute, the long text wraps.
     {
         let (app, handle) = table_of_every_kind();
-        let doc = &app.tabs[app.active_tab].scene.document;
+        let doc = &app.tabs[app.active_tab].scene.session.document;
         let table = table_in(doc, handle);
         for (r, c) in [(1, 0), (1, 1)] {
             let shown = crate::entities::table::shown_cell_text(doc, table, r, c);
@@ -875,13 +1005,13 @@ fn a_table_copy_keeps_every_kind_of_cell_by_every_route() {
         let _ = app.dispatch_command("COPY");
         let _ = app.feed_command(StepInput::Point(DVec3::ZERO));
         let _ = app.feed_command(StepInput::Point(DVec3::new(200.0, 0.0, 0.0)));
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         let new: Vec<_> = tables(&app, i)
             .into_iter()
             .filter(|h| !before.contains(h))
             .collect();
         assert_eq!(new.len(), 1, "COPY makes one table");
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         found.extend(
             copy_mismatches(doc, handle, doc, new[0], true)
                 .into_iter()
@@ -898,7 +1028,7 @@ fn a_table_copy_keeps_every_kind_of_cell_by_every_route() {
         let before = tables(&app, i);
         app.tabs[i].scene.select_entity(handle, true);
         let _ = app.dispatch_command("COPYCLIP");
-        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.session.deselect_all();
         let _ = app.dispatch_command("PASTECLIP");
         let _ = app.feed_command(StepInput::Point(DVec3::new(0.0, -200.0, 0.0)));
         let new: Vec<_> = tables(&app, i)
@@ -906,7 +1036,7 @@ fn a_table_copy_keeps_every_kind_of_cell_by_every_route() {
             .filter(|h| !before.contains(h))
             .collect();
         assert_eq!(new.len(), 1, "the paste makes one table");
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         found.extend(
             copy_mismatches(doc, handle, doc, new[0], true)
                 .into_iter()
@@ -922,8 +1052,8 @@ fn a_table_copy_keeps_every_kind_of_cell_by_every_route() {
         let i = app.active_tab;
         app.tabs[i].scene.select_entity(handle, true);
         let _ = app.dispatch_command("COPYCLIP");
-        app.tabs[i].scene.deselect_all();
-        let _ = app.update(Message::TabNew);
+        app.tabs[i].scene.session.deselect_all();
+        let _ = app.update(Message::Tab(TabMsg::New));
         let j = app.active_tab;
         assert_ne!(i, j, "a second drawing is open");
         let _ = app.dispatch_command("PASTECLIP");
@@ -932,9 +1062,9 @@ fn a_table_copy_keeps_every_kind_of_cell_by_every_route() {
         assert_eq!(new.len(), 1, "the paste makes one table");
         found.extend(
             copy_mismatches(
-                &app.tabs[i].scene.document,
+                &app.tabs[i].scene.session.document,
                 handle,
-                &app.tabs[j].scene.document,
+                &app.tabs[j].scene.session.document,
                 new[0],
                 false,
             )
@@ -972,8 +1102,8 @@ fn a_table_in_an_associative_array_keeps_its_fields() {
         },
     )
     .expect("the array is made");
-    let doc = &app.tabs[i].scene.document;
-    let pristine_doc = &pristine.tabs[pristine.active_tab].scene.document;
+    let doc = &app.tabs[i].scene.session.document;
+    let pristine_doc = &pristine.tabs[pristine.active_tab].scene.session.document;
     assert!(
         doc.get_entity(original).is_none(),
         "the source moved into the array"
@@ -1014,7 +1144,7 @@ fn a_formula_typed_in_a_cell_is_saved_in_the_picture_as_its_value() {
     let (mut app, handle) = fixture("=C1+D2");
     {
         let i = app.active_tab;
-        let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity_mut(handle)
+        let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle)
         else {
             panic!("table")
         };
@@ -1022,12 +1152,12 @@ fn a_formula_typed_in_a_cell_is_saved_in_the_picture_as_its_value() {
         table.cell_mut(0, 3).unwrap().set_text("3");
     }
     start(&mut app, handle);
-    let _ = app.update(Message::CommandBackspace);
-    let _ = app.update(Message::CommandAppendChar("1".into()));
-    let _ = app.update(Message::TableEditorClick(iced::Point::new(
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Backspace));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("1".into())));
+    let _ = app.update(Message::Table(TableMsg::EditorClick(iced::Point::new(
         -1000.0, -1000.0,
-    )));
-    let document = &app.tabs[app.active_tab].scene.document;
+    ))));
+    let document = &app.tabs[app.active_tab].scene.session.document;
     let texts = picture_texts(document, table_in(document, handle)).expect("picture");
     assert!(
         texts.iter().any(|t| t.starts_with("\"5\"")),
@@ -1047,7 +1177,7 @@ fn a_formula_typed_in_a_cell_is_stored_as_a_formula_field() {
     let (mut app, handle) = fixture("=C1+D2");
     {
         let i = app.active_tab;
-        let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity_mut(handle)
+        let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle)
         else {
             panic!("table")
         };
@@ -1055,17 +1185,17 @@ fn a_formula_typed_in_a_cell_is_stored_as_a_formula_field() {
         table.cell_mut(0, 3).unwrap().set_text("3");
     }
     start(&mut app, handle);
-    let _ = app.update(Message::CommandBackspace);
-    let _ = app.update(Message::CommandAppendChar("1".into()));
-    let _ = app.update(Message::TableEditorClick(iced::Point::new(
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Backspace));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("1".into())));
+    let _ = app.update(Message::Table(TableMsg::EditorClick(iced::Point::new(
         -1000.0, -1000.0,
-    )));
+    ))));
     assert_eq!(
         formula_code(&app, handle).as_deref(),
         Some(r"\AcExpr (C1+D1)")
     );
     assert_eq!(source(&app, handle), "5");
-    let document = &app.tabs[app.active_tab].scene.document;
+    let document = &app.tabs[app.active_tab].scene.session.document;
     let table = table_in(document, handle);
     let container = table.cell(0, 0).unwrap().contents[0].field_handle.unwrap();
     assert!(table.field_handles.contains(&container));
@@ -1077,7 +1207,7 @@ fn a_formula_typed_in_a_cell_is_stored_as_a_formula_field() {
 
     // Edit a referenced cell: the formula follows.
     let i = app.active_tab;
-    let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity_mut(handle) else {
+    let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle) else {
         panic!("table")
     };
     table.cell_mut(0, 2).unwrap().set_text("10");
@@ -1085,7 +1215,7 @@ fn a_formula_typed_in_a_cell_is_stored_as_a_formula_field() {
     app.tabs[i]
         .scene
         .bump_entities(&[(handle, crate::scene::ChangeKind::Modified)]);
-    let document = &app.tabs[i].scene.document;
+    let document = &app.tabs[i].scene.session.document;
     let texts = picture_texts(document, table_in(document, handle)).expect("picture");
     assert!(
         texts.iter().any(|t| t.starts_with("\"13\"")),
@@ -1100,9 +1230,9 @@ fn the_cell_editor_marks_its_table_for_the_labels() {
     let (mut app, handle) = fixture("x");
     start(&mut app, handle);
     let i = app.active_tab;
-    assert_eq!(app.tabs[i].scene.table_cell_editing, Some(handle));
+    assert_eq!(app.tabs[i].scene.table_edit.table_cell_editing, Some(handle));
     app.close_table_cell_editor();
-    assert_eq!(app.tabs[i].scene.table_cell_editing, None);
+    assert_eq!(app.tabs[i].scene.table_edit.table_cell_editing, None);
 }
 
 /// Opening a formula cell again shows the formula, not its
@@ -1112,7 +1242,7 @@ fn reopening_a_formula_cell_shows_the_formula() {
     let (mut app, handle) = fixture("x");
     {
         let i = app.active_tab;
-        let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity_mut(handle)
+        let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle)
         else {
             panic!("table")
         };
@@ -1128,9 +1258,9 @@ fn reopening_a_formula_cell_shows_the_formula() {
         "the editor should show the formula, not its value"
     );
     // Unchanged: closing keeps the formula field.
-    let _ = app.update(Message::TableEditorClick(iced::Point::new(
+    let _ = app.update(Message::Table(TableMsg::EditorClick(iced::Point::new(
         -1000.0, -1000.0,
-    )));
+    ))));
     assert_eq!(
         formula_code(&app, handle).as_deref(),
         Some(r"\AcExpr (C1+D1)")
@@ -1139,18 +1269,70 @@ fn reopening_a_formula_cell_shows_the_formula() {
     // Edited: the new formula replaces the old one.
     start(&mut app, handle);
     for _ in 0..3 {
-        let _ = app.update(Message::CommandBackspace);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Backspace));
     }
-    let _ = app.update(Message::CommandAppendChar("*".into()));
-    let _ = app.update(Message::CommandAppendChar("D1".into()));
-    let _ = app.update(Message::TableEditorClick(iced::Point::new(
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("*".into())));
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("D1".into())));
+    let _ = app.update(Message::Table(TableMsg::EditorClick(iced::Point::new(
         -1000.0, -1000.0,
-    )));
+    ))));
     assert_eq!(
         formula_code(&app, handle).as_deref(),
         Some(r"\AcExpr (C1*D1)")
     );
     assert_eq!(source(&app, handle), "6");
+}
+
+/// A formula with a number format after it (`\f "%lu2%pr3"`, as the
+/// reference and the Field dialog write it) opens with its formula too,
+/// not empty, and an edit of it keeps the format.
+#[test]
+fn a_formatted_formula_cell_opens_with_its_formula_and_keeps_its_format() {
+    use document::objects::ObjectType;
+    let (mut app, handle) = fixture("x");
+    {
+        let i = app.active_tab;
+        let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle)
+        else {
+            panic!("table")
+        };
+        table.cell_mut(0, 2).unwrap().set_text("2");
+        table.cell_mut(0, 3).unwrap().set_text("3");
+    }
+    let _ = app.run_command_line("TABLEDIT 10,-5 =C1+D1");
+    // The stored formula as the reference writes it: a function with
+    // parentheses of its own, then a number format.
+    {
+        let document = &mut app.tabs[app.active_tab].scene.session.document;
+        let Some(EntityType::Table(table)) = document.get_entity(handle) else {
+            panic!("table")
+        };
+        let container = table.cell(0, 0).unwrap().contents[0].field_handle.unwrap();
+        let Some(ObjectType::Field(container)) = document.objects.get(&container) else {
+            panic!("field")
+        };
+        let child = container.child_fields[0];
+        let Some(ObjectType::Field(child)) = document.objects.get_mut(&child) else {
+            panic!("child field")
+        };
+        child.code = r#"\AcExpr (Sum(C1:D1)) \f "%lu2%pr3""#.to_string();
+    }
+    start(&mut app, handle);
+    let shown = app.mtext_editor.as_ref().unwrap().content.text();
+    assert_eq!(shown, "=Sum(C1:D1)", "a formatted formula opens without its formula");
+    // Edited to =C1*D1: the new formula keeps the number format.
+    for _ in 0.."Sum(C1:D1)".len() {
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Backspace));
+    }
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("C1*D1".into())));
+    let _ = app.update(Message::Table(TableMsg::EditorClick(iced::Point::new(
+        -1000.0, -1000.0,
+    ))));
+    assert_eq!(
+        formula_code(&app, handle).as_deref(),
+        Some(r#"\AcExpr (C1*D1) \f "%lu2%pr3""#)
+    );
+    assert_eq!(source(&app, handle), "6.000");
 }
 
 /// A formula entered on the command line (TABLEDIT, scripts) is stored as
@@ -1160,7 +1342,7 @@ fn a_formula_entered_on_the_command_line_is_stored_as_a_formula_field() {
     let (mut app, handle) = fixture("before");
     {
         let i = app.active_tab;
-        let Some(EntityType::Table(table)) = app.tabs[i].scene.document.get_entity_mut(handle)
+        let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle)
         else {
             panic!("table")
         };
@@ -1173,7 +1355,7 @@ fn a_formula_entered_on_the_command_line_is_stored_as_a_formula_field() {
         Some(r"\AcExpr (C1+D1)")
     );
     assert_eq!(source(&app, handle), "5");
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(formula_code(&app, handle), None);
     assert_eq!(source(&app, handle), "before");
 }
@@ -1183,14 +1365,14 @@ fn a_formula_entered_on_the_command_line_is_stored_as_a_formula_field() {
 #[test]
 fn a_shift_shortcut_types_its_letter_in_the_cell_editor() {
     let (mut app, handle) = fixture("x");
-    app.shortcut_bindings
+    app.shortcut_editor.shortcut_bindings
         .insert("SHIFT+D".to_string(), "QUADTOGGLE".to_string());
-    let before = app.quad;
+    let before = app.prefs.quad;
     start(&mut app, handle);
-    app.shift_down = true;
-    let _ = app.update(Message::CommandAppendChar("D".into()));
-    app.shift_down = false;
-    assert_eq!(app.quad, before, "SHIFT+D must not run its shortcut");
+    app.keys.shift_down = true;
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("D".into())));
+    app.keys.shift_down = false;
+    assert_eq!(app.prefs.quad, before, "SHIFT+D must not run its shortcut");
     assert_eq!(
         app.mtext_editor
             .as_ref()
@@ -1209,7 +1391,7 @@ fn copied_table_formula_follows_the_copys_cells() {
     let edit = |app: &mut OpenCADStudio, at: DVec3, text: &str| {
         let _ = app.dispatch_command("TABLEDIT");
         let _ = app.feed_command(crate::command::StepInput::Point(at));
-        assert!(app.table_cell_editor.is_some(), "editor opens at {at:?}");
+        assert!(app.table_edit_ui.table_cell_editor.is_some(), "editor opens at {at:?}");
         app.mtext_select_all();
         app.mtext_type(text);
         assert!(app.commit_table_cell_editor());
@@ -1217,7 +1399,7 @@ fn copied_table_formula_follows_the_copys_cells() {
     edit(&mut app, DVec3::new(30.0, -5.0, 0.0), "2");
     edit(&mut app, DVec3::new(50.0, -5.0, 0.0), "=SUM(A1:B1)");
     let shown = |app: &OpenCADStudio, h: Handle| -> (String, bool) {
-        let doc = &app.tabs[app.active_tab].scene.document;
+        let doc = &app.tabs[app.active_tab].scene.session.document;
         let table = table_in(doc, h);
         (
             table.cell(0, 2).unwrap().contents[0].value.display().to_string(),
@@ -1236,7 +1418,7 @@ fn copied_table_formula_follows_the_copys_cells() {
     let copy = copies[0];
     edit(&mut app, DVec3::new(10.0, -105.0, 0.0), "10");
     assert_eq!(
-        table_in(&app.tabs[i].scene.document, copy).cell_text(0, 0),
+        table_in(&app.tabs[i].scene.session.document, copy).cell_text(0, 0),
         Some("10"),
         "the copy's A1 was edited"
     );
@@ -1259,7 +1441,7 @@ fn exploded_array_tables_keep_their_own_formulas() {
     let edit = |app: &mut OpenCADStudio, at: DVec3, text: &str| {
         let _ = app.dispatch_command("TABLEDIT");
         let _ = app.feed_command(crate::command::StepInput::Point(at));
-        assert!(app.table_cell_editor.is_some(), "editor opens at {at:?}");
+        assert!(app.table_edit_ui.table_cell_editor.is_some(), "editor opens at {at:?}");
         app.mtext_select_all();
         app.mtext_type(text);
         assert!(app.commit_table_cell_editor());
@@ -1267,7 +1449,7 @@ fn exploded_array_tables_keep_their_own_formulas() {
     edit(&mut app, DVec3::new(30.0, -5.0, 0.0), "2");
     edit(&mut app, DVec3::new(50.0, -5.0, 0.0), "=SUM(A1:B1)");
     let top_tables = |app: &OpenCADStudio| -> Vec<Handle> {
-        let doc = &app.tabs[app.active_tab].scene.document;
+        let doc = &app.tabs[app.active_tab].scene.session.document;
         doc.entities()
             .filter(|e| matches!(e, EntityType::Table(_)))
             .map(|e| e.common().handle)
@@ -1280,7 +1462,7 @@ fn exploded_array_tables_keep_their_own_formulas() {
     };
     let before: Vec<Handle> = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|e| matches!(e, EntityType::Insert(_)))
         .map(|e| e.common().handle)
@@ -1299,13 +1481,13 @@ fn exploded_array_tables_keep_their_own_formulas() {
     .expect("the array is made");
     let array: Vec<Handle> = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|e| matches!(e, EntityType::Insert(_)))
         .map(|e| e.common().handle)
         .filter(|h| !before.contains(h))
         .filter(|h| {
-            let doc = &app.tabs[i].scene.document;
+            let doc = &app.tabs[i].scene.session.document;
             doc.block_records
                 .iter()
                 .all(|record| record.is_layout() || !record.entity_handles.contains(h))
@@ -1319,32 +1501,32 @@ fn exploded_array_tables_keep_their_own_formulas() {
         }
         let selection: Vec<Handle> = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter(|e| matches!(e, EntityType::Insert(_)))
             .map(|e| e.common().handle)
             .filter(|h| !before.contains(h))
             .filter(|h| {
-                let doc = &app.tabs[i].scene.document;
+                let doc = &app.tabs[i].scene.session.document;
                 doc.block_records
                     .iter()
                     .all(|record| record.is_layout() || !record.entity_handles.contains(h))
             })
             .collect();
-        app.tabs[i].scene.selected.clear();
-        app.tabs[i].scene.selected.extend(selection);
+        app.tabs[i].scene.session.selection_set.selected.clear();
+        app.tabs[i].scene.session.selection_set.selected.extend(selection);
         let _ = app.dispatch_command("EXPLODE");
     }
     let mut tables = top_tables(&app);
     assert_eq!(tables.len(), 2, "two tables after EXPLODE");
     let x_of = |app: &OpenCADStudio, h: Handle| {
-        table_in(&app.tabs[app.active_tab].scene.document, h)
+        table_in(&app.tabs[app.active_tab].scene.session.document, h)
             .insertion_point
             .x
     };
     tables.sort_by(|a, b| x_of(&app, *a).total_cmp(&x_of(&app, *b)));
     let sum = |app: &OpenCADStudio, h: Handle| {
-        table_in(&app.tabs[app.active_tab].scene.document, h)
+        table_in(&app.tabs[app.active_tab].scene.session.document, h)
             .cell(0, 2)
             .unwrap()
             .contents[0]
@@ -1358,4 +1540,687 @@ fn exploded_array_tables_keep_their_own_formulas() {
     edit(&mut app, DVec3::new(210.0, -5.0, 0.0), "20");
     assert_eq!(sum(&app, tables[0]), "12", "first item follows its own A1");
     assert_eq!(sum(&app, tables[1]), "22", "second item follows its own A1");
+}
+
+/// A cell as a template file keeps it: a decimal value with a format and no
+/// source text of its own.
+#[test]
+fn a_decimal_cell_without_source_text_opens_with_its_value() {
+    use document::entities::table::{CellValueType, ValueUnitType};
+    let (mut app, handle) = fixture("x");
+    {
+        let i = app.active_tab;
+        let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity_mut(handle)
+        else {
+            panic!("table")
+        };
+        let value = &mut table.cell_mut(0, 0).unwrap().contents[0].value;
+        value.value_type = CellValueType::Double;
+        value.unit_type = ValueUnitType::NoUnits;
+        value.numeric_value = 9.1;
+        value.format = "%zs8".into();
+        value.formatted_value = "9.1".into();
+        value.text.clear();
+    }
+    start(&mut app, handle);
+    assert_eq!(app.mtext_editor.as_ref().unwrap().content.text(), "9.1");
+}
+
+/// The same cell holding a field: Properties shows the field's value, and
+/// the editor must open with it, with no regeneration of the table first.
+#[test]
+fn a_field_cell_without_source_text_opens_with_its_value() {
+    let (mut app, handle) = fixture("x");
+    {
+        let i = app.active_tab;
+        let document = &mut app.tabs[i].scene.session.document;
+        document
+            .set_table_cell_field(
+                handle,
+                0,
+                0,
+                r"%<\_FldIdx 0>%",
+                vec![document::fields::NewField::new(r"\AcVar userr1", "9.1")],
+            )
+            .expect("field");
+        let Some(EntityType::Table(table)) = document.get_entity_mut(handle) else {
+            panic!("table")
+        };
+        let value = &mut table.cell_mut(0, 0).unwrap().contents[0].value;
+        value.text.clear();
+        value.formatted_value.clear();
+    }
+    start(&mut app, handle);
+    assert_eq!(app.mtext_editor.as_ref().unwrap().content.text(), "9.1");
+}
+
+/// The cell editor draws the table's lines as preview wires; a middle-button
+/// pan must not take them away with the rubber band.
+#[test]
+fn the_table_lines_stay_drawn_while_the_view_is_panned_in_a_cell_edit() {
+    let (mut app, handle) = fixture("x");
+    start(&mut app, handle);
+    let i = app.active_tab;
+    let lines = |app: &OpenCADStudio| {
+        app.tabs[app.active_tab]
+            .scene
+            .shown_rubber_band()
+            .1
+            .len()
+    };
+    let shown = lines(&app);
+    assert!(shown > 0, "the edited table's lines are drawn");
+    // A pan starts where the pointer last moved.
+    app.tabs[i].scene.selection.borrow_mut().input.last_move_pos = Some(iced::Point::new(400.0, 300.0));
+    let _ = app.update(Message::Viewport(ViewportMsg::MiddlePress));
+    assert!(!app.tabs[i].scene.drawing_feedback_shown());
+    assert_eq!(lines(&app), shown, "a pan keeps the table's lines");
+    let _ = app.update(Message::Viewport(ViewportMsg::MiddleRelease));
+    assert_eq!(lines(&app), shown);
+}
+
+/// A formula cell stored with a field inside its formula (the 455 of
+/// `=(B7*455)/1000`, as a saved drawing stores one) opens with the formula text, the
+/// field written as its value, not with the bare result.
+#[test]
+fn a_formula_cell_holding_a_field_opens_with_its_formula() {
+    let (mut app, handle) = fixture("x");
+    {
+        let i = app.active_tab;
+        let document = &mut app.tabs[i].scene.session.document;
+        document.summary_info.custom_properties = vec![("Power".into(), "455".into())];
+        let Some(EntityType::Table(table)) = document.get_entity_mut(handle) else {
+            panic!("table")
+        };
+        table.cell_mut(1, 1).unwrap().set_text("10");
+        document
+            .set_table_cell_field(
+                handle,
+                0,
+                0,
+                r"%<\_FldIdx 0>%",
+                vec![document::fields::NewField::new(
+                    r"\AcExpr ((B2*%<\AcVar CustomDP.Power>%)/1000)",
+                    "4.55",
+                )],
+            )
+            .expect("field");
+    }
+    start(&mut app, handle);
+    assert_eq!(
+        app.mtext_editor.as_ref().unwrap().content.text(),
+        "=(B2*455)/1000"
+    );
+    // Nothing typed: closing the editor leaves the cell's fields alone.
+    assert!(app.commit_table_cell_editor());
+    let i = app.active_tab;
+    let document = &app.tabs[i].scene.session.document;
+    let Some(EntityType::Table(table)) = document.get_entity(handle) else {
+        panic!("table")
+    };
+    assert!(
+        crate::entities::table::cell_formula_shown(document, table, 0, 0).is_some(),
+        "the formula field is still there"
+    );
+}
+
+/// A cell A1 holding `=(B2*<power field>)/1000`, the way a saved drawing stores it.
+fn formula_cell_with_a_field(app: &mut OpenCADStudio, handle: Handle) {
+    let i = app.active_tab;
+    let document = &mut app.tabs[i].scene.session.document;
+    document.summary_info.custom_properties = vec![("Power".into(), "455".into())];
+    let Some(EntityType::Table(table)) = document.get_entity_mut(handle) else {
+        panic!("table")
+    };
+    table.cell_mut(1, 1).unwrap().set_text("10");
+    document
+        .set_table_cell_field(
+            handle,
+            0,
+            0,
+            r"%<\_FldIdx 0>%",
+            vec![document::fields::NewField::new(
+                r"\AcExpr ((B2*%<\AcVar CustomDP.Power>%)/1000)",
+                "4.55",
+            )],
+        )
+        .expect("field");
+}
+
+fn cell_field_handle(app: &OpenCADStudio, handle: Handle) -> Option<Handle> {
+    let Some(EntityType::Table(table)) = app.tabs[app.active_tab].scene.session.document.get_entity(handle)
+    else {
+        panic!("table")
+    };
+    table.cell(0, 0)?.contents.first()?.field_handle
+}
+
+/// A field inside the shown formula is shaded like a field in a text (the
+/// 455 of `=(B2*455)/1000`), and the shading follows the text when it is
+/// edited around the field.
+#[test]
+fn a_field_inside_a_shown_formula_is_shaded() {
+    let (mut app, handle) = fixture("x");
+    formula_cell_with_a_field(&mut app, handle);
+    start(&mut app, handle);
+    let ed = app.mtext_editor.as_ref().unwrap();
+    assert_eq!(ed.field_shading(), vec![(5, 8)]);
+    // Typing after the field keeps it shaded where it is.
+    app.mtext_type("+1");
+    let ed = app.mtext_editor.as_ref().unwrap();
+    assert_eq!(ed.content.text(), "=(B2*455)/1000+1");
+    assert_eq!(ed.field_shading(), vec![(5, 8)]);
+}
+
+/// The spans follow an edit before them and drop when it touches them.
+#[test]
+fn operand_ranges_follow_the_edited_text() {
+    use crate::app::mtext_editor::operand_ranges;
+    let old = "=(B2*455)/1000";
+    let spans = [5..8];
+    assert_eq!(operand_ranges(old, "=(B2*455)/1000+1", &spans), vec![Some(5..8)]);
+    assert_eq!(operand_ranges(old, "=(B22*455)/1000", &spans), vec![Some(6..9)]);
+    assert_eq!(operand_ranges(old, "=(B2*4)/1000", &spans), vec![None]);
+    // Typed at the end of the field, the character is outside it.
+    assert_eq!(operand_ranges(old, "=(B2*4555)/1000", &spans), vec![Some(5..8)]);
+    assert_eq!(operand_ranges(old, "=(B2*45)/1000", &spans), vec![None]);
+}
+
+/// Double-clicking the shaded field opens the Field window on it; a
+/// double-click elsewhere does not, and closing it leaves the cell alone.
+#[test]
+fn double_clicking_a_field_in_a_shown_formula_opens_the_field_window() {
+    use crate::ui::window::field_dialog::FieldTarget;
+    let (mut app, handle) = fixture("x");
+    formula_cell_with_a_field(&mut app, handle);
+    let field = cell_field_handle(&app, handle);
+    start(&mut app, handle);
+    app.mtext_select_word(2);
+    assert!(app.field_dialogs.field_dialog.is_none(), "B2 is not a field");
+    app.mtext_select_word(6);
+    let dialog = app.field_dialogs.field_dialog.as_ref().expect("the Field window");
+    assert_eq!(dialog.target, FieldTarget::CellOperand(handle));
+    assert!(
+        dialog.code().0.contains("Power"),
+        "the window shows the field: {:?}",
+        dialog.code().0
+    );
+    app.close_field_dialog();
+    assert!(app.mtext_editor.is_some(), "back in the cell editor");
+    assert_eq!(
+        app.mtext_editor.as_ref().unwrap().content.text(),
+        "=(B2*455)/1000"
+    );
+    assert!(app.commit_table_cell_editor());
+    assert_eq!(cell_field_handle(&app, handle), field, "the field tree stays");
+}
+
+/// A colour picked for the whole text of a formula in a number cell: the
+/// formula fits the cell's data type (no question about changing it), stays
+/// a formula with the colour as the cell's text colour, and its content
+/// keeps the format it had (text height, data type and picture).
+#[test]
+fn a_colour_over_a_formula_in_a_number_cell_keeps_the_formula_and_its_format() {
+    use document::entities::table::CellStylePropertyFlags as P;
+    use document::types::Color;
+    let (mut app, handle) = fixture("x");
+    let i = app.active_tab;
+    let own = P::TEXT_HEIGHT | P::DATA_TYPE | P::DATA_FORMAT;
+    {
+        let Some(EntityType::Table(table)) =
+            app.tabs[i].scene.session.document.get_entity_mut(handle)
+        else {
+            panic!("table")
+        };
+        table.cell_mut(0, 2).unwrap().set_text("2");
+        table.cell_mut(0, 3).unwrap().set_text("3");
+    }
+    let _ = app.run_command_line("TABLEDIT 10,-5 =C1+D1");
+    assert!(
+        formula_code(&app, handle).is_some(),
+        "the cell starts as a formula"
+    );
+    {
+        // The format sits on the content itself, as a file keeps it: a
+        // Decimal Number with two decimals, 0.3 high.
+        let Some(EntityType::Table(table)) =
+            app.tabs[i].scene.session.document.get_entity_mut(handle)
+        else {
+            panic!("table")
+        };
+        let content = &mut table.cell_mut(0, 0).unwrap().contents[0];
+        content.text_height = 0.3;
+        content.format_value_data_type = 2;
+        content.format_value_unit_type = 0;
+        content.value_format = "%lu2%pr2".to_string();
+        content.format_override_flags |= own.bits() as i32;
+        assert_eq!(
+            crate::entities::table::cell_data_kind(table, 0, 0).map(|(kind, _)| kind),
+            Some(3),
+            "the cell reads as a Decimal Number"
+        );
+    }
+    start(&mut app, handle);
+    let len = app
+        .mtext_editor
+        .as_ref()
+        .unwrap()
+        .content
+        .text()
+        .chars()
+        .count();
+    app.mtext_editor.as_mut().unwrap().sel = Some((0, len));
+    let _ = app.update(Message::MText(MTextMsg::ColorChanged(Color::Index(1))));
+    let _ = app.update(Message::Table(TableMsg::EditorClick(iced::Point::new(
+        -1000.0, -1000.0,
+    ))));
+    assert_ne!(
+        app.active_modal,
+        Some(super::ModalKind::TableCellEntry),
+        "a formula must not ask to change the cell's data type"
+    );
+    assert!(
+        app.table_edit_ui.table_cell_editor.is_none(),
+        "the edit is committed"
+    );
+    let code = formula_code(&app, handle).expect("the cell is still a formula");
+    assert!(code.contains("C1+D1"), "{code}");
+    let Some(EntityType::Table(table)) = app.tabs[i].scene.session.document.get_entity(handle)
+    else {
+        panic!("table")
+    };
+    let cell = table.cell(0, 0).unwrap();
+    let content = &cell.contents[0];
+    assert_eq!(content.text_height, 0.3, "the text height the content had");
+    assert!(
+        content.sets(own),
+        "the content still sets its height, type and picture"
+    );
+    assert_eq!(
+        (
+            content.format_value_data_type,
+            content.format_value_unit_type,
+            content.value_format.as_str()
+        ),
+        (2, 0, "%lu2%pr2")
+    );
+    assert_eq!(
+        crate::entities::table::cell_data_kind(table, 0, 0),
+        Some((3, "%lu2%pr2".to_string())),
+        "the cell is still a Decimal Number with its picture"
+    );
+    let style = cell.style.as_ref().expect("the colour is the cell's own");
+    assert!(style.property_flags.contains(P::CONTENT_COLOR));
+    assert_eq!(style.content_color, Color::Index(1));
+}
+
+/// A text colour picked in Properties for ONE cell colours that cell's text,
+/// not the table (its grid and every other cell): the row sets its own field,
+/// in the palette and through the control protocol alike.
+#[test]
+fn a_cell_text_color_from_properties_colours_only_that_cell() {
+    use document::entities::table::CellStylePropertyFlags;
+    use document::types::Color;
+    let (mut app, handle) = fixture("x");
+    let i = app.active_tab;
+    let before = app.tabs[i]
+        .scene
+        .session
+        .document
+        .get_entity(handle)
+        .unwrap()
+        .common()
+        .color;
+    app.tabs[i]
+        .scene
+        .select_table_cells(crate::scene::TableCellSelection {
+            table: handle,
+            anchor: (0, 0),
+            end: (0, 0),
+        });
+    app.refresh_properties();
+    let row = app.tabs[i]
+        .properties
+        .sections
+        .iter()
+        .flat_map(|section| &section.props)
+        .find(|property| property.field == "tbl_cell_content_color")
+        .cloned()
+        .expect("the picked cell shows a Text color row");
+    let _ = app.set_property_value(row, &serde_json::json!(3)).unwrap();
+    app.finish_pending_history(i);
+    let document = &app.tabs[i].scene.session.document;
+    let Some(EntityType::Table(table)) = document.get_entity(handle) else {
+        panic!("table")
+    };
+    assert_eq!(
+        table.common.color, before,
+        "the table's own colour (its grid) changed"
+    );
+    let style = table
+        .cell(0, 0)
+        .unwrap()
+        .style
+        .as_ref()
+        .expect("the cell gets a style of its own");
+    assert!(style
+        .property_flags
+        .contains(CellStylePropertyFlags::CONTENT_COLOR));
+    assert_eq!(style.content_color, Color::Index(3));
+    assert!(
+        table
+            .cell(0, 1)
+            .unwrap()
+            .style
+            .as_ref()
+            .is_none_or(|s| s.content_color != Color::Index(3)),
+        "a cell that was not picked took the colour"
+    );
+    // The palette draws the row with a picker of its own for the same reason.
+    for field in ["tbl_cell_content_color", "tbl_cell_background_color"] {
+        assert!(
+            crate::ui::properties::is_field_color(field),
+            "{field} must get its own colour picker in the palette, not the entity colour's"
+        );
+    }
+}
+
+#[test]
+fn the_first_colour_edit_of_a_table_opened_from_a_file_redraws_its_picture() {
+    first_colour_edit_redraws(true);
+}
+
+#[test]
+fn the_first_colour_edit_of_a_table_made_in_the_session_redraws_its_picture() {
+    first_colour_edit_redraws(false);
+}
+
+#[test]
+fn the_first_colour_edit_of_a_table_without_a_block_name_redraws_its_picture() {
+    first_colour_edit_redraws_named(true, true);
+}
+
+fn first_colour_edit_redraws(reload: bool) {
+    first_colour_edit_redraws_named(reload, false);
+}
+
+fn first_colour_edit_redraws_named(reload: bool, nameless: bool) {
+    use document::types::Color;
+    let (app, handle) = fixture("x");
+    // One file per variant: the tests run in parallel and removed each other's file.
+    let path = std::env::temp_dir().join(format!(
+        "ocs_tblcol_{}_{}_{}.dxf",
+        std::process::id(),
+        reload as u8,
+        nameless as u8
+    ));
+    let _ = std::fs::remove_file(&path);
+    crate::io::save(&app.tabs[app.active_tab].scene.session.document, &path).unwrap();
+    let mut app = if reload { OpenCADStudio::new_for_test() } else { app };
+    let p = path.to_string_lossy().replace('\\', "\\\\");
+    if reload {
+        let opened = app.automation_op(&format!(r#"{{"op":"open","path":"{p}"}}"#));
+        assert_eq!(opened["ok"], true, "{}", opened["error"]);
+    }
+    let i = app.active_tab;
+    let handle = {
+        let doc = &app.tabs[i].scene.session.document;
+        doc.entities()
+            .find_map(|e| match e {
+                EntityType::Table(t) => Some(t.common.handle),
+                _ => None,
+            })
+            .unwrap_or(handle)
+    };
+    if nameless {
+        if let Some(EntityType::Table(t)) =
+            app.tabs[i].scene.session.document.get_entity_mut(handle)
+        {
+            t.block_name.clear();
+        }
+    }
+    app.tabs[i]
+        .scene
+        .select_table_cells(crate::scene::TableCellSelection {
+            table: handle,
+            anchor: (0, 0),
+            end: (0, 0),
+        });
+    app.refresh_properties();
+    let row = app.tabs[i]
+        .properties
+        .sections
+        .iter()
+        .flat_map(|section| &section.props)
+        .find(|property| property.field == "tbl_cell_content_color")
+        .cloned()
+        .expect("Text color row");
+    let before: Vec<[f32; 4]> = app.tabs[i]
+        .scene
+        .entity_wires()
+        .iter()
+        .filter(|wire| wire.name == handle.value().to_string())
+        .flat_map(|wire| table_wire_colors(wire))
+        .collect();
+    let _ = app.set_property_value(row, &serde_json::json!(3)).unwrap();
+    app.finish_pending_history(i);
+    let _ = std::fs::remove_file(&path);
+    let green = crate::display::tess_util::aci_to_rgba(&Color::Index(3));
+    let drawn = |app: &OpenCADStudio| -> Vec<[f32; 4]> {
+        let name = handle.value().to_string();
+        app.tabs[app.active_tab]
+            .scene
+            .entity_wires()
+            .iter()
+            .filter(|wire| wire.name.starts_with(&name))
+            .flat_map(|wire| table_wire_colors(wire))
+            .collect()
+    };
+    let after = drawn(&app);
+    assert!(
+        after.iter().any(|c| (c[0] - green[0]).abs() < 1e-3
+            && (c[1] - green[1]).abs() < 1e-3
+            && (c[2] - green[2]).abs() < 1e-3),
+        "no wire of the table is drawn in the new colour; before {before:?}, after {after:?}"
+    );
+}
+
+/// Every colour a table wire is drawn with: the stroke colour, the raw colour
+/// and the colour of each glyph vertex.
+fn table_wire_colors(wire: &crate::display::wire_model::WireModel) -> Vec<[f32; 4]> {
+    let mut colors = vec![wire.color];
+    colors.extend(wire.text_verts.iter().map(|v| v.color));
+    colors
+}
+
+/// A table made shorter than its text, by the bottom arrow or by the Table
+/// height property, keeps every row high enough for its wrapped lines: the
+/// rows grow back instead of sliding under the texts of their neighbours.
+#[test]
+fn a_table_made_shorter_keeps_its_rows_as_high_as_their_text() {
+    let long = "word ".repeat(40);
+    let heights = |app: &OpenCADStudio, handle: Handle| -> Vec<f64> {
+        match app.tabs[app.active_tab]
+            .scene
+            .session
+            .document
+            .get_entity(handle)
+        {
+            Some(EntityType::Table(table)) => table.rows.iter().map(|row| row.height).collect(),
+            _ => panic!("table"),
+        }
+    };
+    let needed = {
+        let (app, handle) = fixture(&long);
+        let document = &app.tabs[app.active_tab].scene.session.document;
+        let Some(EntityType::Table(table)) = document.get_entity(handle) else {
+            panic!("table")
+        };
+        let mut table = (**table).clone();
+        for row in &mut table.rows {
+            row.height = 1.0e-6;
+        }
+        crate::entities::table::settle_table(&mut table, document);
+        table.rows.iter().map(|row| row.height).collect::<Vec<_>>()
+    };
+    let fits = |found: &[f64], how: &str| {
+        for (row, (height, need)) in found.iter().zip(&needed).enumerate() {
+            assert!(
+                *height >= need - 1e-6,
+                "{how}: row {row} is {height} high, its text needs {need}"
+            );
+        }
+        assert!(
+            found.iter().sum::<f64>() < 30.0,
+            "{how}: the table got shorter"
+        );
+    };
+
+    let (mut app, handle) = fixture(&long);
+    let i = app.active_tab;
+    let dragged = app.perform_grip_drag(i, handle, 2, [0.0, -0.5, 0.0]);
+    assert!(dragged.is_ok(), "the drag was refused");
+    fits(&heights(&app, handle), "grip");
+    app.undo_active_tab();
+    assert_eq!(
+        heights(&app, handle),
+        [10.0; 3],
+        "one undo brings the rows back"
+    );
+
+    let (mut app, handle) = fixture(&long);
+    app.automation_op(&format!(
+        r#"{{"op":"select","handles":["{:X}"]}}"#,
+        handle.value()
+    ));
+    app.refresh_properties();
+    let _ = app.update(Message::Prop(crate::ui::properties::PropMsg::GeomInput {
+        field: "tbl_height",
+        value: "0.5".to_owned(),
+    }));
+    let _ = app.update(Message::Prop(crate::ui::properties::PropMsg::GeomCommit(
+        "tbl_height",
+    )));
+    fits(&heights(&app, handle), "property");
+}
+
+/// The fixture's document saved as a DWG and opened again.
+fn reopened_from_dwg(app: &OpenCADStudio, name: &str) -> (OpenCADStudio, Handle) {
+    let path = std::env::temp_dir().join(format!("ocs_{name}_{}.dwg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    crate::io::save(&app.tabs[app.active_tab].scene.session.document, &path).unwrap();
+    let mut app = OpenCADStudio::new_for_test();
+    let p = path.to_string_lossy().replace('\\', "\\\\");
+    let opened = app.automation_op(&format!(r#"{{"op":"open","path":"{p}"}}"#));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(opened["ok"], true, "{}", opened["error"]);
+    let i = app.active_tab;
+    app.tabs[i].scene.selection.borrow_mut().view.vp_size = (800.0, 600.0);
+    let handle = app.tabs[i]
+        .scene
+        .session
+        .document
+        .entities()
+        .find_map(|e| match e {
+            EntityType::Table(t) => Some(t.common.handle),
+            _ => None,
+        })
+        .expect("the table");
+    (app, handle)
+}
+
+/// A table drawn from the picture of its file snaps where its borders meet,
+/// and at nothing else: no middles, no text insertion points.
+#[test]
+fn a_table_drawn_from_its_picture_snaps_where_its_borders_meet() {
+    use crate::display::wire_model::SnapHint;
+    let (app, _) = fixture("x");
+    let (app, handle) = reopened_from_dwg(&app, "picture_snaps");
+    let scene = &app.tabs[app.active_tab].scene;
+    assert!(
+        table_in(&scene.session.document, handle).block_record_handle.is_some(),
+        "the table is drawn from its picture"
+    );
+    let name = handle.value().to_string();
+    let wires = scene.entity_wires();
+    let mut points: Vec<(i64, i64)> = Vec::new();
+    for wire in wires.iter().filter(|wire| wire.name == name) {
+        assert!(wire.key_vertices.is_empty(), "segment middles are read from these");
+        for (point, hint) in wire.iter_snap_points() {
+            assert!(matches!(hint, SnapHint::Endpoint), "{hint:?} at {point}");
+            points.push((point.x.round() as i64, -point.y.round() as i64));
+        }
+    }
+    points.sort_unstable();
+    let corners: Vec<(i64, i64)> = (0..=4)
+        .flat_map(|column| (0..=3).map(move |row| (column * 20, row * 10)))
+        .collect();
+    assert_eq!(points, corners);
+}
+
+/// A word wider than its cell wraps while it is typed as it does in the
+/// finished table; an ordinary MTEXT still lets it run past its width.
+#[test]
+fn a_long_word_wraps_in_the_cell_editor_as_in_the_table() {
+    let lines = |app: &OpenCADStudio| {
+        let mut tops: Vec<i64> = app
+            .mtext_editor
+            .as_ref()
+            .unwrap()
+            .glyph_boxes
+            .iter()
+            .map(|b| (b.local[1] * 1000.0).round() as i64)
+            .collect();
+        tops.sort_unstable();
+        tops.dedup();
+        tops.len()
+    };
+    let word = "ABCDEFGHIJ".repeat(40);
+    let (mut app, handle) = fixture(&word);
+    start(&mut app, handle);
+    assert!(lines(&app) > 1, "the long word stayed on one line");
+    app.rebuild_mtext_preview();
+    assert!(lines(&app) > 1, "a rebuild put the word back on one line");
+    let template = app.table_edit_ui.table_cell_editor.as_ref().unwrap().picture.text.clone();
+    app.mtext_cancel();
+    app.open_mtext_editor(DVec3::ZERO, None, &word, template.height, Some(template));
+    assert_eq!(lines(&app), 1, "an ordinary MTEXT must not break a word");
+}
+
+/// How far the glyphs of a table reach right and down from its corner.
+fn glyph_reach(app: &OpenCADStudio, handle: Handle) -> (f64, f64) {
+    let document = &app.tabs[app.active_tab].scene.session.document;
+    drawn_glyphs(document, table_in(document, handle))
+        .iter()
+        .fold((0.0, 0.0), |(x, y), g| (f64::max(x, g[0]), f64::max(y, -g[1])))
+}
+
+/// A long word typed in a table that came from a DWG stays in its cell, and
+/// the row grows to hold its lines, at once and after the drawing is saved and
+/// opened again.
+#[test]
+fn a_long_word_typed_in_a_table_from_a_dwg_stays_in_its_cell() {
+    let (mut app, handle) = fixture("x");
+    let i = app.active_tab;
+    if let Some(EntityType::Table(t)) = app.tabs[i].scene.session.document.get_entity_mut(handle) {
+        t.cell_mut(0, 1).unwrap().set_text("");
+    }
+    let (mut app, handle) = reopened_from_dwg(&app, "longword_a");
+    start(&mut app, handle);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::AppendChar("ABCDEFGHIJ".repeat(40))));
+    assert!(app.commit_table_cell_editor());
+    let height = |app: &OpenCADStudio, handle| {
+        table_in(&app.tabs[app.active_tab].scene.session.document, handle).rows[0].height
+    };
+    let row = height(&app, handle);
+    let (right, bottom) = glyph_reach(&app, handle);
+    assert!(row > 10.0, "the row kept its height {row}");
+    assert!(right <= 20.0, "the text runs {right} past its 20 wide cell");
+    assert!(bottom <= row, "the text ends {bottom} down in a row {row} high");
+
+    let (app, handle) = reopened_from_dwg(&app, "longword_b");
+    let row = height(&app, handle);
+    let (right, bottom) = glyph_reach(&app, handle);
+    assert!(right <= 20.0, "after reopening the text runs {right} past its cell");
+    assert!(bottom <= row, "after reopening the text ends {bottom} down in a row {row} high");
 }

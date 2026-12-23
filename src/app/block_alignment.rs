@@ -7,6 +7,7 @@ use crate::scene::{
 use document::Handle;
 use glam::DVec3;
 use iced::Task;
+use crate::command::result::DocumentEdit;
 
 impl OpenCADStudio {
     pub(super) fn alignment_grip_markers(&self, insert: Handle, offset: [f64; 3]) -> Vec<GripDef> {
@@ -29,7 +30,7 @@ impl OpenCADStudio {
         let i = self.active_tab;
         let tab = &self.tabs[i];
         if tab.active_cmd.is_some()
-            || tab.scene.selected.len() != 1
+            || tab.scene.session.selection_set.selected.len() != 1
             || tab.selected_handle != Some(insert)
         {
             return false;
@@ -59,22 +60,22 @@ impl OpenCADStudio {
         self.command_line.push_info(&command.prompt());
         self.tabs[i].active_cmd = Some(Box::new(command));
         self.tabs[i].last_cursor_world = anchor;
-        self.last_point = Some(anchor);
-        self.grip_hover = None;
-        self.grip_popup = None;
+        self.point_input.last_point = Some(anchor);
+        self.grip_edit.grip_hover = None;
+        self.grip_edit.grip_popup = None;
         self.refresh_command_point_pick_context(i);
         self.refresh_active_cmd_preview(i);
         true
     }
 
     pub(super) fn handle_block_alignment(&mut self, result: CmdResult) -> Task<Message> {
-        let CmdResult::AlignBlockReference {
+        let CmdResult::Edit(DocumentEdit::AlignBlockReference {
             document,
             alignment,
             cursor,
             context,
             flipped,
-        } = result
+        }) = result
         else {
             unreachable!()
         };
@@ -87,7 +88,7 @@ impl OpenCADStudio {
                     i,
                     super::tab_document::HistoryLabel::Message("Align block reference"),
                 );
-                let mut staged = self.tabs[i].scene.document.clone();
+                let mut staged = self.tabs[i].scene.session.document.clone();
                 *staged.get_entity_mut(insert).unwrap() = entity;
                 self.apply_action_document_and_bump(i, staged);
                 self.tabs[i].dirty = true;

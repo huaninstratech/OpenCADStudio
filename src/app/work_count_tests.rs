@@ -9,6 +9,11 @@ use crate::scene::view::camera::Camera;
 use document::entities::{Insert, Line};
 use document::types::Vector3;
 use document::{EntityType, Handle};
+use crate::ui::messages::ViewportMsg;
+use crate::ui::messages::LayoutMsg;
+use crate::ui::messages::HistoryMsg;
+use crate::ui::messages::SelectionEditMsg;
+use crate::ui::messages::ScriptMsg;
 
 /// The size of the made drawing. The limits do not change with it: that is
 /// what the tests show.
@@ -157,7 +162,7 @@ fn since(app: &OpenCADStudio, before: Work) -> Work {
 }
 
 fn script(app: &mut OpenCADStudio, line: &str) {
-    let _ = app.update_root(Message::ScriptLine(line.to_string()));
+    let _ = app.update_root(Message::Script(ScriptMsg::Line(line.to_string())));
 }
 
 /// One instalment of a command: the command stays at its next prompt.
@@ -166,11 +171,11 @@ fn script_part(app: &mut OpenCADStudio, line: &str) {
 }
 
 fn pointer_to(app: &mut OpenCADStudio, x: f32, y: f32) {
-    let _ = app.update(Message::ViewportMove(iced::Point::new(x, y)));
+    let _ = app.update(Message::Viewport(ViewportMsg::Move(iced::Point::new(x, y))));
 }
 
 fn entities(app: &OpenCADStudio) -> usize {
-    app.tabs[app.active_tab].scene.document.entities().count()
+    app.tabs[app.active_tab].scene.session.document.entities().count()
 }
 
 fn prompt(app: &OpenCADStudio) -> String {
@@ -183,7 +188,7 @@ fn prompt(app: &OpenCADStudio) -> String {
 
 /// The start point of the line `handle`.
 fn start_of(app: &OpenCADStudio, handle: Handle) -> (f64, f64) {
-    match app.tabs[app.active_tab].scene.document.get_entity(handle) {
+    match app.tabs[app.active_tab].scene.session.document.get_entity(handle) {
         Some(EntityType::Line(line)) => (line.start.x, line.start.y),
         _ => panic!("the line exists"),
     }
@@ -192,7 +197,7 @@ fn start_of(app: &OpenCADStudio, handle: Handle) -> (f64, f64) {
 fn last_line(app: &OpenCADStudio) -> Handle {
     app.tabs[app.active_tab]
         .scene
-        .document
+        .session.document
         .entities()
         .map(|entity| entity.common().handle)
         .max_by_key(|handle| handle.value())
@@ -249,7 +254,7 @@ fn an_erase_and_its_undo_are_patched_into_the_display() {
     assert_eq!(entities(&app), LINES - 1);
 
     within_limit(&mut app, "undo one erase", |app| {
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(HistoryMsg::Undo));
     });
     assert_eq!(entities(&app), LINES);
 }
@@ -297,7 +302,7 @@ fn a_new_layer_and_a_zoom_do_no_work() {
     assert!(
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .layers
             .get("WORK")
             .is_some(),
@@ -431,7 +436,7 @@ fn command(app: &mut OpenCADStudio, line: &str) {
 }
 
 fn count(app: &OpenCADStudio, is_kind: fn(&EntityType) -> bool) -> usize {
-    let document = &app.tabs[app.active_tab].scene.document;
+    let document = &app.tabs[app.active_tab].scene.session.document;
     document.entities().filter(|entity| is_kind(entity)).count()
 }
 
@@ -527,7 +532,7 @@ fn a_changed_setting_is_written_one_time_and_not_again() {
 fn shown(app: &OpenCADStudio) -> (usize, usize) {
     let scene = &app.tabs[app.active_tab].scene;
     let wires = scene.model_tile_wires_arc(0, &Camera::default(), 1.0, 1.0);
-    let shown = wires.iter().filter(|wire| wire.display_visible);
+    let shown = wires.wires.iter().filter(|wire| wire.display_visible);
     let red = shown
         .clone()
         .filter(|wire| wire.color[0] > 0.9 && wire.color[1] < 0.1)
@@ -537,7 +542,7 @@ fn shown(app: &OpenCADStudio) -> (usize, usize) {
 
 /// Where the view looks, and from how far.
 fn view(app: &OpenCADStudio) -> (glam::DVec3, f32) {
-    let camera = app.tabs[app.active_tab].scene.camera.borrow();
+    let camera = app.tabs[app.active_tab].scene.view_state.camera.borrow();
     (camera.target, camera.distance)
 }
 
@@ -553,7 +558,7 @@ fn a_copy_of_all_lines_and_its_undo_are_one_pass() {
     assert_eq!(entities(&app), 2 * LINES);
 
     within_limit(&mut app, "undo the copy of all lines", |app| {
-        let _ = app.update(Message::Undo);
+        let _ = app.update(Message::History(HistoryMsg::Undo));
     });
     assert_eq!(entities(&app), LINES);
 }
@@ -579,7 +584,7 @@ fn a_rotation_of_all_lines_is_one_pass() {
 fn a_selection_of_all_lines_does_no_work() {
     let mut app = large_drawing();
     within_limit(&mut app, "select all lines", |app| {
-        let _ = app.update(Message::SelectAllShortcut);
+        let _ = app.update(Message::SelectionEdit(SelectionEditMsg::SelectAllShortcut));
     });
     assert_eq!(
         app.tabs[app.active_tab].scene.selected_entities().len(),
@@ -598,19 +603,19 @@ fn a_pan_and_a_wheel_zoom_do_no_work() {
     let before = view(&app);
     within_limit(&mut app, "pan with the middle button", |app| {
         pointer_to(app, 400.0, 300.0);
-        let _ = app.update(Message::ViewportMiddlePress);
+        let _ = app.update(Message::Viewport(ViewportMsg::MiddlePress));
         pointer_to(app, 450.0, 320.0);
         pointer_to(app, 470.0, 330.0);
-        let _ = app.update(Message::ViewportMiddleRelease);
+        let _ = app.update(Message::Viewport(ViewportMsg::MiddleRelease));
     });
     let panned = view(&app);
     assert_ne!(panned.0, before.0, "the view moved");
 
     within_limit(&mut app, "zoom with the wheel", |app| {
-        let _ = app.update(Message::ViewportScroll(iced::mouse::ScrollDelta::Lines {
+        let _ = app.update(Message::Viewport(ViewportMsg::Scroll(iced::mouse::ScrollDelta::Lines {
             x: 0.0,
             y: 1.0,
-        }));
+        })));
     });
     assert_ne!(view(&app).1, panned.1, "the view zoomed");
 }
@@ -665,13 +670,13 @@ fn a_change_of_the_layer_of_all_lines_is_one_pass() {
 fn a_layout_switch_assembles_the_display_one_time() {
     let mut app = large_drawing();
     within_limit(&mut app, "switch to a paper layout", |app| {
-        let _ = app.update(Message::LayoutSwitch("Layout1".to_string()));
+        let _ = app.update(Message::Layout(LayoutMsg::Switch("Layout1".to_string())));
     });
-    assert_eq!(app.tabs[app.active_tab].scene.current_layout, "Layout1");
+    assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, "Layout1");
 
     within_limit(&mut app, "switch back to model space", |app| {
-        let _ = app.update(Message::LayoutSwitch("Model".to_string()));
+        let _ = app.update(Message::Layout(LayoutMsg::Switch("Model".to_string())));
     });
-    assert_eq!(app.tabs[app.active_tab].scene.current_layout, "Model");
+    assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, "Model");
     assert_eq!(shown(&app).0, LINES);
 }

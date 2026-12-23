@@ -7,6 +7,8 @@ use crate::scene::{
     block_orientation_parameter as orientation, block_parameter_properties as native,
 };
 use crate::ui::properties::FieldKey;
+use crate::ui::properties::PropMsg;
+use crate::ui::messages::ViewportMsg;
 
 const BASE: &str = "  Ouvert — مفتوح — 1 + 2  ";
 const FLIPPED: &str = "Fermé — 關閉 \\ literal";
@@ -17,7 +19,7 @@ fn setup() -> (OpenCADStudio, Handle, Handle, Handle) {
     let i = app.active_tab;
     let def = app.tabs[i].active_block_edit_session().unwrap().br_handle;
     let member = members(&app)[0];
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let parameter = orientation::create(
         doc,
         def,
@@ -37,18 +39,18 @@ fn setup() -> (OpenCADStudio, Handle, Handle, Handle) {
     )
     .unwrap();
     let _ = app.dispatch_command("BSAVE");
-    app.tabs[i].scene.selected.clear();
+    app.tabs[i].scene.session.selection_set.selected.clear();
     app.tabs[i].selected_authoring = Some(parameter);
     app.refresh_properties();
     (app, insert, def, parameter)
 }
 
 fn edit(app: &mut OpenCADStudio, field: &'static str, value: &str) {
-    let _ = app.update(Message::PropGeomInput {
+    let _ = app.update(Message::Prop(PropMsg::GeomInput {
         field,
         value: value.into(),
-    });
-    let _ = app.update(Message::PropGeomCommit(field));
+    }));
+    let _ = app.update(Message::Prop(PropMsg::GeomCommit(field)));
 }
 
 fn labels(doc: &document::Document, def: Handle, parameter: Handle) -> Vec<String> {
@@ -89,7 +91,7 @@ fn batch_reference_properties_edit_common_numeric_and_state_rows() {
     let (mut app, first, def, flip) = setup();
     let i = app.active_tab;
     let linear = crate::scene::block_distance_parameter::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         def,
         crate::scene::block_distance_parameter::Kind::Linear,
         Vector3::ZERO,
@@ -99,7 +101,7 @@ fn batch_reference_properties_edit_common_numeric_and_state_rows() {
     .unwrap();
     let _ = app.dispatch_command("BSAVE");
     let _ = app.dispatch_command("BCLOSE");
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let second = doc
         .add_entity(EntityType::Insert(Insert::new(
             "EDIT_ME",
@@ -127,7 +129,7 @@ fn batch_reference_properties_edit_common_numeric_and_state_rows() {
     let distance = parameters.iter().find(|p| p.handle == linear).unwrap();
     let flip = parameters.iter().find(|p| p.handle == flip).unwrap();
     let select = |app: &mut OpenCADStudio, second, refresh| {
-        app.tabs[i].scene.deselect_all();
+        app.tabs[i].scene.session.deselect_all();
         app.tabs[i].scene.select_entity(first, true);
         app.tabs[i].scene.select_entity(second, false);
         if refresh {
@@ -156,22 +158,22 @@ fn batch_reference_properties_edit_common_numeric_and_state_rows() {
     assert_eq!(mixed, crate::tr!("common", "varies"));
     let (flip_key, selected, _) = choice(&app);
     assert_eq!(selected, crate::ui::properties::MIXED_BLOCK_CHOICE);
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     let submit = |app: &mut OpenCADStudio, key, value: &str| {
-        let _ = app.update(Message::PropBlockInput {
+        let _ = app.update(Message::Prop(PropMsg::BlockInput {
             key,
             value: value.into(),
-        });
-        let _ = app.update(Message::PropBlockCommit(key));
+        }));
+        let _ = app.update(Message::Prop(PropMsg::BlockCommit(key)));
     };
     submit(&mut app, key, "-3");
-    assert!(app.tabs[i].scene.document == before);
+    assert!(app.tabs[i].scene.session.document == before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
 
     // The second evaluation must be able to fail after staging the first.
     let last = *app.tabs[i].properties.source_handles.last().unwrap();
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let dictionary = doc.ensure_extension_dictionary(last);
     let Some(document::objects::ObjectType::Dictionary(dictionary)) =
         doc.objects.get_mut(&dictionary)
@@ -182,58 +184,58 @@ fn batch_reference_properties_edit_common_numeric_and_state_rows() {
     let malformed = doc.clone();
     assert!(app.block_property_target_is_current(key));
     submit(&mut app, key, "15");
-    assert!(app.tabs[i].scene.document == malformed);
+    assert!(app.tabs[i].scene.session.document == malformed);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
-    app.tabs[i].scene.document = before.clone();
+    app.tabs[i].scene.session.document = before.clone();
 
     submit(&mut app, key, "8 + 7");
-    let changed = app.tabs[i].scene.document.clone();
+    let changed = app.tabs[i].scene.session.document.clone();
     for (reference, expected) in [(first, 15.), (second, 15.), (other, 10.)] {
         let frame = actions::instance::frame(&changed, reference, distance).unwrap();
         assert_eq!(frame.base.distance(frame.end), expected);
     }
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
     app.undo_steps(1);
-    let restored = &app.tabs[i].scene.document;
+    let restored = &app.tabs[i].scene.session.document;
     for (reference, expected) in [(first, 12.), (second, 10.), (other, 10.)] {
         let frame = actions::instance::frame(restored, reference, distance).unwrap();
         assert_eq!(frame.base.distance(frame.end), expected);
         assert_eq!(restored.get_entity(reference), before.get_entity(reference));
     }
     app.redo_steps(1);
-    assert!(app.tabs[i].scene.document == changed);
+    assert!(app.tabs[i].scene.session.document == changed);
     assert_eq!(number(&app).0, key);
 
     select(&mut app, other, false);
-    let _ = app.update(Message::PropBlockChoice {
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice {
         key: flip_key,
         index: 1,
-    });
-    assert!(app.tabs[i].scene.document == changed);
+    }));
+    assert!(app.tabs[i].scene.session.document == changed);
     select(&mut app, other, true);
     assert_ne!(choice(&app).0, flip_key);
     select(&mut app, second, true);
     let (current, _, _) = choice(&app);
-    let _ = app.update(Message::PropBlockChoice {
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice {
         key: flip_key,
         index: 1,
-    });
-    assert!(app.tabs[i].scene.document == changed);
-    let _ = app.update(Message::PropBlockChoice {
+    }));
+    assert!(app.tabs[i].scene.session.document == changed);
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice {
         key: current,
         index: 1,
-    });
+    }));
     for (reference, flipped) in [(first, true), (second, true), (other, false)] {
         assert_eq!(
-            actions::instance::value(&app.tabs[i].scene.document, reference, flip).unwrap(),
+            actions::instance::value(&app.tabs[i].scene.session.document, reference, flip).unwrap(),
             actions::Value::Flip(flipped)
         );
     }
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
-    let _ = app.update(Message::PropBlockChoice {
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice {
         key: current,
         index: 1,
-    });
+    }));
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
 }
 
@@ -246,7 +248,7 @@ fn block_flip_grip_toggles_directly_and_reverses_the_arrow() {
     let _ = app.dispatch_command("BCLOSE");
     let i = app.active_tab;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 900.);
-    app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         glam::DVec3::new(-4., -3., 0.),
         glam::DVec3::new(13., 13., 0.),
         1600. / 900.,
@@ -259,7 +261,7 @@ fn block_flip_grip_toggles_directly_and_reverses_the_arrow() {
         .iter()
         .find_map(|grip| {
             let (node, _) = crate::scene::block_grips::runtime::decode(grip.id)?;
-            let p = actions::all_parameters(&app.tabs[i].scene.document, def)
+            let p = actions::all_parameters(&app.tabs[i].scene.session.document, def)
                 .into_iter()
                 .find(|p| p.id == node)?;
             p.flip.then_some(grip.clone())
@@ -272,7 +274,7 @@ fn block_flip_grip_toggles_directly_and_reverses_the_arrow() {
         let (w, h) = scene.selection.borrow().view.vp_size;
         let tile = scene.active_model_tile_bounds(w, h);
         let at = scene
-            .camera
+            .view_state.camera
             .borrow()
             .project(
                 world,
@@ -284,14 +286,14 @@ fn block_flip_grip_toggles_directly_and_reverses_the_arrow() {
                 },
             )
             .unwrap();
-        let _ = app.update(Message::ViewportLeftPressAt(iced::Point::new(
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(iced::Point::new(
             at.x + tile.x,
             at.y + tile.y,
-        )));
-        let _ = app.update(Message::ViewportLeftRelease);
+        ))));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
     };
     let member_end = |app: &OpenCADStudio| {
-        let doc = &app.tabs[app.active_tab].scene.document;
+        let doc = &app.tabs[app.active_tab].scene.session.document;
         let EntityType::Insert(ins) = doc.get_entity(reference).unwrap() else {
             panic!()
         };
@@ -309,7 +311,7 @@ fn block_flip_grip_toggles_directly_and_reverses_the_arrow() {
     let depth = app.tabs[i].history.undo_stack.len();
     click(&mut app, flip.world);
     assert!(app.tabs[i].active_cmd.is_none());
-    assert!(app.grip_popup.is_none());
+    assert!(app.grip_edit.grip_popup.is_none());
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
     let flipped_end = member_end(&app);
     assert!((flipped_end.x + 1.).abs() < 1e-8, "{:?}", flipped_end);
@@ -333,7 +335,7 @@ fn block_flip_grip_toggles_directly_and_reverses_the_arrow() {
 fn block_flip_state_label_authoring_is_literal_undoable_and_checkpointed() {
     let (mut app, insert, def, parameter) = setup();
     let i = app.active_tab;
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     for field in [
         "authoring_base_state_label",
@@ -351,12 +353,12 @@ fn block_flip_state_label_authoring_is_literal_undoable_and_checkpointed() {
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
     edit(&mut app, "authoring_flipped_state_label", FLIPPED);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
-    let authored = app.tabs[i].scene.document.clone();
+    let authored = app.tabs[i].scene.session.document.clone();
     assert_eq!(labels(&authored, def, parameter), [BASE, FLIPPED]);
     edit(&mut app, "authoring_flipped_state_label", FLIPPED);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
     edit(&mut app, "authoring_flipped_state_label", "bad\0label");
-    assert_eq!(app.tabs[i].scene.document, authored);
+    assert_eq!(app.tabs[i].scene.session.document, authored);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
     assert!(app.tabs[i]
         .properties
@@ -364,11 +366,11 @@ fn block_flip_state_label_authoring_is_literal_undoable_and_checkpointed() {
         .contains_key(&FieldKey::Geom("authoring_flipped_state_label")));
     app.undo_steps(1);
     assert_eq!(
-        labels(&app.tabs[i].scene.document, def, parameter),
+        labels(&app.tabs[i].scene.session.document, def, parameter),
         [BASE, ""]
     );
     app.redo_steps(1);
-    assert_eq!(app.tabs[i].scene.document, authored);
+    assert_eq!(app.tabs[i].scene.session.document, authored);
     for extension in ["dwg", "dxf"] {
         let bytes = crate::io::save_to_bytes(&authored, extension, authored.version).unwrap();
         let loaded = crate::io::load_bytes(&format!("flip-labels.{extension}"), bytes).unwrap();
@@ -377,7 +379,7 @@ fn block_flip_state_label_authoring_is_literal_undoable_and_checkpointed() {
     let _ = app.dispatch_command("BEDIT_DISCARD");
     begin(&mut app, insert);
     assert_eq!(
-        labels(&app.tabs[i].scene.document, def, parameter),
+        labels(&app.tabs[i].scene.session.document, def, parameter),
         ["", ""]
     );
 }
@@ -403,7 +405,7 @@ fn block_flip_authored_labels_drive_reference_choices_and_grip_summaries_in_both
         app.tabs[i].scene.select_entity(insert, true);
         app.tabs[i].selected_handle = Some(insert);
         app.refresh_properties();
-        let source_before = app.tabs[source].scene.document.clone();
+        let source_before = app.tabs[source].scene.session.document.clone();
         let (key, selected, options) = choice(&app);
         assert_eq!(selected, 0);
         assert_eq!(options, [BASE, FLIPPED]);
@@ -415,11 +417,11 @@ fn block_flip_authored_labels_drive_reference_choices_and_grip_summaries_in_both
             .id;
         assert!(app.dynamic_grip_tip(insert, id).unwrap().contains(BASE));
         let depth = app.tabs[i].history.undo_stack.len();
-        let _ = app.update(Message::PropBlockChoice { key, index: 1 });
+        let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
         assert_eq!(choice(&app).1, 1);
         assert!(app.dynamic_grip_tip(insert, id).unwrap().contains(FLIPPED));
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         let EntityType::Insert(reference) = doc.get_entity(insert).unwrap() else {
             panic!()
         };
@@ -433,11 +435,11 @@ fn block_flip_authored_labels_drive_reference_choices_and_grip_summaries_in_both
         app.redo_steps(1);
         assert_eq!(choice(&app).1, 1);
         assert_eq!(
-            labels(&app.tabs[i].scene.document, def, parameter),
+            labels(&app.tabs[i].scene.session.document, def, parameter),
             [BASE, FLIPPED]
         );
         if testing {
-            assert_eq!(app.tabs[source].scene.document, source_before);
+            assert_eq!(app.tabs[source].scene.session.document, source_before);
         }
     }
 }
@@ -449,12 +451,12 @@ fn block_flip_blank_defaults_duplicate_labels_and_foreign_field_guards() {
     edit(&mut app, "authoring_base_state_label", "Same");
     edit(&mut app, "authoring_flipped_state_label", "Same");
     assert_eq!(
-        labels(&app.tabs[i].scene.document, def, parameter),
+        labels(&app.tabs[i].scene.session.document, def, parameter),
         ["Same", "Same"]
     );
     edit(&mut app, "authoring_base_state_label", "");
     edit(&mut app, "authoring_flipped_state_label", "");
-    let doc = &app.tabs[i].scene.document;
+    let doc = &app.tabs[i].scene.session.document;
     assert_eq!(
         native::flip_state_label(doc, parameter, false).unwrap(),
         crate::tr!("block-grip", "not-flipped")
@@ -464,29 +466,29 @@ fn block_flip_blank_defaults_duplicate_labels_and_foreign_field_guards() {
         crate::tr!("block-grip", "flipped")
     );
     let point = crate::scene::block_point_parameter::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         def,
         Vector3::ZERO,
         Vector3::UNIT_Y,
     )
     .unwrap();
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     assert!(metadata::set_text(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         def,
         point,
         metadata::Field::BaseStateLabel,
         "unsupported"
     )
     .is_err());
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert!(metadata::set_text(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         Handle::NULL,
         parameter,
         metadata::Field::FlippedStateLabel,
         "foreign"
     )
     .is_err());
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert_eq!(app.tabs[i].scene.session.document, before);
 }

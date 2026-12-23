@@ -4,12 +4,16 @@
 use crate::app::{Message, OpenCADStudio};
 use iced::Task;
 
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["DIMLAYER"]));
+
 const NAME: &str = "DIMLAYER";
 
 impl OpenCADStudio {
     /// DIMLAYER of drawing `i`, `None` for the current layer.
     pub(crate) fn dim_layer(&self, i: usize) -> Option<String> {
-        crate::io::drawing_variable(&self.tabs[i].scene.document, NAME)
+        crate::io::drawing_variable(&self.tabs[i].scene.session.document, NAME)
             .map(|layer| layer.trim().to_string())
             .filter(|layer| !layer.is_empty() && layer != ".")
     }
@@ -19,11 +23,11 @@ impl OpenCADStudio {
             "" | "." => ".",
             other => other,
         };
-        let current = crate::io::drawing_variable(&self.tabs[i].scene.document, NAME);
+        let current = crate::io::drawing_variable(&self.tabs[i].scene.session.document, NAME);
         if current.as_deref().unwrap_or(".") == value {
             return;
         }
-        crate::io::set_drawing_variable(&mut self.tabs[i].scene.document, NAME, value);
+        crate::io::set_drawing_variable(&mut self.tabs[i].scene.session.document, NAME, value);
         self.tabs[i].dirty = true;
     }
 
@@ -56,10 +60,15 @@ impl OpenCADStudio {
                 .unwrap_or_else(|| crate::tr!("dim-layer", "use-current"));
             self.command_line
                 .push_output(&crate::tr!("dim-layer", "prompt", current = current));
-            self.pending_setvar = Some(NAME.to_string());
+            self.pending.pending_setvar = Some(NAME.to_string());
         } else {
             self.set_dim_layer(i, value.trim_matches('"'));
         }
         Some(Task::none())
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 30,
+    dispatch: |app, cmd, i| app.dispatch_dim_layer(cmd, i),
+});

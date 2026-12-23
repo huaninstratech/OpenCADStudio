@@ -4,6 +4,9 @@ use crate::scene::model::object::GripMenuAction;
 use document::entities::LwPolyline;
 use document::types::Vector2;
 use document::{EntityType, Handle};
+use crate::ui::messages::GripMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::HistoryMsg;
 
 /// A selected open polyline (1,2) → (11,3) → (9,14); its first segment is
 /// an arc.
@@ -22,13 +25,13 @@ fn app_with_polyline() -> (OpenCADStudio, usize, Handle) {
         .scene
         .add_entity(EntityType::LwPolyline(polyline));
     let _ = app.run_command_line("ZOOM W -40,-30 40,30");
-    app.tabs[i].scene.selected.insert(handle);
+    app.tabs[i].scene.session.selection_set.selected.insert(handle);
     app.refresh_selected_grips();
     (app, i, handle)
 }
 
 fn polyline(app: &OpenCADStudio, i: usize, handle: Handle) -> LwPolyline {
-    match app.tabs[i].scene.document.get_entity(handle) {
+    match app.tabs[i].scene.session.document.get_entity(handle) {
         Some(EntityType::LwPolyline(polyline)) => polyline.clone(),
         other => panic!("expected a polyline, found {other:?}"),
     }
@@ -49,7 +52,7 @@ fn pick_extend_vertex(app: &mut OpenCADStudio, i: usize, handle: Handle, grip_id
         .iter()
         .position(|item| item.action == GripMenuAction::ExtendVertex)
         .expect("the grip offers Extend Vertex");
-    app.grip_popup = Some(crate::app::GripPopup {
+    app.grip_edit.grip_popup = Some(crate::app::GripPopup {
         handle,
         grip_id,
         anchor: iced::Point::ORIGIN,
@@ -57,7 +60,7 @@ fn pick_extend_vertex(app: &mut OpenCADStudio, i: usize, handle: Handle, grip_id
         selected: index,
         pinned: true,
     });
-    let _ = app.update(Message::GripMenuPick(index));
+    let _ = app.update(Message::Grip(GripMsg::MenuPick(index)));
 }
 
 /// Click at `world`: the click that places the new vertex.
@@ -66,7 +69,7 @@ fn click(app: &mut OpenCADStudio, world: glam::DVec3) {
     let bounds = iced::Rectangle::with_size(iced::Size::new(800.0, 600.0));
     let p = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(world, bounds)
         .unwrap();
@@ -126,7 +129,7 @@ fn extend_vertex_on_the_start_grip_adds_a_vertex_before_the_start() {
     assert_eq!(placed.vertices[1].bulge, 0.4, "the old first arc stays");
     assert!(app.tabs[i].active_grip.is_none());
 
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(
         locations(&polyline(&app, i, handle)),
         [(1.0, 2.0), (11.0, 3.0), (9.0, 14.0)],
@@ -155,7 +158,7 @@ fn escape_while_placing_leaves_the_polyline_as_it_was() {
         let (mut app, i, handle) = app_with_polyline();
         let before = polyline(&app, i, handle);
         pick_extend_vertex(&mut app, i, handle, grip_id);
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         let after = polyline(&app, i, handle);
         assert_eq!(locations(&after), locations(&before), "grip {grip_id}");
         assert_eq!(after.vertices[0].bulge, 0.4, "grip {grip_id}");

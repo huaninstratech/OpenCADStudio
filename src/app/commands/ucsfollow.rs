@@ -7,8 +7,8 @@ inventory::submit!(crate::command::CommandRegistration {
 });
 
 impl OpenCADStudio {
-    pub(super) fn dispatch_ucsfollow(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
-        let rest = cmd.strip_prefix("SETVAR ").unwrap_or(cmd).trim();
+    pub(crate) fn dispatch_ucsfollow(&mut self, cmd: &str, i: usize) -> Option<Task<Message>> {
+        let rest = cmd.trim();
         let mut parts = rest.splitn(2, char::is_whitespace);
         if parts.next()? != "UCSFOLLOW" {
             return None;
@@ -24,13 +24,13 @@ impl OpenCADStudio {
                     )
                     .as_ref(),
                 );
-                self.pending_setvar = Some("UCSFOLLOW".into());
+                self.pending.pending_setvar = Some("UCSFOLLOW".into());
             }
             Some("0" | "1") => {
                 let next = value == Some("1");
                 if next
-                    && self.tabs[i].scene.current_layout != "Model"
-                    && self.tabs[i].scene.active_viewport.is_none()
+                    && self.tabs[i].scene.session.current_layout != "Model"
+                    && self.tabs[i].scene.session.active_viewport.is_none()
                 {
                     self.command_line.push_error(
                         crate::t!(
@@ -69,6 +69,11 @@ impl OpenCADStudio {
     }
 }
 
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 120,
+    dispatch: |app, cmd, i| app.dispatch_ucsfollow(cmd, i),
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,8 +90,8 @@ mod tests {
         let i = app.active_tab;
         assert!(!app.tabs[i].scene.ucs_follow());
         let _ = app.run_command_line("UCSFOLLOW");
-        assert_eq!(app.pending_setvar.as_deref(), Some("UCSFOLLOW"));
-        app.pending_setvar = None;
+        assert_eq!(app.pending.pending_setvar.as_deref(), Some("UCSFOLLOW"));
+        app.pending.pending_setvar = None;
         let _ = app.run_command_line("SETVAR UCSFOLLOW 1");
         assert!(app.tabs[i].scene.ucs_follow());
         let _ = app.run_command_line("UCSFOLLOW 2");
@@ -103,20 +108,20 @@ mod tests {
         // Test-only table: never writes or imports into the user's profile.
         app.command_aliases.insert("UF".into(), "UCSFOLLOW".into());
         app.command_aliases.insert("SQ".into(), "UCS".into());
-        let before = app.tabs[i].scene.camera.borrow().clone();
+        let before = app.tabs[i].scene.view_state.camera.borrow().clone();
         let _ = app.run_command_line("SQ Z 30");
-        let unchanged = app.tabs[i].scene.camera.borrow().clone();
+        let unchanged = app.tabs[i].scene.view_state.camera.borrow().clone();
         assert_eq!(before.rotation, unchanged.rotation);
         let _ = app.run_command_line("UF 1");
         assert!(app.tabs[i].scene.ucs_follow());
         let _ = app.run_command_line("SQ Z 30");
-        let followed = app.tabs[i].scene.camera.borrow().clone();
+        let followed = app.tabs[i].scene.view_state.camera.borrow().clone();
         assert_ne!(unchanged.rotation, followed.rotation);
         let _ = app.run_command_line("UF 0");
         let _ = app.run_command_line("SQ Z 30");
         assert_eq!(
             followed.rotation,
-            app.tabs[i].scene.camera.borrow().rotation
+            app.tabs[i].scene.view_state.camera.borrow().rotation
         );
     }
 
@@ -134,17 +139,17 @@ mod tests {
             .add_entity(document::EntityType::Viewport(Box::new(
                 document::entities::Viewport::new(),
             )));
-        app.tabs[i].scene.active_viewport = Some(first);
+        app.tabs[i].scene.session.active_viewport = Some(first);
         let _ = app.run_command_line("UCSFOLLOW 1");
         assert!(app.tabs[i].scene.ucs_follow());
-        app.tabs[i].scene.active_viewport = Some(second);
+        app.tabs[i].scene.session.active_viewport = Some(second);
         assert!(!app.tabs[i].scene.ucs_follow());
-        app.tabs[i].scene.active_viewport = None;
+        app.tabs[i].scene.session.active_viewport = None;
         assert!(!app.tabs[i].scene.ucs_follow());
-        app.tabs[i].scene.current_layout = "Layout1".into();
+        app.tabs[i].scene.session.current_layout = "Layout1".into();
         let _ = app.run_command_line("UCSFOLLOW 1");
         assert!(!app.tabs[i].scene.ucs_follow());
-        app.tabs[i].scene.active_viewport = Some(first);
+        app.tabs[i].scene.session.active_viewport = Some(first);
         assert!(app.tabs[i].scene.ucs_follow());
     }
 
@@ -152,19 +157,19 @@ mod tests {
     fn enabling_after_defining_ucs_aligns_immediately() {
         let mut app = app();
         let i = app.active_tab;
-        let before = app.tabs[i].scene.camera.borrow().rotation;
+        let before = app.tabs[i].scene.view_state.camera.borrow().rotation;
         let _ = app.run_command_line("UCS Z 30");
-        assert_eq!(before, app.tabs[i].scene.camera.borrow().rotation);
+        assert_eq!(before, app.tabs[i].scene.view_state.camera.borrow().rotation);
         let _ = app.run_command_line("UCSFOLLOW 1");
-        let aligned = app.tabs[i].scene.camera.borrow().rotation;
+        let aligned = app.tabs[i].scene.view_state.camera.borrow().rotation;
         assert_ne!(
             before, aligned,
             "enabling must align the existing UCS immediately"
         );
         // The same orientation must be obtained through the explicit PLAN path.
         let _ = app.run_command_line("PLAN CURRENT");
-        assert_eq!(aligned, app.tabs[i].scene.camera.borrow().rotation);
+        assert_eq!(aligned, app.tabs[i].scene.view_state.camera.borrow().rotation);
         let _ = app.run_command_line("UCSFOLLOW 0");
-        assert_eq!(aligned, app.tabs[i].scene.camera.borrow().rotation);
+        assert_eq!(aligned, app.tabs[i].scene.view_state.camera.borrow().rotation);
     }
 }

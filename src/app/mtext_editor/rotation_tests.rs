@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::{Message, OpenCADStudio};
+use crate::ui::messages::MTextMsg;
 
 fn app(normal: Vector3) -> (OpenCADStudio, Handle) {
     let mut app = OpenCADStudio::new_for_test();
@@ -12,7 +13,7 @@ fn app(normal: Vector3) -> (OpenCADStudio, Handle) {
     mt.dwg_x_direction = Some(Vector3::new(mt.rotation.cos(), mt.rotation.sin(), 0.));
     let h = app.tabs[1]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::MText(Box::new(mt)))
         .unwrap();
     let mt = mt_of(&app, h).clone();
@@ -21,7 +22,7 @@ fn app(normal: Vector3) -> (OpenCADStudio, Handle) {
 }
 
 fn mt_of(app: &OpenCADStudio, h: Handle) -> &MText {
-    let EntityType::MText(mt) = app.tabs[1].scene.document.get_entity(h).unwrap() else {
+    let EntityType::MText(mt) = app.tabs[1].scene.session.document.get_entity(h).unwrap() else {
         panic!()
     };
     mt
@@ -41,7 +42,7 @@ fn an_untouched_rotation_is_kept_exactly() {
 fn a_typed_rotation_is_applied_and_saved_without_touching_the_text() {
     let (mut app, h) = app(Vector3::new(0., 0., 1.));
     let original = mt_of(&app, h).clone();
-    let _ = app.update(Message::MTextRotation("90,0".into()));
+    let _ = app.update(Message::MText(MTextMsg::Rotation("90,0".into())));
     app.mtext_apply();
     assert_eq!(mt_of(&app, h).rotation, std::f64::consts::FRAC_PI_2);
     assert_eq!(mt_of(&app, h).value, original.value);
@@ -58,13 +59,13 @@ fn invalid_rotation_and_unverified_text_planes_never_change_the_entity() {
     let (mut app, h) = app(Vector3::new(0., 0.6, 0.8));
     let original = mt_of(&app, h).clone();
     let before = app.mtext_editor.as_ref().unwrap().rotation.clone();
-    let _ = app.update(Message::MTextRotation("90".into()));
+    let _ = app.update(Message::MText(MTextMsg::Rotation("90".into())));
     assert_eq!(app.mtext_editor.as_ref().unwrap().rotation, before);
     app.mtext_apply();
     assert_eq!(mt_of(&app, h).rotation, original.rotation);
     for invalid in ["-", "NaN", "inf", "1,2.3"] {
         let (mut app, h) = self::app(Vector3::new(0., 0., 1.));
-        let _ = app.update(Message::MTextRotation(invalid.into()));
+        let _ = app.update(Message::MText(MTextMsg::Rotation(invalid.into())));
         assert_eq!(app.mtext_editor.as_ref().unwrap().rotation, invalid);
         // Saving is refused and the draft stays open to be corrected.
         assert!(!app.mtext_commit());
@@ -76,8 +77,8 @@ fn invalid_rotation_and_unverified_text_planes_never_change_the_entity() {
 #[test]
 fn rotation_dwg_dxf_2018_and_2013_roundtrip_matches_codec_control() {
     let (mut app, h) = app(Vector3::new(0., 0., 1.));
-    let mut control = app.tabs[1].scene.document.clone();
-    let _ = app.update(Message::MTextRotation("90".into()));
+    let mut control = app.tabs[1].scene.session.document.clone();
+    let _ = app.update(Message::MText(MTextMsg::Rotation("90".into())));
     assert!(app.mtext_commit());
     let Some(EntityType::MText(t)) = control.get_entity_mut(h) else {
         panic!()
@@ -90,7 +91,7 @@ fn rotation_dwg_dxf_2018_and_2013_roundtrip_matches_codec_control() {
                 let bytes = crate::io::save_to_bytes(doc, ext, version).unwrap();
                 crate::io::load_bytes(&format!("rotation.{ext}"), bytes).unwrap()
             };
-            let actual = reload(&app.tabs[1].scene.document);
+            let actual = reload(&app.tabs[1].scene.session.document);
             let expected = reload(&control);
             assert_eq!(
                 actual.get_entity(h),
@@ -108,11 +109,11 @@ fn rotation_dwg_dxf_2018_and_2013_roundtrip_matches_codec_control() {
 #[test]
 fn drawing_layout_uses_the_saved_angle_while_editor_preview_stays_upright() {
     let (mut app, h) = app(Vector3::new(0., 0., 1.));
-    let _ = app.update(Message::MTextRotation("90".into()));
+    let _ = app.update(Message::MText(MTextMsg::Rotation("90".into())));
     let preview = app.mtext_editor.as_ref().unwrap().preview_wires.clone();
     app.mtext_apply();
     let layout =
-        crate::entities::mtext::layout_of(mt_of(&app, h), &app.tabs[1].scene.document, false);
+        crate::entities::mtext::layout_of(mt_of(&app, h), &app.tabs[1].scene.session.document, false);
     let runs: Vec<_> = layout
         .strokes
         .iter()
@@ -144,7 +145,7 @@ fn new_text_on_an_unverified_working_plane_takes_no_rotation() {
     app.open_mtext_editor(DVec3::ZERO, None, "new", 2.5, None);
     let ed = app.mtext_editor.as_mut().unwrap();
     ed.rotation_plane_supported = false;
-    let _ = app.update(Message::MTextRotation("90".into()));
+    let _ = app.update(Message::MText(MTextMsg::Rotation("90".into())));
     let ed = app.mtext_editor.as_ref().unwrap();
     assert_eq!(ed.rotation, "0");
     assert!(!ed.rotation_dirty);
@@ -175,7 +176,7 @@ fn in_plane_x(normal: Vector3, r: f64) -> Vector3 {
 fn tilted_plane_text_keeps_its_in_plane_x_direction_through_dwg() {
     let (app, h) = app(Vector3::new(0., 0.6, 0.8));
     let original = mt_of(&app, h).clone();
-    let mut doc = app.tabs[1].scene.document.clone();
+    let mut doc = app.tabs[1].scene.session.document.clone();
     let x = in_plane_x(original.normal, original.rotation);
     let Some(EntityType::MText(t)) = doc.get_entity_mut(h) else {
         panic!()
@@ -201,4 +202,35 @@ fn tilted_plane_text_keeps_its_in_plane_x_direction_through_dwg() {
             "{version:?}: {got:?} != {x:?}"
         );
     }
+}
+
+/// A multileader's label opens in the editor at the angle it is drawn at
+/// (its context's text direction), not level along the drawing's X: in a
+/// view turned with the label the editor then lies over it, as it reads.
+/// Saving the label leaves the multileader's angle as it was.
+#[test]
+fn a_turned_multileader_label_opens_at_its_drawn_angle() {
+    let mut app = OpenCADStudio::new_for_test();
+    app.tabs
+        .push(crate::app::tab_document::DocumentTab::new_drawing(1));
+    app.active_tab = 1;
+    let mut ml = document::entities::MultiLeader::default();
+    ml.context.text_string = "0/3".into();
+    ml.context.text_direction = Vector3::new(0.0, -1.0, 0.0);
+    ml.context.text_rotation = 3.0 * std::f64::consts::FRAC_PI_2;
+    let h = app.tabs[1]
+        .scene
+        .session.document
+        .add_entity(EntityType::MultiLeader(Box::new(ml)))
+        .unwrap();
+    app.open_mtext_editor(DVec3::ZERO, Some(h), "0/3", 2.5, None);
+    let angle = app.mtext_editor.as_ref().unwrap().rotation_input_value().unwrap();
+    assert!((angle + std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{angle}");
+    assert!(app.mtext_commit());
+    let EntityType::MultiLeader(saved) = app.tabs[1].scene.session.document.get_entity(h).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(saved.context.text_direction, Vector3::new(0.0, -1.0, 0.0));
+    assert_eq!(saved.context.text_rotation, 3.0 * std::f64::consts::FRAC_PI_2);
 }

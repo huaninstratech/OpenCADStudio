@@ -106,7 +106,21 @@ pub fn boolean(a: &Brep, b: &Brep, op: BooleanOp) -> Result<Option<Brep>, Error>
 pub fn transform(brep: &Brep, matrix: &[[f64; 4]; 4]) -> Result<Brep, Error> {
     let (body, _) = open(brep)?;
     body.transform(matrix)?;
-    record(&body)
+    let moved = record(&body)?;
+    // The kernel reflects a cut torus face onto the other side of its cut.
+    let [x, y, z] = [0, 1, 2].map(|i| [matrix[i][0], matrix[i][1], matrix[i][2]]);
+    let scale = crate::geometry::dot(crate::geometry::cross(x, y), z);
+    if scale >= 0.0 || !brep.faces.iter().any(|face| matches!(face.surface, r::Surface::Torus { .. })) {
+        return Ok(moved);
+    }
+    let Ok(expected) = volume(brep).map(|v| v.abs() * -scale) else { return Ok(moved) };
+    let kept = |part: &Brep| volume(part).is_ok_and(|v| (v.abs() - expected).abs() <= 1e-5 * expected);
+    // Both sides of a cut through the middle have one volume, so the body put
+    // together from its own reflected faces comes first.
+    crate::geometry::reassembled(brep, matrix)
+        .filter(kept)
+        .or_else(|| Some(moved).filter(kept))
+        .ok_or(Error::Argument)
 }
 
 /// The affine taking x, y and z to `x`, `y` and `z` and the origin to `origin`.
@@ -444,6 +458,164 @@ mod tests {
         let (low, _) = bounds(&reflected).unwrap();
         assert!((low[0] + 4.0).abs() < 1e-9, "{low:?}");
     }
+
+    #[test]
+    fn a_mirrored_part_of_a_torus_keeps_its_side_of_the_cut() {
+        let torus = make_torus([0.0; 3], 45.0, 4.0).unwrap();
+        let mirror = affine([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]);
+        for (origin, normal) in [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+            ([7.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 7.0, 0.0], [0.0, 1.0, 0.0]),
+        ] {
+            let (back, front) = slice(&torus, origin, normal).unwrap().unwrap();
+            for part in [back, front] {
+                let turned = transform(&part, &mirror).unwrap();
+                let (before, after) = (volume(&part).unwrap(), volume(&turned).unwrap());
+                assert!((before - after).abs() < 1e-5 * before, "{normal:?}: {before} became {after}");
+                let ((low, high), (new_low, new_high)) = (bounds(&part).unwrap(), bounds(&turned).unwrap());
+                let expected = ([-high[0], low[1], low[2]], [-low[0], high[1], high[2]]);
+                for axis in 0..3 {
+                    assert!((new_low[axis] - expected.0[axis]).abs() < 0.05, "{normal:?}: {new_low:?} {new_high:?}");
+                    assert!((new_high[axis] - expected.1[axis]).abs() < 0.05, "{normal:?}: {new_low:?} {new_high:?}");
+                }
+                assert!(open(&turned).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn a_mirrored_rounded_cylinder_keeps_its_round() {
+        let cylinder = make_cylinder([20.0, 0.0, 0.0], 10.0, 20.0).unwrap();
+        let rims: Vec<u32> = (0..cylinder.edges.len() as u32)
+            .filter(|&e| matches!(cylinder.edges[e as usize].curve, r::Curve::Circle { .. }))
+            .collect();
+        assert_eq!(rims.len(), 2);
+        let mirror = affine([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]);
+        for rim in rims {
+            for radius in [0.1, 2.0] {
+                let rounded = fillet(&cylinder, &[rim], radius).unwrap();
+                let (before, after) = (volume(&rounded).unwrap(), volume(&transform(&rounded, &mirror).unwrap()).unwrap());
+                assert!((before - after).abs() < 1e-5 * before, "edge {rim}, {radius}: {before} became {after}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plane_that_misses_a_body_does_not_slice_it() {
+        let cylinder = make_cylinder([300.0, 100.0, 0.0], 50.0, 252.0).unwrap();
+        let across = std::f64::consts::FRAC_1_SQRT_2;
+        // Well clear on either side, touching, and through the corner of the box round it.
+        for (origin, normal) in [
+            ([128.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+            ([128.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([900.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([250.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ([252.0, 52.0, 0.0], [across, across, 0.0]),
+        ] {
+            assert!(slice(&cylinder, origin, normal).unwrap().is_none(), "{origin:?} {normal:?}");
+        }
+        let whole = volume(&cylinder).unwrap();
+        let (back, front) = slice(&cylinder, [300.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap().unwrap();
+        for half in [back, front] {
+            assert!((volume(&half).unwrap() - 0.5 * whole).abs() < 1e-6 * whole);
+        }
+    }
+
+    /// A 600 x 400 x 300 box with a 100 radius hole through it along z.
+    fn block_with_hole() -> Brep {
+        let block = make_box([0.0; 3], [600.0, 400.0, 300.0]).unwrap();
+        let hole = make_cylinder([300.0, 200.0, -10.0], 100.0, 320.0).unwrap();
+        boolean(&block, &hole, BooleanOp::Subtract).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_cancelled_projection_ends_with_an_error() {
+        let front = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        let part = [block_with_hole()];
+        assert!(projected_view_cancellable(&part, front.0, front.1, front.2, &|| true).is_err());
+        assert!(projected_view_cancellable(&part, front.0, front.1, front.2, &|| false).is_ok());
+    }
+
+    #[test]
+    fn hidden_lines_are_the_same_on_one_thread_and_on_many() {
+        use solidcore_ops::hlr;
+        use solidcore_record::Vec3;
+        // A strip 100 wide and 4 thick wound once round a 600 column, in flat facets.
+        let steps = 48;
+        let ring = |k: usize| {
+            let turn = k as f64 / steps as f64;
+            let (sin, cos) = (turn * std::f64::consts::TAU).sin_cos();
+            [(300.0, -50.0), (300.0, 50.0), (296.0, 50.0), (296.0, -50.0)].map(|(r, w)| [r * cos, r * sin, 2600.0 * turn + w])
+        };
+        let vertices: Vec<[f64; 3]> = (0..=steps).flat_map(ring).collect();
+        let mut faces = vec![vec![3, 2, 1, 0], (0..4).map(|j| steps * 4 + j).collect()];
+        for k in 0..steps {
+            for j in 0..4 {
+                let (a, b) = (k * 4 + j, k * 4 + (j + 1) % 4);
+                faces.extend([vec![a, b, b + 4], vec![a, b + 4, a + 4]]);
+            }
+        }
+        let strip = faceted_solid(&vertices, &faces).unwrap();
+        let v = |x, y, z| Vec3 { x, y, z };
+        let opts = hlr::Options { threads: 4, ..hlr::Options::default() };
+        let defs = [hlr::prepare(&strip, &opts).unwrap()];
+        let scene = [hlr::Placement { body: 0, rotation: [v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)], translation: v(0.0, 0.0, 0.0) }];
+        let view = hlr::View::new(v(1.0, 1.0, -1.0), v(0.0, 0.0, 1.0)).unwrap();
+        let one = hlr::hidden_lines(&defs, &scene, &view, &opts, &|| false).unwrap();
+        let many = hlr::hidden_lines_on(&defs, &scene, &view, &opts, &|| false, &HlrWorkers).unwrap();
+        assert!(one.lines.len() > 500);
+        assert_eq!(format!("{:?}", one.lines), format!("{:?}", many.lines));
+    }
+
+    #[test]
+    fn a_projected_view_splits_seen_and_hidden_edges() {
+        let front = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+        // A plain box seen square on: every edge at the back lies under one at the front.
+        let plain = make_box([0.0; 3], [600.0, 400.0, 300.0]).unwrap();
+        let view = projected_view(&[plain], front.0, front.1, front.2).unwrap();
+        assert!(!view.visible.is_empty());
+        assert!(view.hidden.is_empty(), "{:?}", view.hidden);
+        // The hole shows only as hidden lines from the front: its two sides, x = 200 and 400.
+        let view = projected_view(&[block_with_hole()], front.0, front.1, front.2).unwrap();
+        let xs: Vec<f64> = view
+            .hidden
+            .iter()
+            .filter_map(|(curve, [t0, t1])| Some((crate::geometry::point_on(curve, *t0)?, crate::geometry::point_on(curve, *t1)?)))
+            .filter(|(a, b)| (a[0] - b[0]).abs() < 1e-6)
+            .map(|(a, _)| a[0])
+            .collect();
+        assert!(xs.iter().any(|x| (x - 200.0).abs() < 1e-6) && xs.iter().any(|x| (x - 400.0).abs() < 1e-6), "{xs:?}");
+        // FLATSHOT's lines are the visible part.
+        let flat = flat_view(&[block_with_hole()], front.0, front.1, front.2).unwrap();
+        assert_eq!(flat.len(), view.visible.len());
+    }
+
+    #[test]
+    fn a_hole_seen_end_on_simplifies_to_circles() {
+        let view = projected_view(&[block_with_hole()], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]).unwrap();
+        let mut circles = 0;
+        for (curve, interval) in &view.visible {
+            let (simple, span) = simplified_span(curve, *interval);
+            match &simple {
+                r::Curve::Line { .. } => {}
+                r::Curve::Circle { radius, .. } => {
+                    assert!((radius - 100.0).abs() < 1e-6, "{radius}");
+                    circles += 1;
+                }
+                other => panic!("not simplified: {other:?}"),
+            }
+            // The simple curve runs between the same ends as the piece it stands for.
+            for (t, s) in [(interval[0], span[0]), (interval[1], span[1])] {
+                let a = crate::geometry::point_on(curve, t).unwrap();
+                let b = crate::geometry::point_on(&simple, s).unwrap();
+                assert!(crate::geometry::length(crate::geometry::sub(a, b)) < 1e-6, "{a:?} {b:?}");
+            }
+        }
+        assert!(circles > 0);
+    }
 }
 
 /// `brep` cut by the plane through `origin` across unit `normal` (reaching `reach` each way of
@@ -458,7 +630,12 @@ pub fn split_by_plane(brep: &Brep, origin: [f64; 3], normal: [f64; 3], reach: f6
     };
     let (body, _) = open(brep)?;
     match solidcore_ops::split::split_body(&body, &tool)? {
-        Some((back, front)) => Ok(Some((record(&back)?, record(&front)?))),
+        Some((back, front)) => {
+            let (back, front) = (record(&back)?, record(&front)?);
+            // Solidcore leaves both parts the whole body when the plane misses it. The parts of
+            // a body really cut lie on opposite sides of the plane, so they are never the same.
+            Ok((back != front).then_some((back, front)))
+        }
         None => Ok(None),
     }
 }
@@ -476,9 +653,16 @@ fn indices(list: &[u32]) -> Vec<usize> {
 
 /// `edges` rounded at `radius` by Solidcore's rolling ball, their corners filled.
 pub fn fillet(brep: &Brep, edges: &[u32], radius: f64) -> Result<Brep, Error> {
-    use solidcore_ops::blend::{blend_ordered, Blend, BlendOptions, Corners};
+    fillet_with(brep, edges, &[radius], &[])
+}
+
+/// `edges` rounded at `radii` (one for all, or one per edge), the rounds stopping `distance`
+/// back from each `(vertex, distance)` corner in `setbacks`.
+pub fn fillet_with(brep: &Brep, edges: &[u32], radii: &[f64], setbacks: &[(u32, f64)]) -> Result<Brep, Error> {
+    use solidcore_ops::blend::{blend_ordered, Blend, BlendOptions, Corners, SetBack};
+    let setbacks: Vec<SetBack> = setbacks.iter().map(|(vertex, distance)| SetBack { vertex: *vertex as usize, distance: *distance }).collect();
     edited(brep, |body, order| {
-        blend_ordered(body, order, Blend::Round, &indices(edges), &[radius], &[], Corners::Filled, BlendOptions::default()).map(|_| ())
+        blend_ordered(body, order, Blend::Round, &indices(edges), radii, &setbacks, Corners::Filled, BlendOptions::default()).map(|_| ())
     })
 }
 
@@ -510,6 +694,278 @@ pub fn offset_faces(brep: &Brep, faces: &[u32], distance: f64) -> Result<Brep, E
 /// along `pull`.
 pub fn draft(brep: &Brep, faces: &[u32], base: [f64; 3], neutral: [f64; 3], pull: [f64; 3], angle: f64) -> Result<Brep, Error> {
     edited(brep, |body, order| solidcore_ops::offset::draft(body, order, &indices(faces), base, neutral, pull, angle))
+}
+
+/// `face` turned `angle` about `axis` through `origin`, then moved by `translate`; the other
+/// faces stay on their surfaces and extend or trim to meet it. Any face, planar or curved.
+pub fn transform_face(brep: &Brep, face: u32, translate: [f64; 3], origin: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Brep, Error> {
+    edited(brep, |body, order| {
+        solidcore_ops::offset::transform_face(body, order, face as usize, translate, origin, axis, angle).map(|_| ())
+    })
+}
+
+/// Where the plane through `point` square to `normal` cuts `brep`'s faces: exact curves over
+/// their intervals, a spline that runs on a circle or an ellipse given as that conic.
+pub fn plane_section(brep: &Brep, point: [f64; 3], normal: [f64; 3]) -> Result<Vec<(r::Curve, [f64; 2])>, Error> {
+    let (body, order) = open(brep)?;
+    let mut out = Vec::new();
+    for face in 0..brep.faces.len() {
+        let curves = match solidcore_ops::sweep::face_section(&body, &order, face, point, normal, 1e-6) {
+            Ok(curves) => curves,
+            Err(Error::Empty) => continue,
+            Err(error) => return Err(error),
+        };
+        for (curve, interval) in curves {
+            let curve = match curve {
+                solidcore_ops::sweep::Curve::Line { start, end } => r::Curve::Line { start, end },
+                solidcore_ops::sweep::Curve::Nurbs { points, knots, .. } if points.iter().all(|p| p[3] == 1.0) => {
+                    r::Curve::Spline { knots, points: points.iter().map(|p| [p[0], p[1], p[2]]).collect() }
+                }
+                solidcore_ops::sweep::Curve::Nurbs { points, knots, .. } => {
+                    r::Curve::RationalSpline { knots, homogeneous: points.iter().map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]).collect() }
+                }
+                solidcore_ops::sweep::Curve::Arc { center, axis, reference, radius, start, end } => {
+                    let y = [axis[1] * reference[2] - axis[2] * reference[1], axis[2] * reference[0] - axis[0] * reference[2], axis[0] * reference[1] - axis[1] * reference[0]];
+                    out.push((r::Curve::Circle { frame: r::Frame { origin: center, x_axis: reference, y_axis: y }, radius }, [start, end]));
+                    continue;
+                }
+            };
+            out.push(straight_span(&curve, interval).or_else(|| conic_span(&curve, interval)).unwrap_or((curve, interval)));
+        }
+    }
+    Ok(out)
+}
+
+/// A spline over `interval` whose points all lie on the chord between its ends, as that line.
+fn straight_span(spline: &r::Curve, interval: [f64; 2]) -> Option<(r::Curve, [f64; 2])> {
+    let points = points_on(spline, interval, 16)?;
+    let (start, end) = (*points.first()?, *points.last()?);
+    let chord = crate::geometry::sub(end, start);
+    let length = dot(chord, chord).sqrt();
+    let off = |p: [f64; 3]| {
+        let c = cross(crate::geometry::sub(p, start), chord);
+        dot(c, c).sqrt() / length
+    };
+    (length > 0.0 && points.iter().all(|p| off(*p) <= 1e-9 * length.max(1.0))).then_some((r::Curve::Line { start, end }, [0.0, 1.0]))
+}
+
+/// A spline over `interval` that runs on a circle or an ellipse as that conic over the span of
+/// its own angle parameter.
+fn conic_span(spline: &r::Curve, interval: [f64; 2]) -> Option<(r::Curve, [f64; 2])> {
+    let conic = crate::geometry::conic_of(spline, interval)?;
+    let (frame, radii) = match &conic {
+        r::Curve::Circle { frame, radius } => (frame, [*radius; 2]),
+        r::Curve::Ellipse { frame, radii } => (frame, *radii),
+        _ => return None,
+    };
+    let angle = |t: f64| -> Option<f64> {
+        let offset = crate::geometry::sub(crate::geometry::point_on(spline, t)?, frame.origin);
+        let (x, y) = (dot(offset, frame.x_axis) / dot(frame.x_axis, frame.x_axis).sqrt(), dot(offset, frame.y_axis) / dot(frame.y_axis, frame.y_axis).sqrt());
+        Some((y / radii[1]).atan2(x / radii[0]).rem_euclid(std::f64::consts::TAU))
+    };
+    let start = angle(interval[0])?;
+    let mut end = angle(interval[1])?;
+    if end <= start + 1e-9 {
+        end += std::f64::consts::TAU;
+    }
+    Some((conic, [start, end]))
+}
+
+/// Whether every point of `samples` lies on the conic of `frame` and `radii` within the angle
+/// span `span`, the angles rising along the samples.
+fn on_conic(frame: &r::Frame, radii: [f64; 2], span: [f64; 2], samples: &[[f64; 3]], near: &dyn Fn([f64; 3], [f64; 3]) -> bool) -> bool {
+    let (ux, uy) = (dot(frame.x_axis, frame.x_axis).sqrt(), dot(frame.y_axis, frame.y_axis).sqrt());
+    if ux < 1e-300 || uy < 1e-300 || radii[0] <= 0.0 || radii[1] <= 0.0 {
+        return false;
+    }
+    let mut last = span[0] - 1e-9;
+    for p in samples {
+        let offset = crate::geometry::sub(*p, frame.origin);
+        let (x, y) = (dot(offset, frame.x_axis) / ux, dot(offset, frame.y_axis) / uy);
+        let mut angle = (y / radii[1]).atan2(x / radii[0]);
+        // The angle in the span's turn, at or after the previous sample's.
+        while angle < last - 1e-7 {
+            angle += std::f64::consts::TAU;
+        }
+        if angle > span[1] + 1e-7 {
+            return false;
+        }
+        let Some(q) = crate::geometry::point_on(&r::Curve::Ellipse { frame: frame.clone(), radii }, angle) else {
+            return false;
+        };
+        if !near(q, *p) {
+            return false;
+        }
+        last = angle;
+    }
+    true
+}
+
+/// `curve` over `interval` as the simplest curve that runs exactly where it runs: a line for a
+/// straight spline, a circle or an ellipse for a spline on a conic, else the curve itself. A
+/// conic is taken only when it passes through the curve's ends and middle (so it never stands
+/// for the other part of the conic).
+pub fn simplified_span(curve: &r::Curve, interval: [f64; 2]) -> (r::Curve, [f64; 2]) {
+    if !matches!(curve, r::Curve::Spline { .. } | r::Curve::RationalSpline { .. }) {
+        return (curve.clone(), interval);
+    }
+    let Some(samples) = points_on(curve, interval, 8) else {
+        return (curve.clone(), interval);
+    };
+    let size = samples.iter().flat_map(|p| p.iter()).fold(1.0f64, |m, v| m.max(v.abs()));
+    let tolerance = 1e-9 * size;
+    let near = |a: [f64; 3], b: [f64; 3]| crate::geometry::length(crate::geometry::sub(a, b)) <= tolerance;
+    // The candidate has the curve's ends, in order, and every sample of the curve lies on it
+    // within its span.
+    let same = |candidate: &(r::Curve, [f64; 2])| -> bool {
+        let (shape, [t0, t1]) = candidate;
+        let (Some(a), Some(b)) = (crate::geometry::point_on(shape, *t0), crate::geometry::point_on(shape, *t1)) else {
+            return false;
+        };
+        if !near(a, samples[0]) || !near(b, *samples.last().unwrap()) {
+            return false;
+        }
+        match shape {
+            r::Curve::Line { .. } => true,
+            r::Curve::Circle { frame, radius } => on_conic(frame, [*radius; 2], [*t0, *t1], &samples, &near),
+            r::Curve::Ellipse { frame, radii } => on_conic(frame, *radii, [*t0, *t1], &samples, &near),
+            _ => false,
+        }
+    };
+    if let Some(line) = straight_span(curve, interval) {
+        if same(&line) {
+            return line;
+        }
+    }
+    if let Some((conic, [start, end])) = conic_span(curve, interval) {
+        let candidate = (conic.clone(), [start, end]);
+        if same(&candidate) {
+            return candidate;
+        }
+        // The conic's frame turns the other way: the same arc, with y reversed.
+        let flipped = match conic {
+            r::Curve::Circle { frame, radius } => r::Curve::Circle { frame: r::Frame { y_axis: scale(frame.y_axis, -1.0), ..frame }, radius },
+            r::Curve::Ellipse { frame, radii } => r::Curve::Ellipse { frame: r::Frame { y_axis: scale(frame.y_axis, -1.0), ..frame }, radii },
+            other => other,
+        };
+        // The curve runs clockwise from `start` to `end`: with y reversed the angles change
+        // sign and it runs counter-clockwise from -start over the same sweep.
+        let tau = std::f64::consts::TAU;
+        let mut sweep = (start - end.rem_euclid(tau)).rem_euclid(tau);
+        if sweep < 1e-12 {
+            sweep = tau;
+        }
+        let a = (-start).rem_euclid(tau);
+        let candidate = (flipped, [a, a + sweep]);
+        if same(&candidate) {
+            return candidate;
+        }
+    }
+    (curve.clone(), interval)
+}
+
+/// The edges and silhouettes of `breps` seen along `sight`, hidden ones left out, drawn flat on
+/// screen axes `x` and `y` (z = 0): lines, arcs and splines over their intervals.
+pub fn flat_view(breps: &[Brep], x: [f64; 3], y: [f64; 3], sight: [f64; 3]) -> Result<Vec<(r::Curve, [f64; 2])>, String> {
+    Ok(projected_view(breps, x, y, sight)?.visible)
+}
+
+/// A hidden-line projection of bodies: the curves seen and the curves behind a face, flat on
+/// the screen axes (z = 0).
+#[derive(Clone, Debug, Default)]
+pub struct ProjectedView {
+    /// Seen (and undecided) pieces: what FLATSHOT draws.
+    pub visible: Vec<(r::Curve, [f64; 2])>,
+    /// Pieces behind a face and not lying on a seen piece.
+    pub hidden: Vec<(r::Curve, [f64; 2])>,
+}
+
+/// The threads the hidden-line kernel shares its visibility rays between: a faceted body of
+/// thousands of faces casts hundreds of thousands. The drawing is the same on any number.
+struct HlrWorkers;
+
+impl solidcore_ops::hlr::Workers for HlrWorkers {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run(&self, count: usize, work: &(dyn Fn() + Sync)) -> bool {
+        std::thread::scope(|scope| {
+            let started: Vec<_> = (0..count)
+                .filter_map(|_| std::thread::Builder::new().name("ocs-hidden-lines".into()).spawn_scoped(scope, work).ok())
+                .collect();
+            let ran = !started.is_empty();
+            // Joined here, so a panic in one is caught and not passed on: the kernel sees its
+            // missing results and fails the drawing.
+            for thread in started {
+                let _ = thread.join();
+            }
+            ran
+        })
+    }
+
+    /// The browser starts no threads: the kernel does the work on the calling one.
+    #[cfg(target_arch = "wasm32")]
+    fn run(&self, _count: usize, _work: &(dyn Fn() + Sync)) -> bool {
+        false
+    }
+}
+
+/// The edges and silhouettes of `breps` seen along `sight`, split into the visible and the
+/// hidden pieces, drawn flat on screen axes `x` and `y` (z = 0). A hidden piece that lies on a
+/// visible one is left out (hidden lines never show through visible ones).
+pub fn projected_view(breps: &[Brep], x: [f64; 3], y: [f64; 3], sight: [f64; 3]) -> Result<ProjectedView, String> {
+    projected_view_cancellable(breps, x, y, sight, &|| false)
+}
+
+/// [`projected_view`], polling `cancel` while it works; when that returns true the call ends
+/// with an error.
+pub fn projected_view_cancellable(breps: &[Brep], x: [f64; 3], y: [f64; 3], sight: [f64; 3], cancel: &(dyn Fn() -> bool + Sync)) -> Result<ProjectedView, String> {
+    use solidcore_ops::hlr;
+    use solidcore_record::{Seg2, Vec3};
+    let v = |a: [f64; 3]| Vec3 { x: a[0], y: a[1], z: a[2] };
+    let opts = hlr::Options::default();
+    let defs = breps.iter().map(|brep| hlr::prepare_cancellable(brep, &opts, cancel)).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{e:?}"))?;
+    let scene: Vec<hlr::Placement> = (0..defs.len())
+        .map(|body| hlr::Placement { body, rotation: [v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0]), v([0.0, 0.0, 1.0])], translation: v([0.0; 3]) })
+        .collect();
+    let view = hlr::View { x: v(x), y: v(y), d: v(sight) };
+    let drawing = hlr::hidden_lines_on(&defs, &scene, &view, &opts, cancel, &HlrWorkers).map_err(|e| format!("{e:?}"))?;
+    let flat = |p: solidcore_record::Vec2| [p.x, p.y, 0.0];
+    let ends = |n: usize| [vec![0.0; n + 1], vec![1.0; n + 1]].concat();
+    let mut out = ProjectedView::default();
+    for piece in drawing.lines.iter().flat_map(|line| &line.pieces) {
+        if piece.covered {
+            continue;
+        }
+        let target = if piece.visibility == hlr::Visibility::Hidden { &mut out.hidden } else { &mut out.visible };
+        for segment in &piece.geometry {
+            // A piece cut down to a point draws nothing.
+            match *segment {
+                Seg2::Line { a, b } if (a.x - b.x).hypot(a.y - b.y) <= 1e-9 => continue,
+                Seg2::Arc { radius, sweep, .. } if (radius * sweep).abs() <= 1e-9 => continue,
+                _ => {}
+            }
+            target.push(match *segment {
+                Seg2::Line { a, b } => (r::Curve::Line { start: flat(a), end: flat(b) }, [0.0, 1.0]),
+                Seg2::Arc { center, radius, start, sweep } => (
+                    r::Curve::Circle { frame: r::Frame { origin: flat(center), x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius },
+                    if sweep >= 0.0 { [start, start + sweep] } else { [start + sweep, start] },
+                ),
+                Seg2::Cubic { p0, p1, p2, p3 } => (r::Curve::Spline { knots: ends(3), points: vec![flat(p0), flat(p1), flat(p2), flat(p3)] }, [0.0, 1.0]),
+                Seg2::Conic { a, apex, b, w } => {
+                    let [ax, ay, _] = flat(apex);
+                    (r::Curve::RationalSpline { knots: ends(2), homogeneous: vec![[a.x, a.y, 0.0, 1.0], [ax * w, ay * w, 0.0, w], [b.x, b.y, 0.0, 1.0]] }, [0.0, 1.0])
+                }
+                Seg2::Bezier { n, p } => (r::Curve::Spline { knots: ends(n as usize), points: p[..=n as usize].iter().map(|q| flat(*q)).collect() }, [0.0, 1.0]),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `a` and `b` share material or come within `tolerance` of each other; `None` where
+/// Solidcore cannot decide.
+pub fn meets(a: &Brep, b: &Brep, tolerance: f64) -> Option<bool> {
+    let ((a, _), (b, _)) = (open(a).ok()?, open(b).ok()?);
+    a.meets(&b, tolerance).ok()
 }
 
 /// `faces` taken out of `brep` (left open, or healed where Solidcore can close the gap).
@@ -878,7 +1334,16 @@ pub fn aabb(brep: &Brep) -> Option<crate::geometry::Aabb> {
 /// A closed polyhedron: `faces` polygons (vertex indices running counter-clockwise seen from
 /// outside) on `vertices`, assembled into a solid.
 pub fn faceted_solid(vertices: &[[f64; 3]], faces: &[Vec<usize>]) -> Option<Brep> {
-    use solidcore_step::assembly::{Assembly, Bound, Kind};
+    faceted(vertices, faces, solidcore_step::assembly::Kind::Solid)
+}
+
+/// A surface model of planar `faces` on `vertices`, open or closed.
+pub fn faceted_sheet(vertices: &[[f64; 3]], faces: &[Vec<usize>]) -> Option<Brep> {
+    faceted(vertices, faces, solidcore_step::assembly::Kind::Model)
+}
+
+fn faceted(vertices: &[[f64; 3]], faces: &[Vec<usize>], kind: solidcore_step::assembly::Kind) -> Option<Brep> {
+    use solidcore_step::assembly::{Assembly, Bound};
     static TRACED: crate::geometry::Traced = crate::geometry::Traced;
     let mut assembly = Assembly::new(1e-6, Some(&TRACED));
     let ids: Vec<u32> = vertices.iter().map(|p| assembly.add_vertex(*p).ok()).collect::<Option<_>>()?;
@@ -914,5 +1379,5 @@ pub fn faceted_solid(vertices: &[[f64; 3]], faces: &[Vec<usize>]) -> Option<Brep
         let added = assembly.add_face(index as u64, surface, vec![Bound::Edges(uses)], Some(0), true).ok()?;
         shell.push((added, true));
     }
-    assembly.finish(0, String::new(), vec![shell], Kind::Solid).ok().map(|solid| solid.brep)
+    assembly.finish(0, String::new(), vec![shell], kind).ok().map(|solid| solid.brep)
 }

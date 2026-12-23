@@ -86,6 +86,12 @@ fn intersect_local(a: &Curve, b: &Curve, tolerance: Tolerance) -> Vec<Crossing> 
     let mut crossings: Vec<Crossing> = candidates(a, b, tolerance)
         .into_iter()
         .filter_map(|point| {
+            // Rounding grows with the numbers it happens in: a point worked
+            // out on a circle of kilometres is not on it to 1e-9.
+            let size = [point[0].abs(), point[1].abs(), round_radius(a), round_radius(b)]
+                .into_iter()
+                .fold(0.0, f64::max);
+            let tolerance = Tolerance::new(tolerance.linear().max(1e-14 * size));
             let t_a = on_curve(a, point, tolerance)?;
             let t_b = on_curve(b, point, tolerance)?;
             Some(Crossing { point, t_a, t_b })
@@ -103,9 +109,24 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     Vec2::from(a).distance(Vec2::from(b))
 }
 
+/// The radius of a circle or an arc, zero for anything else.
+fn round_radius(curve: &Curve) -> f64 {
+    match curve {
+        Curve::Circle(circle) => circle.radius,
+        Curve::Arc(arc) => arc.radius,
+        _ => 0.0,
+    }
+}
+
 /// The parameter at `point` if it really lies on `curve`, else `None`.
 fn on_curve(curve: &Curve, point: [f64; 2], tolerance: Tolerance) -> Option<f64> {
+    if !point[0].is_finite() || !point[1].is_finite() {
+        return None;
+    }
     let t = curve.parameter_at(point);
+    if !t.is_finite() {
+        return None;
+    }
     // A parameter outside the curve's extent means the crossing is on its
     // extension, not on it. A ray is the case a plain "bounded or not" would
     // get wrong: it has to reject what lies behind its origin while accepting
@@ -116,7 +137,8 @@ fn on_curve(curve: &Curve, point: [f64; 2], tolerance: Tolerance) -> Option<f64>
     // Evaluating the parameter has to land back where we started. For a point
     // on an arc's circle but outside the arc, `parameter_at` clamps and this
     // is what catches it.
-    if distance(curve.point_at(t), point) > tolerance.linear() {
+    let dist = distance(curve.point_at(t), point);
+    if !dist.is_finite() || dist > tolerance.linear() {
         return None;
     }
     Some(match curve.extent() {
@@ -689,6 +711,27 @@ mod tests {
     }
 
     #[test]
+    fn a_line_crosses_a_spline_hundreds_of_metres_long() {
+        // In millimetres. The parameter of a point has to be found to less
+        // than a tenth of a millionth of a unit over a million of them.
+        for size in [1.0, 1e3, 1e5, 1e7] {
+            let at = |x: f64, y: f64| [x * size, y * size];
+            let spline = Curve::Nurbs(
+                NurbsCurve::interpolate(
+                    &[at(0.0, 0.0), at(2.0, 4.0), at(6.0, -2.0), at(9.0, 3.0)],
+                    None,
+                    None,
+                    Parameterization::Chord,
+                )
+                .unwrap(),
+            );
+            let line = segment(at(-1.0, 1.0), at(10.0, 1.0));
+            let hits = intersect(&spline, &line, Tolerance::default());
+            assert_eq!(hits.len(), 3, "size {size}: {hits:?}");
+        }
+    }
+
+    #[test]
     fn curves_that_miss_report_nothing() {
         assert!(intersect(
             &segment([-10.0, 9.0], [10.0, 9.0]),
@@ -856,5 +899,12 @@ mod tests {
         });
         let hits = intersect(&ell, &arc, tol());
         assert_eq!(hits.len(), 2, "half-circle arc of radius 95 must cross upper half of skinny ellipse twice");
+    }
+
+    #[test]
+    fn on_curve_rejects_non_finite_points() {
+        let seg = segment([0.0, 0.0], [10.0, 0.0]);
+        assert!(on_curve(&seg, [f64::NAN, 0.0], tol()).is_none());
+        assert!(on_curve(&seg, [f64::INFINITY, 0.0], tol()).is_none());
     }
 }

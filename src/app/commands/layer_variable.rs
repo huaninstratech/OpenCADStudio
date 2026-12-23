@@ -6,6 +6,10 @@
 use crate::app::{Message, OpenCADStudio};
 use iced::Task;
 
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["HATCHLAYER", "REVCLOUDLAYER", "TABLELAYER", "VIEWPORTLAYER", "XREFLAYER"]));
+
 const NAMES: &[&str] = &[
     "HATCHLAYER",
     "XREFLAYER",
@@ -29,7 +33,7 @@ pub(crate) fn command_layer_variable(command: &str) -> Option<&'static str> {
 impl OpenCADStudio {
     /// The layer variable `name` of drawing `i`, `None` for the current layer.
     pub(crate) fn layer_variable(&self, i: usize, name: &str) -> Option<String> {
-        crate::io::drawing_variable(&self.tabs[i].scene.document, name)
+        crate::io::drawing_variable(&self.tabs[i].scene.session.document, name)
             .map(|layer| layer.trim().to_string())
             .filter(|layer| !layer.is_empty() && layer != ".")
     }
@@ -72,19 +76,25 @@ impl OpenCADStudio {
                 name = name,
                 current = current
             ));
-            self.pending_setvar = Some(name.to_string());
+            self.pending.pending_setvar = Some(name.to_string());
             return Some(Task::none());
         }
         let stored = if value == "." { "." } else { value };
-        if crate::io::drawing_variable(&self.tabs[i].scene.document, name).as_deref()
+        if crate::io::drawing_variable(&self.tabs[i].scene.session.document, name).as_deref()
             != Some(stored)
         {
-            crate::io::set_drawing_variable(&mut self.tabs[i].scene.document, name, stored);
+            self.push_undo_snapshot(i, name);
+            crate::io::set_drawing_variable(&mut self.tabs[i].scene.session.document, name, stored);
             self.tabs[i].dirty = true;
         }
         Some(Task::none())
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 70,
+    dispatch: |app, cmd, i| app.dispatch_layer_variable(cmd, i),
+});
 
 #[cfg(test)]
 mod tests {
@@ -97,10 +107,27 @@ mod tests {
         let _ = app.dispatch_layer_variable("HATCHLAYER bad/name", i);
         let current = app.tabs[i].active_layer.clone();
         assert_eq!(app.new_variable_layer(i, "HATCHLAYER"), current);
-        assert!(!app.tabs[i].scene.document.layers.contains("bad/name"));
+        assert!(!app.tabs[i].scene.session.document.layers.contains("bad/name"));
 
         let _ = app.dispatch_layer_variable("HATCHLAYER Hatches", i);
         assert_eq!(app.new_variable_layer(i, "HATCHLAYER"), "Hatches");
-        assert!(app.tabs[i].scene.document.layers.contains("Hatches"));
+        assert!(app.tabs[i].scene.session.document.layers.contains("Hatches"));
+    }
+
+    #[test]
+    fn hatchlayer_change_is_undoable() {
+        let mut app = OpenCADStudio::new_for_test();
+        let i = app.active_tab;
+        let _ = app.dispatch_layer_variable("HATCHLAYER Walls", i);
+        assert_eq!(
+            crate::io::drawing_variable(&app.tabs[i].scene.session.document, "HATCHLAYER").as_deref(),
+            Some("Walls")
+        );
+        app.finish_all_pending_history();
+        app.undo_active_tab();
+        assert_eq!(
+            crate::io::drawing_variable(&app.tabs[i].scene.session.document, "HATCHLAYER"),
+            None
+        );
     }
 }

@@ -407,7 +407,7 @@ impl crate::app::OpenCADStudio {
             return;
         };
         ed.field_host = FieldHost::locate_table_cell(
-            &self.tabs[self.active_tab].scene.document,
+            &self.tabs[self.active_tab].scene.session.document,
             table,
             row,
             column,
@@ -415,13 +415,14 @@ impl crate::app::OpenCADStudio {
         );
     }
 
-    /// Ctrl+F in the text editor: choose a field to put at the caret. Only an
-    /// existing MTEXT can host one, as the field belongs to its entity.
+    /// Ctrl+F in the text editor: choose a field to put at the caret. A new
+    /// MTEXT gets its fields when it is saved; text typed for a command's
+    /// prompt has no entity to hold one.
     pub(in crate::app) fn mtext_insert_field_open(&mut self) {
         if self
             .mtext_editor
             .as_ref()
-            .is_some_and(|e| e.editing.is_some())
+            .is_some_and(|e| e.editing.is_some() || !self.command_line_ui.command_mtext_input)
         {
             self.open_field_dialog(crate::ui::window::field_dialog::FieldTarget::EditorInsert);
         } else if self.mtext_editor.is_some() {
@@ -490,12 +491,29 @@ impl crate::app::OpenCADStudio {
     /// and open the Field dialog on it; OK puts the chosen field in its place.
     /// False when `cell` is not in a field.
     pub(super) fn mtext_edit_field_at(&mut self, cell: usize) -> bool {
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let Some(ed) = self.mtext_editor.as_mut() else {
             return false;
         };
         let Some(host) = ed.field_host.as_ref() else {
-            return false;
+            let Some(table) = ed.editing else {
+                return false;
+            };
+            let Some((_, cells, op)) = ed.operand_cells().find(|(_, r, _)| r.contains(&cell)) else {
+                return false;
+            };
+            let (code, objects) = (op.code.clone(), op.objects.clone());
+            ed.typing_format = Default::default();
+            ed.sel_anchor = cells.start;
+            ed.sel = Some((cells.start, cells.end));
+            ed.caret = cells.end;
+            ed.caret_blink_on = true;
+            self.open_field_dialog_on(
+                crate::ui::window::field_dialog::FieldTarget::CellOperand(table),
+                &code,
+                &objects,
+            );
+            return true;
         };
         let raw = ed.content.text();
         let index = super::raw_adapter::SourceIndex::new(&raw);
@@ -519,12 +537,68 @@ impl crate::app::OpenCADStudio {
     }
 }
 
+/// Where the char ranges `spans` of `old` sit in `new`, found from the text
+/// kept at both ends: a span before the change stays, one after it shifts,
+/// one the change touches is `None`.
+pub(in crate::app) fn operand_ranges(
+    old: &str,
+    new: &str,
+    spans: &[std::ops::Range<usize>],
+) -> Vec<Option<std::ops::Range<usize>>> {
+    let (old, new): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    spans
+        .iter()
+        .map(|s| {
+            if s.end <= prefix {
+                Some(s.clone())
+            } else if s.start >= old_end {
+                Some(s.start + new_end - old_end..s.end + new_end - old_end)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 impl super::MTextEditorState {
+    /// The fields of a table formula cell's formula still standing in the
+    /// editor text: their index, editor cells and field.
+    pub(in crate::app) fn operand_cells(
+        &self,
+    ) -> impl Iterator<Item = (usize, std::ops::Range<usize>, &crate::entities::table::FormulaOperand)> + '_
+    {
+        let text = self.content.text();
+        let plain = !text.contains(['\\', '{', '}']);
+        let kept = if plain {
+            let old: Vec<_> = self.cell_operands.iter().filter_map(|(r, _)| r.clone()).collect();
+            operand_ranges(&self.cell_operands_text, &text, &old)
+        } else {
+            Vec::new()
+        };
+        let mut kept = kept.into_iter();
+        self.cell_operands
+            .iter()
+            .enumerate()
+            .filter(move |_| plain)
+            .filter_map(move |(k, (range, op))| {
+                range.as_ref()?;
+                kept.next().flatten().map(|r| (k, r, op))
+            })
+    }
+
     /// The editor cells of each field, shaded gray as FIELDDISPLAY shades
     /// them on the canvas.
     pub(in crate::app) fn field_shading(&self) -> Vec<(usize, usize)> {
         let Some(host) = &self.field_host else {
-            return Vec::new();
+            return self.operand_cells().map(|(_, r, _)| (r.start, r.end)).collect();
         };
         let raw = self.content.text();
         let index = super::raw_adapter::SourceIndex::new(&raw);

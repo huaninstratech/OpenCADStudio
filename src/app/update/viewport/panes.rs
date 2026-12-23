@@ -16,16 +16,16 @@ impl OpenCADStudio {
         ev: iced::widget::pane_grid::ResizeEvent,
     ) -> Task<Message> {
         let i = self.active_tab;
-        self.tabs[i].scene.model_panes.resize(ev.split, ev.ratio);
+        self.tabs[i].scene.view_state.model_panes.resize(ev.split, ev.ratio);
         let (vw, vh) = self.tabs[i].scene.selection.borrow().view.vp_size;
         self.tabs[i].scene.sync_tiles_from_panes(vw, vh);
-        self.tabs[i].scene.camera_generation += 1;
+        self.tabs[i].scene.epochs.camera_generation += 1;
         Task::none()
     }
 
     pub(in crate::app) fn on_pane_clicked(&mut self, pane: iced::widget::pane_grid::Pane) -> Task<Message> {
         let i = self.active_tab;
-        if let Some(&idx) = self.tabs[i].scene.model_panes.get(pane) {
+        if let Some(&idx) = self.tabs[i].scene.view_state.model_panes.get(pane) {
             self.focus_model_pane(idx);
         }
         Task::none()
@@ -37,10 +37,10 @@ impl OpenCADStudio {
     ) -> Task<Message> {
         if let iced::widget::pane_grid::DragEvent::Dropped { pane, target } = ev {
             let i = self.active_tab;
-            self.tabs[i].scene.model_panes.drop(pane, target);
+            self.tabs[i].scene.view_state.model_panes.drop(pane, target);
             let (vw, vh) = self.tabs[i].scene.selection.borrow().view.vp_size;
             self.tabs[i].scene.sync_tiles_from_panes(vw, vh);
-            self.tabs[i].scene.camera_generation += 1;
+            self.tabs[i].scene.epochs.camera_generation += 1;
         }
         Task::none()
     }
@@ -53,7 +53,7 @@ impl OpenCADStudio {
         crate::scene::parametric_constraints::ConstraintKind,
         Vec<crate::scene::parametric_constraints::ParametricRef>,
     )> {
-        if self.tabs[i].scene.current_layout != "Model" {
+        if self.tabs[i].scene.session.current_layout != "Model" {
             return None;
         }
         let vp_size = self.tabs[i].scene.selection.borrow().view.vp_size;
@@ -61,9 +61,9 @@ impl OpenCADStudio {
         let id = self.tabs[i].scene.constraint_glyph_hit(
             scope,
             vp_size,
-            self.show_constraint_values,
-            self.constraint_bar_display,
-            self.constraint_bar_mode,
+            self.prefs.show_constraint_values,
+            self.prefs.constraint_bar_display,
+            self.prefs.constraint_bar_mode,
             cursor,
         )?;
         let set = self.tabs[i].scene.parametric_constraint_set(scope)?;
@@ -80,7 +80,23 @@ impl OpenCADStudio {
         edit_cam: &Option<crate::scene::view::camera::Camera>,
     ) -> bool {
         self.object_under(i, p, bounds, edit_cam)
-            .is_some_and(|handle| self.tabs[i].scene.selected.contains(&handle))
+            .is_some_and(|handle| self.tabs[i].scene.session.selection_set.selected.contains(&handle))
+    }
+
+    /// Whether the canvas position `position` in tab `i` is over a selected
+    /// object.
+    pub(in crate::app) fn selected_object_at(&self, i: usize, position: Point) -> bool {
+        let canvas_size = self.tabs[i].scene.selection.borrow().view.vp_size;
+        let frame = self.tabs[i].scene.viewport_edit_frame(canvas_size);
+        let tile = frame.as_ref().map(|(_, rect)| *rect).unwrap_or_else(|| {
+            self.tabs[i]
+                .scene
+                .active_model_tile_bounds(canvas_size.0, canvas_size.1)
+        });
+        let camera = frame.map(|(camera, _)| camera);
+        let local = Point::new(position.x - tile.x, position.y - tile.y);
+        let bounds = iced::Rectangle::with_size(iced::Size::new(tile.width, tile.height));
+        self.selected_object_under(i, local, bounds, &camera)
     }
 
     /// The table cell under `p` (clear of the grid lines by `margin`), unless
@@ -124,7 +140,7 @@ impl OpenCADStudio {
             view_rot,
             eye,
             bounds,
-            self.tabs[i].scene.document.header.lineweight_display,
+            self.tabs[i].scene.lineweights_shown(),
             pick_aperture,
             &self.tabs[i].scene.draw_depth_map(),
         )
@@ -188,7 +204,7 @@ impl OpenCADStudio {
         }
         let hit_hatch = hit.is_some_and(|handle| {
             matches!(
-                self.tabs[i].scene.document.get_entity(handle),
+                self.tabs[i].scene.session.document.get_entity(handle),
                 Some(document::EntityType::Hatch(_))
             )
         });
@@ -210,7 +226,7 @@ impl OpenCADStudio {
         edit_cam: &Option<crate::scene::view::camera::Camera>,
     ) -> Option<Handle> {
         let (view, eye, wires) = self.pick_view(i, edit_cam, bounds);
-        let aperture_px = crate::ui::overlay::pick_box_aperture_px(self.pick_box);
+        let aperture_px = crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box);
         let world = self.cursor_model_point(i, edit_cam, p, bounds);
         let scene = &self.tabs[i].scene;
         let candidates = scene.interaction_pick_candidates_near(
@@ -241,7 +257,7 @@ impl OpenCADStudio {
     ) -> Option<Handle> {
         let started = crate::perf::enabled().then(Instant::now);
         let (view_rot, eye, wires) = self.pick_view(i, edit_cam, bounds);
-        let aperture = crate::ui::overlay::pick_box_aperture_px(self.pick_box);
+        let aperture = crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box);
         let world = self.cursor_model_point(i, edit_cam, p, bounds);
         let scene = &self.tabs[i].scene;
         let wire_count = wires.len();
@@ -262,7 +278,7 @@ impl OpenCADStudio {
             view_rot,
             eye,
             bounds,
-            scene.document.header.lineweight_display,
+            scene.lineweights_shown(),
             aperture,
             &scene.draw_depth_map(),
         )
@@ -320,7 +336,7 @@ impl OpenCADStudio {
             .or_else(|| {
                 self.tabs[i]
                     .scene
-                    .table_cells
+                    .session.selection_set.table_cells
                     .filter(|cells| cells.table == table)
                     .map(|cells| cells.end)
             })
@@ -333,7 +349,7 @@ impl OpenCADStudio {
             sel.gesture.box_anchor = None;
             sel.gesture.box_current = None;
         }
-        if self.tabs[i].scene.table_cells != Some(cells) {
+        if self.tabs[i].scene.session.selection_set.table_cells != Some(cells) {
             self.tabs[i].scene.select_table_cells(cells);
             self.refresh_properties();
         }
@@ -343,28 +359,36 @@ impl OpenCADStudio {
     /// with Ctrl) runs on the selection from the grabbed point, so the drop
     /// gets the command's preview, snaps and ortho.
     pub(in crate::app) fn start_drag_move(&mut self, i: usize, p: Point) -> Option<Task<Message>> {
-        let (base, false) = self.drag_move? else {
+        let (base, false) = self.point_input.drag_move? else {
             return None;
         };
+        let right = self.point_input.drag_right;
         {
             let mut sel = self.tabs[i].scene.selection.borrow_mut();
-            let press = sel.input.left_press_pos?;
-            let held_ms = sel
-                .input
-                .left_press_time
-                .map_or(u128::MAX, |time| time.elapsed().as_millis());
+            let (press, down, time) = if right {
+                (sel.input.right_press_pos?, sel.input.right_down, sel.input.right_press_time)
+            } else {
+                (sel.input.left_press_pos?, sel.input.left_down, sel.input.left_press_time)
+            };
+            let held_ms = time.map_or(u128::MAX, |time| time.elapsed().as_millis());
             let (dx, dy) = (p.x - press.x, p.y - press.y);
-            if !sel.input.left_down || held_ms < POLY_START_DELAY_MS || dx * dx + dy * dy <= 9.0 {
+            if !down || held_ms < POLY_START_DELAY_MS || dx * dx + dy * dy <= 9.0 {
                 return None;
             }
-            sel.input.left_dragging = true;
-            sel.gesture.clear_left();
+            if right {
+                sel.input.right_dragging = true;
+            } else {
+                sel.input.left_dragging = true;
+                sel.gesture.clear_left();
+            }
         }
-        self.drag_move = Some((base, true));
-        let command = if self.ctrl_down { "COPY" } else { "MOVE" };
+        self.point_input.drag_move = Some((base, true));
+        // A right-button drag always previews a move; the drop asks what to do.
+        let command = if self.keys.ctrl_down && !right { "COPY" } else { "MOVE" };
         let started = self.update(Message::Command(command.to_string()));
-        if self.tabs[i].active_cmd.is_none() {
-            self.drag_move = None;
+        let asks = right && self.tabs[i].active_cmd.as_mut().is_some_and(|command| command.ask_on_drop());
+        if self.tabs[i].active_cmd.is_none() || (right && !asks) {
+            self.point_input.drag_move = None;
             return Some(started);
         }
         Some(Task::batch([
@@ -376,7 +400,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn command_picks_on_press(&self) -> bool {
         let tab = &self.tabs[self.active_tab];
         tab.active_cmd.as_ref().is_some_and(|command| {
-            !command.is_selection_gathering() && !command.accepts_drag_selection()
+            !command.selection_gathering().is_some_and(|cap| cap.is_selection_gathering()) && !command.drag_selection().is_some_and(|c| c.accepts_drag_selection())
         }) && tab.scene.selection.borrow().gesture.box_anchor.is_none()
     }
 
@@ -398,16 +422,43 @@ impl OpenCADStudio {
         self.cursor_model_point(i, &camera, local, bounds)
     }
 
+    /// [`Self::cursor_world_at`] with Ortho / Polar from the last point
+    /// applied, as the pointer move draws the cursor.
+    pub(in crate::app) fn drafted_cursor_at(&mut self, i: usize, position: Point) -> glam::DVec3 {
+        let world = self.cursor_world_at(i, position);
+        let Some(base) = self.point_input.last_point else {
+            return world;
+        };
+        let canvas_size = self.tabs[i].scene.selection.borrow().view.vp_size;
+        let frame = self.tabs[i].scene.viewport_edit_frame(canvas_size);
+        let tile = frame.as_ref().map(|(_, rect)| *rect).unwrap_or_else(|| {
+            self.tabs[i]
+                .scene
+                .active_model_tile_bounds(canvas_size.0, canvas_size.1)
+        });
+        let local = Point::new(position.x - tile.x, position.y - tile.y);
+        let bounds = iced::Rectangle::with_size(iced::Size::new(tile.width, tile.height));
+        let (view_rot, eye) = match frame {
+            Some((camera, _)) => (camera.view_proj_rte(bounds), camera.eye()),
+            None => {
+                let camera = self.tabs[i].scene.view_state.camera.borrow();
+                (camera.view_proj_rte(bounds), camera.eye())
+            }
+        };
+        self.drafting_point(i, local, world, base, view_rot, eye, bounds)
+            .map_or(world, |(point, _)| point)
+    }
+
     pub(in crate::app) fn set_cursor_for_press(&mut self, position: Point) {
         let i = self.active_tab;
         if let Some(command) = self.tabs[i].active_cmd.as_mut() {
-            command.set_ctrl(self.ctrl_down);
-            command.set_shift(self.shift_down);
+            if let Some(c) = command.modifier_keys_mut() { c.set_ctrl(self.keys.ctrl_down) }
+            if let Some(c) = command.modifier_keys_mut() { c.set_shift(self.keys.shift_down) }
         }
         // This position supersedes anything the gate withheld; answering the
         // older one after the press would send the cursor backwards, the
         // hazard `on_snap_dwell_tick` documents for its own replay.
-        self.move_owed = None;
+        self.pointer_pulses.move_owed = None;
         self.tabs[i].last_cursor_world = self.cursor_world_at(i, position);
         self.tabs[i].last_cursor_screen = position;
         self.tabs[i]

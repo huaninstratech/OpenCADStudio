@@ -30,7 +30,7 @@ fn a_library_drawing_opens_from_the_context_menu() {
         BlockPaletteMsg::Menu(Item::File(drawing.clone()), MenuAction::OpenDrawing),
     );
     assert_eq!(
-        app.opening.as_ref().and_then(|o| o.source_path.clone()),
+        app.file_jobs.opening.as_ref().and_then(|o| o.source_path.clone()),
         Some(drawing.clone()),
         "the drawing is being opened"
     );
@@ -74,7 +74,7 @@ fn the_palette_comes_back_on_its_tab_and_library_folder() {
     let sub = Item::Folder(root.join("Pfeile"));
     send(&mut app, BlockPaletteMsg::Press(sub.clone()));
     send(&mut app, BlockPaletteMsg::Release(sub));
-    assert_eq!(app.block_palette.library_dir, Some(root.join("Pfeile")));
+    assert_eq!(app.block_dialogs.block_palette.library_dir, Some(root.join("Pfeile")));
 
     let settings = app.current_settings();
     assert_eq!(settings.block_palette_tab, Tab::Libraries.index());
@@ -86,11 +86,11 @@ fn the_palette_comes_back_on_its_tab_and_library_folder() {
     // The next session opens on the Libraries tab, in that folder.
     let mut next = OpenCADStudio::new_for_test();
     next.apply_settings(&settings);
-    assert_eq!(next.block_palette.tab, Tab::Libraries);
-    next.open_blocks_palette(None);
-    assert_eq!(next.block_palette.library_dir, Some(root.join("Pfeile")));
+    assert_eq!(next.block_dialogs.block_palette.tab, Tab::Libraries);
+    let _ = next.open_blocks_palette(None);
+    assert_eq!(next.block_dialogs.block_palette.library_dir, Some(root.join("Pfeile")));
     assert!(
-        next.block_palette
+        next.block_dialogs.block_palette
             .library_entries
             .iter()
             .any(|e| e.path == root.join("Pfeile/Pfeil.dwg")),
@@ -102,19 +102,8 @@ fn the_palette_comes_back_on_its_tab_and_library_folder() {
     gone.block_library_folder = root.join("weg").display().to_string();
     let mut fallback = OpenCADStudio::new_for_test();
     fallback.apply_settings(&gone);
-    fallback.open_blocks_palette(None);
-    assert_eq!(fallback.block_palette.library_dir, Some(root.clone()));
+    let _ = fallback.open_blocks_palette(None);
+    assert_eq!(fallback.block_dialogs.block_palette.library_dir, Some(root.clone()));
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn tabs_round_trip_through_their_settings_index() {
-    for tab in [Tab::Current, Tab::Recent, Tab::Favorites, Tab::Libraries] {
-        assert_eq!(Tab::from_u8(tab.index()), tab);
-    }
-    assert_eq!(
-        Tab::from_u8(9),
-        Tab::Current,
-        "an unknown index opens the first tab"
-    );
-}

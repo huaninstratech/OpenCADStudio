@@ -5,6 +5,9 @@ use crate::scene::{
     block_orientation_parameter as orientation, block_point_parameter as point,
 };
 use glam::DVec3;
+use crate::ui::properties::PropMsg;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::command_line::CommandLineMsg;
 
 fn points(wires: &[WireModel]) -> Vec<[f64; 3]> {
     let mut points = Vec::new();
@@ -35,7 +38,7 @@ fn setup(family: usize, testing: bool) -> (OpenCADStudio, Handle, Handle, Handle
         .unwrap()
         .br_handle;
     let member = members(&app)[0];
-    let doc = &mut app.tabs[source].scene.document;
+    let doc = &mut app.tabs[source].scene.session.document;
     let parameter = match family {
         0 => point::create(doc, def, Vector3::ZERO, Vector3::UNIT_Y),
         4 => orientation::create(
@@ -107,7 +110,7 @@ fn setup(family: usize, testing: bool) -> (OpenCADStudio, Handle, Handle, Handle
         .block_test
         .as_ref()
         .map_or(reference, |test| test.insert);
-    let EntityType::Insert(ins) = app.tabs[i].scene.document.get_entity_mut(insert).unwrap() else {
+    let EntityType::Insert(ins) = app.tabs[i].scene.session.document.get_entity_mut(insert).unwrap() else {
         panic!()
     };
     ins.insert_point = Vector3::new(100., 200., 30.);
@@ -129,7 +132,7 @@ fn setup(family: usize, testing: bool) -> (OpenCADStudio, Handle, Handle, Handle
     app.tabs[i].scene.select_entity(insert, true);
     app.tabs[i].selected_handle = Some(insert);
     app.refresh_properties();
-    let node = actions::all_parameters(&app.tabs[i].scene.document, def)
+    let node = actions::all_parameters(&app.tabs[i].scene.session.document, def)
         .into_iter()
         .find(|p| p.handle == parameter)
         .unwrap()
@@ -150,7 +153,7 @@ fn block_parameter_geometry_preview_matches_committed_actions_in_drawing_and_tes
         for family in 0..7 {
             let (mut app, insert, _, _) = setup(family, testing);
             let i = app.active_tab;
-            let before = app.tabs[i].scene.document.clone();
+            let before = app.tabs[i].scene.session.document.clone();
             let baseline = app.tabs[i].block_test.as_ref().map(|t| t.baseline.clone());
             let depth = app.tabs[i].history.undo_stack.len();
             let dirty = app.tabs[i].dirty;
@@ -164,14 +167,14 @@ fn block_parameter_geometry_preview_matches_committed_actions_in_drawing_and_tes
                 let cursor = actions::v(transform.apply(actions::native(local)));
                 app.tabs[i].last_cursor_world = cursor;
                 app.refresh_active_cmd_preview(i);
-                let preview = &app.tabs[i].scene.preview_wires;
+                let preview = &app.tabs[i].scene.previews.preview_wires;
                 assert!(!preview.is_empty(), "family={family} test={testing}");
-                assert!(!app.tabs[i].scene.preview_hatches.is_empty());
+                assert!(!app.tabs[i].scene.previews.preview_hatches.is_empty());
                 assert!(app.tabs[i]
                     .scene
                     .visible_entities_for_edit(|entity| entity.common().handle == insert)
                     .is_empty());
-                assert!(app.tabs[i].scene.document == before);
+                assert!(app.tabs[i].scene.session.document == before);
                 assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
                 assert_eq!(app.tabs[i].dirty, dirty);
                 let current = points(preview);
@@ -187,11 +190,11 @@ fn block_parameter_geometry_preview_matches_committed_actions_in_drawing_and_tes
                 .scene
                 .visible_entities_for_edit(|entity| entity.common().handle == insert)
                 .is_empty());
-            assert!(app.tabs[i].scene.preview_wires.is_empty());
-            assert!(app.tabs[i].scene.preview_hatches.is_empty());
+            assert!(app.tabs[i].scene.previews.preview_wires.is_empty());
+            assert!(app.tabs[i].scene.previews.preview_hatches.is_empty());
             let committed = app.tabs[i]
                 .scene
-                .reference_document_preview(&app.tabs[i].scene.document, insert)
+                .reference_document_preview(&app.tabs[i].scene.session.document, insert)
                 .unwrap();
             assert_eq!(
                 points(&committed.0),
@@ -203,10 +206,10 @@ fn block_parameter_geometry_preview_matches_committed_actions_in_drawing_and_tes
             }
             app.undo_steps(1);
             assert_eq!(
-                app.tabs[i].scene.document.get_entity(insert),
+                app.tabs[i].scene.session.document.get_entity(insert),
                 before.get_entity(insert)
             );
-            assert!(app.tabs[i].scene.document.objects == before.objects);
+            assert!(app.tabs[i].scene.session.document.objects == before.objects);
             app.redo_steps(1);
             assert!(!app.tabs[i]
                 .scene
@@ -221,7 +224,7 @@ fn block_parameter_geometry_preview_cancel_and_invalid_input_restore_resident_re
     for testing in [false, true] {
         let (mut app, insert, def, parameter) = setup(0, testing);
         let i = app.active_tab;
-        let before = app.tabs[i].scene.document.clone();
+        let before = app.tabs[i].scene.session.document.clone();
         let depth = app.tabs[i].history.undo_stack.len();
         app.tabs[i].last_cursor_world = DVec3::new(120., 220., 30.);
         app.refresh_active_cmd_preview(i);
@@ -231,8 +234,8 @@ fn block_parameter_geometry_preview_cancel_and_invalid_input_restore_resident_re
             .is_empty());
         app.tabs[i].last_cursor_world = DVec3::NAN;
         app.refresh_active_cmd_preview(i);
-        assert!(app.tabs[i].scene.preview_wires.is_empty());
-        assert!(app.tabs[i].scene.preview_hatches.is_empty());
+        assert!(app.tabs[i].scene.previews.preview_wires.is_empty());
+        assert!(app.tabs[i].scene.previews.preview_hatches.is_empty());
         assert!(!app.tabs[i]
             .scene
             .visible_entities_for_edit(|entity| entity.common().handle == insert)
@@ -243,17 +246,17 @@ fn block_parameter_geometry_preview_cancel_and_invalid_input_restore_resident_re
             .scene
             .visible_entities_for_edit(|entity| entity.common().handle == insert)
             .is_empty());
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         assert!(!app.tabs[i]
             .scene
             .visible_entities_for_edit(|entity| entity.common().handle == insert)
             .is_empty());
-        assert!(app.tabs[i].scene.preview_wires.is_empty());
-        assert!(app.tabs[i].scene.preview_hatches.is_empty());
-        assert!(app.tabs[i].scene.document == before);
+        assert!(app.tabs[i].scene.previews.preview_wires.is_empty());
+        assert!(app.tabs[i].scene.previews.preview_hatches.is_empty());
+        assert!(app.tabs[i].scene.session.document == before);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
         assert!(actions::has_action(
-            &app.tabs[i].scene.document,
+            &app.tabs[i].scene.session.document,
             def,
             parameter
         ));
@@ -269,16 +272,16 @@ fn block_parameter_geometry_preview_drops_stale_locked_and_disassociated_targets
             let cursor = DVec3::new(120., 220., 30.);
             app.tabs[i].last_cursor_world = cursor;
             app.refresh_active_cmd_preview(i);
-            assert!(!app.tabs[i].scene.preview_wires.is_empty());
+            assert!(!app.tabs[i].scene.previews.preview_wires.is_empty());
             match invalid {
                 0 => app.tabs[i].id += 1,
                 1 => {
-                    app.tabs[i].scene.selected.remove(&insert);
+                    app.tabs[i].scene.session.selection_set.selected.remove(&insert);
                 }
                 2 => {
                     app.tabs[i]
                         .scene
-                        .document
+                        .session.document
                         .layers
                         .get_mut("0")
                         .unwrap()
@@ -286,9 +289,9 @@ fn block_parameter_geometry_preview_drops_stale_locked_and_disassociated_targets
                         .locked = true
                 }
                 _ => {
-                    let action = actions::actions(&app.tabs[i].scene.document, def)[0].0;
+                    let action = actions::actions(&app.tabs[i].scene.session.document, def)[0].0;
                     let document::objects::ObjectType::DynamicBlock(object) =
-                        app.tabs[i].scene.document.objects.get_mut(&action).unwrap()
+                        app.tabs[i].scene.session.document.objects.get_mut(&action).unwrap()
                     else {
                         panic!()
                     };
@@ -298,22 +301,22 @@ fn block_parameter_geometry_preview_drops_stale_locked_and_disassociated_targets
                     };
                     action.connections[1].code = -1;
                     if app.tabs[i].block_test.is_some() {
-                        let baseline = app.tabs[i].scene.document.clone();
+                        let baseline = app.tabs[i].scene.session.document.clone();
                         app.tabs[i].block_test.as_mut().unwrap().baseline =
                             std::sync::Arc::new(baseline);
                     }
                 }
             }
-            let before = app.tabs[i].scene.document.clone();
+            let before = app.tabs[i].scene.session.document.clone();
             let depth = app.tabs[i].history.undo_stack.len();
             app.refresh_active_cmd_preview(i);
-            assert!(app.tabs[i].scene.preview_wires.is_empty());
-            assert!(app.tabs[i].scene.preview_hatches.is_empty());
+            assert!(app.tabs[i].scene.previews.preview_wires.is_empty());
+            assert!(app.tabs[i].scene.previews.preview_hatches.is_empty());
             assert!(!app.tabs[i]
                 .scene
                 .visible_entities_for_edit(|entity| entity.common().handle == insert)
                 .is_empty());
-            assert!(app.tabs[i].scene.document == before);
+            assert!(app.tabs[i].scene.session.document == before);
             assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
         }
     }
@@ -326,10 +329,10 @@ fn block_parameter_geometry_preview_works_with_several_objects_selected() {
         let (mut app, insert, _, _) = setup(0, testing);
         let i = app.active_tab;
         app.tabs[i].selected_handle = None;
-        assert!(app.tabs[i].scene.selected.contains(&insert));
+        assert!(app.tabs[i].scene.session.selection_set.selected.contains(&insert));
         app.tabs[i].last_cursor_world = DVec3::new(120., 220., 30.);
         app.refresh_active_cmd_preview(i);
-        assert!(!app.tabs[i].scene.preview_wires.is_empty());
+        assert!(!app.tabs[i].scene.previews.preview_wires.is_empty());
     }
 }
 
@@ -338,7 +341,7 @@ fn block_array_over_budget_preview_restores_source_and_preserves_history() {
     for testing in [false, true] {
         let (mut app, insert, _, _) = setup(5, testing);
         let i = app.active_tab;
-        let before = app.tabs[i].scene.document.clone();
+        let before = app.tabs[i].scene.session.document.clone();
         let depth = app.tabs[i].history.undo_stack.len();
         let dirty = app.tabs[i].dirty;
         let EntityType::Insert(reference) = before.get_entity(insert).unwrap() else {
@@ -349,34 +352,34 @@ fn block_array_over_budget_preview_restores_source_and_preserves_history() {
             |distance: f64| actions::v(transform.apply(actions::native(DVec3::X * distance)));
         app.tabs[i].last_cursor_world = cursor(20.);
         app.refresh_active_cmd_preview(i);
-        assert!(!app.tabs[i].scene.preview_wires.is_empty());
+        assert!(!app.tabs[i].scene.previews.preview_wires.is_empty());
         app.tabs[i].last_cursor_world = cursor(300_000.);
         app.refresh_active_cmd_preview(i);
-        assert!(app.tabs[i].scene.preview_wires.is_empty());
-        assert!(app.tabs[i].scene.preview_hatches.is_empty());
+        assert!(app.tabs[i].scene.previews.preview_wires.is_empty());
+        assert!(app.tabs[i].scene.previews.preview_hatches.is_empty());
         assert!(!app.tabs[i]
             .scene
             .visible_entities_for_edit(|entity| entity.common().handle == insert)
             .is_empty());
-        assert!(app.tabs[i].scene.document == before);
+        assert!(app.tabs[i].scene.session.document == before);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
         assert_eq!(app.tabs[i].dirty, dirty);
         let _ = app.feed_command(crate::command::StepInput::Point(cursor(300_000.)));
-        assert!(app.tabs[i].scene.document == before);
+        assert!(app.tabs[i].scene.session.document == before);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
         assert_eq!(app.tabs[i].dirty, dirty);
         // The live command remains usable after the rejected point.
         app.tabs[i].last_cursor_world = cursor(30.);
         app.refresh_active_cmd_preview(i);
-        assert!(!app.tabs[i].scene.preview_wires.is_empty());
+        assert!(!app.tabs[i].scene.previews.preview_wires.is_empty());
         let _ = app.feed_command(crate::command::StepInput::Point(cursor(30.)));
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
         app.undo_steps(1);
         assert_eq!(
-            app.tabs[i].scene.document.get_entity(insert),
+            app.tabs[i].scene.session.document.get_entity(insert),
             before.get_entity(insert)
         );
-        assert_eq!(app.tabs[i].scene.document.objects, before.objects);
+        assert_eq!(app.tabs[i].scene.session.document.objects, before.objects);
     }
 }
 
@@ -435,7 +438,7 @@ fn rotation_parameter_preview_draws_the_angle_arc_from_the_base_angle() {
     feed(&mut app, "10");
     app.tabs[i].last_cursor_world = DVec3::new(0.0, 10.0, 0.0);
     app.refresh_active_cmd_preview(i);
-    assert_rotation_arc(&points(&app.tabs[i].scene.preview_wires), 0.0, 90.0);
+    assert_rotation_arc(&points(&app.tabs[i].scene.previews.preview_wires), 0.0, 90.0);
 
     let _ = app.dispatch_command("BPARAMETER ROTATION");
     feed(&mut app, "0,0");
@@ -445,7 +448,7 @@ fn rotation_parameter_preview_draws_the_angle_arc_from_the_base_angle() {
     let cursor = DVec3::new(8.660_254_037_844_386, 5.0, 0.0);
     app.tabs[i].last_cursor_world = cursor;
     app.refresh_active_cmd_preview(i);
-    assert_rotation_arc(&points(&app.tabs[i].scene.preview_wires), 30.0, 60.0);
+    assert_rotation_arc(&points(&app.tabs[i].scene.previews.preview_wires), 30.0, 60.0);
     assert!(app.tabs[i].active_cmd.is_some());
 }
 
@@ -461,18 +464,18 @@ fn setup_point_transport(
     Handle,
 ) {
     let (mut app, insert, def, root) = setup(0, testing);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     let i = app.active_tab;
-    let root_parameter = actions::all_parameters(&app.tabs[i].scene.document, def)
+    let root_parameter = actions::all_parameters(&app.tabs[i].scene.session.document, def)
         .into_iter()
         .find(|p| p.handle == root)
         .unwrap();
-    let root_action = actions::actions(&app.tabs[i].scene.document, def)
+    let root_action = actions::actions(&app.tabs[i].scene.session.document, def)
         .into_iter()
         .find(|(_, _, _, id)| *id == root_parameter.id)
         .unwrap()
         .0;
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let document::objects::ObjectType::DynamicBlock(object) = &doc.objects[&root_action] else {
         panic!()
     };
@@ -515,7 +518,7 @@ fn setup_point_transport(
         .find(|p| p.handle == child)
         .unwrap();
     if testing {
-        let baseline = app.tabs[i].scene.document.clone();
+        let baseline = app.tabs[i].scene.session.document.clone();
         app.tabs[i].block_test.as_mut().unwrap().baseline = std::sync::Arc::new(baseline);
     }
     app.tabs[i].scene.bump_geometry();
@@ -546,7 +549,7 @@ fn block_move_point_chain_preview_events_commit_and_undo_effective_point_caches(
             let (mut app, insert, _, root_parameter, child_parameter, _) =
                 setup_point_transport(testing, chained);
             let i = app.active_tab;
-            let before = app.tabs[i].scene.document.clone();
+            let before = app.tabs[i].scene.session.document.clone();
             let depth = app.tabs[i].history.undo_stack.len();
             let EntityType::Insert(reference) = before.get_entity(insert).unwrap() else {
                 panic!()
@@ -555,13 +558,13 @@ fn block_move_point_chain_preview_events_commit_and_undo_effective_point_caches(
             let cursor = actions::v(transform.apply(actions::native(DVec3::new(20., 8., 0.))));
             app.tabs[i].last_cursor_world = cursor;
             app.refresh_active_cmd_preview(i);
-            let preview = points(&app.tabs[i].scene.preview_wires);
+            let preview = points(&app.tabs[i].scene.previews.preview_wires);
             assert!(!preview.is_empty());
-            assert!(app.tabs[i].scene.document == before);
+            assert!(app.tabs[i].scene.session.document == before);
             assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
             let _ = app.feed_command(crate::command::StepInput::Point(cursor));
             assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
-            let current = &app.tabs[i].scene.document;
+            let current = &app.tabs[i].scene.session.document;
             let parent = actions::instance::frame(current, insert, &root_parameter).unwrap();
             let child = actions::instance::frame(current, insert, &child_parameter).unwrap();
             assert!(
@@ -577,13 +580,13 @@ fn block_move_point_chain_preview_events_commit_and_undo_effective_point_caches(
             assert_eq!(points(&committed.0), preview);
             app.undo_steps(1);
             assert_eq!(
-                app.tabs[i].scene.document.get_entity(insert),
+                app.tabs[i].scene.session.document.get_entity(insert),
                 before.get_entity(insert)
             );
-            assert_eq!(app.tabs[i].scene.document.objects, before.objects);
+            assert_eq!(app.tabs[i].scene.session.document.objects, before.objects);
             app.redo_steps(1);
             assert_eq!(
-                actions::instance::frame(&app.tabs[i].scene.document, insert, &child_parameter)
+                actions::instance::frame(&app.tabs[i].scene.session.document, insert, &child_parameter)
                     .unwrap(),
                 child
             );
@@ -613,21 +616,21 @@ fn block_move_point_chain_properties_refresh_existing_references_and_preserve_un
             })
             .unwrap()
     };
-    let original = read_line(&app.tabs[i].scene.document);
-    let EntityType::Insert(reference) = app.tabs[i].scene.document.get_entity(insert).unwrap()
+    let original = read_line(&app.tabs[i].scene.session.document);
+    let EntityType::Insert(reference) = app.tabs[i].scene.session.document.get_entity(insert).unwrap()
     else {
         panic!()
     };
     let transform =
-        crate::scene::render_graph::insert_transform(&app.tabs[i].scene.document, reference);
+        crate::scene::render_graph::insert_transform(&app.tabs[i].scene.session.document, reference);
     let cursor = actions::v(transform.apply(actions::native(root.end + DVec3::new(3., 4., 0.))));
     let _ = app.feed_command(crate::command::StepInput::Point(cursor));
-    let offset = actions::instance::frame(&app.tabs[i].scene.document, insert, &root)
+    let offset = actions::instance::frame(&app.tabs[i].scene.session.document, insert, &root)
         .unwrap()
         .end
         - root.end;
     assert!(offset.length() > 1.);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original) < 1e-8);
     begin(&mut app, insert);
     let i = app.active_tab;
     app.tabs[i].selected_authoring = Some(child.handle);
@@ -643,27 +646,27 @@ fn block_move_point_chain_properties_refresh_existing_references_and_preserve_un
                 crate::scene::model::object::PropValue::BoolToggle { value: false, .. }
             )));
     let depth = app.tabs[i].history.undo_stack.len();
-    let _ = app.update(Message::PropBoolToggle("authoring_chain_actions"));
+    let _ = app.update(Message::Prop(PropMsg::BoolToggle("authoring_chain_actions")));
     app.finish_pending_history(i);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset) < 1e-8);
     app.undo_steps(1);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original) < 1e-8);
     app.redo_steps(1);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset) < 1e-8);
     app.tabs[i].selected_authoring = Some(action);
     app.refresh_properties();
-    let _ = app.update(Message::PropGeomInput {
+    let _ = app.update(Message::Prop(PropMsg::GeomInput {
         field: "authoring_action_multiplier",
         value: "2".into(),
-    });
-    let _ = app.update(Message::PropGeomCommit("authoring_action_multiplier"));
+    }));
+    let _ = app.update(Message::Prop(PropMsg::GeomCommit("authoring_action_multiplier")));
     app.finish_pending_history(i);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset * 2.) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset * 2.) < 1e-8);
     app.undo_steps(1);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset) < 1e-8);
     app.redo_steps(1);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset * 2.) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset * 2.) < 1e-8);
 }
 
 #[test]
@@ -676,7 +679,7 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
         let i = app.active_tab;
         let other = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(EntityType::Insert(Insert::new(
                 "EDIT_ME",
                 Vector3::UNIT_X * 50.,
@@ -685,7 +688,7 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
         begin(&mut app, insert);
         let def = app.tabs[i].active_block_edit_session().unwrap().br_handle;
         let member = members(&app)[0];
-        let doc = &mut app.tabs[i].scene.document;
+        let doc = &mut app.tabs[i].scene.session.document;
         let parent = distance::create(
             doc,
             def,
@@ -797,7 +800,7 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
             .unwrap()
             .id;
         assert!(app.start_test_action_grip(insert, grip));
-        let before = app.tabs[i].scene.document.clone();
+        let before = app.tabs[i].scene.session.document.clone();
         let depth = app.tabs[i].history.undo_stack.len();
         let line = |doc: &document::Document, handle: Handle| {
             let EntityType::Insert(reference) = doc.get_entity(handle).unwrap() else {
@@ -820,7 +823,7 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
         let original = line(&before, other);
         let start = if scale_first { 20. } else { 30. };
         let base = |app: &OpenCADStudio| {
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point)
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point)
                 .unwrap()
                 .base
         };
@@ -835,7 +838,7 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
 
         let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(20., 0., 0.)));
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
-        let after = &app.tabs[i].scene.document;
+        let after = &app.tabs[i].scene.session.document;
         assert_eq!(
             line(after, insert),
             (DVec3::X * start, DVec3::X * (start + 2.))
@@ -854,26 +857,26 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
         );
         app.undo_steps(1);
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             line(&before, insert)
         );
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point)
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point)
                 .unwrap()
                 .end,
             point.end
         );
-        assert_eq!(line(&app.tabs[i].scene.document, other), original);
+        assert_eq!(line(&app.tabs[i].scene.session.document, other), original);
         app.redo_steps(1);
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             (DVec3::X * start, DVec3::X * (start + 2.))
         );
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point).unwrap(),
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point).unwrap(),
             frame
         );
-        assert_eq!(line(&app.tabs[i].scene.document, other), original);
+        assert_eq!(line(&app.tabs[i].scene.session.document, other), original);
 
         // A direct child edit changes its autonomous input while retaining the
         // parent's transported displacement and the named action order.
@@ -891,30 +894,30 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
             point.end + DVec3::new(15., 0., 0.),
         ));
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             (DVec3::X * (start + 5.), DVec3::X * (start + 7.))
         );
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point)
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point)
                 .unwrap()
                 .end,
             point.end + DVec3::X * 15.
         );
         app.undo_steps(1);
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             (DVec3::X * start, DVec3::X * (start + 2.))
         );
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point).unwrap(),
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point).unwrap(),
             frame
         );
         app.redo_steps(1);
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             (DVec3::X * (start + 5.), DVec3::X * (start + 7.))
         );
-        assert_eq!(line(&app.tabs[i].scene.document, other), original);
+        assert_eq!(line(&app.tabs[i].scene.session.document, other), original);
 
         assert_eq!(base(&app), expected_base(10.));
 
@@ -933,11 +936,11 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
         let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(3., 0., 0.)));
         assert_eq!(base(&app), expected_base(13.));
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             (DVec3::X * (start + 8.), DVec3::X * (start + 10.))
         );
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point)
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point)
                 .unwrap()
                 .end,
             point.end + DVec3::X * 18.
@@ -945,23 +948,23 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
         app.undo_steps(1);
         assert_eq!(base(&app), expected_base(10.));
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             (DVec3::X * (start + 5.), DVec3::X * (start + 7.))
         );
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point)
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point)
                 .unwrap()
                 .end,
             point.end + DVec3::X * 15.
         );
         app.redo_steps(1);
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point)
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point)
                 .unwrap()
                 .end,
             point.end + DVec3::X * 18.
         );
-        assert_eq!(line(&app.tabs[i].scene.document, other), original);
+        assert_eq!(line(&app.tabs[i].scene.session.document, other), original);
 
         app.tabs[i].scene.select_entity(insert, true);
         app.tabs[i].selected_handle = Some(insert);
@@ -977,11 +980,11 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
         let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(10., 0., 0.)));
         assert_eq!(base(&app), expected_base(3.));
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             (DVec3::X * 8., DVec3::X * 9.)
         );
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point)
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point)
                 .unwrap()
                 .end,
             point.end + DVec3::X * 8.
@@ -989,28 +992,28 @@ fn block_mixed_order_and_parameter_transport_grip_undo_redo() {
         app.undo_steps(1);
         assert_eq!(base(&app), expected_base(13.));
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             (DVec3::X * (start + 8.), DVec3::X * (start + 10.))
         );
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point)
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point)
                 .unwrap()
                 .end,
             point.end + DVec3::X * 18.
         );
         app.redo_steps(1);
         assert_eq!(
-            line(&app.tabs[i].scene.document, insert),
+            line(&app.tabs[i].scene.session.document, insert),
             (DVec3::X * 8., DVec3::X * 9.)
         );
         assert_eq!(
-            actions::instance::frame(&app.tabs[i].scene.document, insert, &point)
+            actions::instance::frame(&app.tabs[i].scene.session.document, insert, &point)
                 .unwrap()
                 .end,
             point.end + DVec3::X * 8.
         );
         assert_eq!(base(&app), expected_base(3.));
-        assert_eq!(line(&app.tabs[i].scene.document, other), original);
+        assert_eq!(line(&app.tabs[i].scene.session.document, other), original);
     }
 }
 
@@ -1036,25 +1039,25 @@ fn block_action_set_edits_point_targets_and_refreshes_reference_history() {
             })
             .unwrap()
     };
-    let original = read_line(&app.tabs[i].scene.document);
-    let EntityType::Insert(reference) = app.tabs[i].scene.document.get_entity(insert).unwrap()
+    let original = read_line(&app.tabs[i].scene.session.document);
+    let EntityType::Insert(reference) = app.tabs[i].scene.session.document.get_entity(insert).unwrap()
     else {
         panic!()
     };
     let transform =
-        crate::scene::render_graph::insert_transform(&app.tabs[i].scene.document, reference);
+        crate::scene::render_graph::insert_transform(&app.tabs[i].scene.session.document, reference);
     let cursor = actions::v(transform.apply(actions::native(root.end + DVec3::new(3., 4., 0.))));
     let _ = app.feed_command(crate::command::StepInput::Point(cursor));
-    let offset = actions::instance::frame(&app.tabs[i].scene.document, insert, &root)
+    let offset = actions::instance::frame(&app.tabs[i].scene.session.document, insert, &root)
         .unwrap()
         .end
         - root.end;
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset) < 1e-8);
     begin(&mut app, insert);
     child.name = "  Door \"A\"  ".to_owned();
     let document::objects::ObjectType::DynamicBlock(object) = app.tabs[i]
         .scene
-        .document
+        .session.document
         .objects
         .get_mut(&child.handle)
         .unwrap()
@@ -1067,8 +1070,8 @@ fn block_action_set_edits_point_targets_and_refreshes_reference_history() {
     parameter.position_name = child.name.clone();
     let member = members(&app)[0];
     edit_action_set(&mut app, action, "Add", vec![member]);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset * 2.) < 1e-8);
-    let linked = app.tabs[i].scene.document.clone();
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset * 2.) < 1e-8);
+    let linked = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     let select_point = |app: &mut OpenCADStudio, mode: &str, entities: Vec<Handle>| {
         app.tabs[i].selected_authoring = Some(action);
@@ -1090,48 +1093,48 @@ fn block_action_set_edits_point_targets_and_refreshes_reference_history() {
     };
     select_point(&mut app, "Remove", vec![]);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset) < 1e-8);
     assert_eq!(
-        actions::instance::frame(&app.tabs[i].scene.document, insert, &child)
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, &child)
             .unwrap()
             .end,
         child.end
     );
     app.undo_steps(1);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset * 2.) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset * 2.) < 1e-8);
     assert_eq!(
-        app.tabs[i].scene.document.objects[&action],
+        app.tabs[i].scene.session.document.objects[&action],
         linked.objects[&action]
     );
     app.redo_steps(1);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset) < 1e-8);
     select_point(&mut app, "Add", vec![]);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset * 2.) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset * 2.) < 1e-8);
     assert!(
-        actions::instance::frame(&app.tabs[i].scene.document, insert, &child)
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, &child)
             .unwrap()
             .end
             .distance(child.end + offset)
             < 1e-8
     );
     select_point(&mut app, "New", vec![]);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset) < 1e-8);
     app.undo_steps(1);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset * 2.) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset * 2.) < 1e-8);
     let unchanged_depth = app.tabs[i].history.undo_stack.len();
     select_point(&mut app, "New", vec![member]);
     assert_eq!(app.tabs[i].history.undo_stack.len(), unchanged_depth);
-    assert!(read_line(&app.tabs[i].scene.document).distance(original + offset * 2.) < 1e-8);
+    assert!(read_line(&app.tabs[i].scene.session.document).distance(original + offset * 2.) < 1e-8);
     let _ = app.dispatch_command("BSAVE");
     let _ = app.dispatch_command("BCLOSE");
     for saved in [
         document::DwgReader::from_stream(std::io::Cursor::new(
-            document::DwgWriter::write_to_vec(&app.tabs[i].scene.document).unwrap(),
+            document::DwgWriter::write_to_vec(&app.tabs[i].scene.session.document).unwrap(),
         ))
         .read()
         .unwrap(),
         document::DxfReader::from_reader(std::io::Cursor::new(
-            document::DxfWriter::new(&app.tabs[i].scene.document)
+            document::DxfWriter::new(&app.tabs[i].scene.session.document)
                 .write_to_vec()
                 .unwrap(),
         ))
@@ -1151,7 +1154,7 @@ fn block_action_set_edits_point_targets_and_refreshes_reference_history() {
     assert_eq!(
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .block_records
             .get("EDIT_ME")
             .unwrap()
@@ -1164,11 +1167,11 @@ fn block_action_set_edits_point_targets_and_refreshes_reference_history() {
 fn block_action_set_rejects_ambiguous_points_and_transport_cycles_atomically() {
     let (mut app, insert, def, root, child, action) = setup_point_transport(false, true);
     let i = app.active_tab;
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     begin(&mut app, insert);
     let _ = app.dispatch_command("BACTIONBARMODE 0");
     let duplicate = point::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         def,
         Vector3::UNIT_Y * 9.,
         Vector3::UNIT_Y * 10.,
@@ -1176,7 +1179,7 @@ fn block_action_set_rejects_ambiguous_points_and_transport_cycles_atomically() {
     .unwrap();
     let document::objects::ObjectType::DynamicBlock(object) = app.tabs[i]
         .scene
-        .document
+        .session.document
         .objects
         .get_mut(&duplicate)
         .unwrap()
@@ -1187,7 +1190,7 @@ fn block_action_set_rejects_ambiguous_points_and_transport_cycles_atomically() {
         panic!()
     };
     parameter.position_name = child.name.clone();
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     app.tabs[i].selected_authoring = Some(action);
     let _ = app.dispatch_command("BACTIONSET");
@@ -1208,10 +1211,10 @@ fn block_action_set_rejects_ambiguous_points_and_transport_cycles_atomically() {
         app.command_line.last_error.as_deref(),
         Some(crate::tr!("block-action-targets", "unique-point").as_str())
     );
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
-    let _ = app.update(Message::CommandEscape);
-    let child_action = actions::actions(&app.tabs[i].scene.document, def)
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
+    let child_action = actions::actions(&app.tabs[i].scene.session.document, def)
         .into_iter()
         .find(|(_, _, kind, id)| *kind == actions::Kind::Move && *id == child.id)
         .unwrap()
@@ -1237,7 +1240,7 @@ fn block_action_set_rejects_ambiguous_points_and_transport_cycles_atomically() {
         app.command_line.last_error.as_deref(),
         Some(crate::t!("The block action chain contains a cycle.").as_ref())
     );
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
 }
 
@@ -1245,7 +1248,7 @@ fn block_action_set_rejects_ambiguous_points_and_transport_cycles_atomically() {
 fn block_action_set_rejects_stale_point_name_choices() {
     let (mut app, insert, _, _, child, action) = setup_point_transport(false, true);
     let i = app.active_tab;
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     begin(&mut app, insert);
     let _ = app.dispatch_command("BACTIONBARMODE 0");
     app.tabs[i].selected_authoring = Some(action);
@@ -1254,7 +1257,7 @@ fn block_action_set_rejects_stale_point_name_choices() {
     feed(&mut app, &format!("Parameter {}", child.name));
     let document::objects::ObjectType::DynamicBlock(object) = app.tabs[i]
         .scene
-        .document
+        .session.document
         .objects
         .get_mut(&child.handle)
         .unwrap()
@@ -1265,7 +1268,7 @@ fn block_action_set_rejects_stale_point_name_choices() {
         panic!()
     };
     parameter.position_name = "Changed while selecting".to_owned();
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     let _ = app.feed_command(crate::command::StepInput::SelectionComplete(vec![]));
     let _ = app.feed_command(crate::command::StepInput::Enter);
@@ -1276,18 +1279,18 @@ fn block_action_set_rejects_stale_point_name_choices() {
                 .as_ref()
         )
     );
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
 }
 
 #[test]
 fn block_move_creation_accepts_named_point_targets_and_undoes() {
     let (mut app, insert, def, root, child, _) = setup_point_transport(false, true);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     let i = app.active_tab;
     let offset = DVec3::new(3., 4., 0.);
-    app.tabs[i].scene.document = actions::instance::evaluate_value(
-        &app.tabs[i].scene.document,
+    app.tabs[i].scene.session.document = actions::instance::evaluate_value(
+        &app.tabs[i].scene.session.document,
         insert,
         root.handle,
         actions::Value::Point(root.end + offset),
@@ -1295,7 +1298,7 @@ fn block_move_creation_accepts_named_point_targets_and_undoes() {
     .unwrap()
     .unwrap();
     begin(&mut app, insert);
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let count = actions::actions(&before, def).len();
     let depth = app.tabs[i].history.undo_stack.len();
     let _ = app.dispatch_command("BACTION MOVE");
@@ -1313,14 +1316,14 @@ fn block_move_creation_accepts_named_point_targets_and_undoes() {
     let _ = app.feed_command(crate::command::StepInput::Enter);
     let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(2., 3., 0.)));
     assert!(app.tabs[i].active_cmd.is_none());
-    let created = actions::actions(&app.tabs[i].scene.document, def);
+    let created = actions::actions(&app.tabs[i].scene.session.document, def);
     assert_eq!(created.len(), count + 1);
     assert!(created
         .iter()
         .any(|(_, action, _, _)| action.dependencies == vec![child.handle]));
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
     assert!(
-        actions::instance::frame(&app.tabs[i].scene.document, insert, &child)
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, &child)
             .unwrap()
             .end
             .distance(child.end + offset * 2.)
@@ -1328,11 +1331,11 @@ fn block_move_creation_accepts_named_point_targets_and_undoes() {
     );
     app.undo_steps(1);
     assert_eq!(
-        actions::actions(&app.tabs[i].scene.document, def).len(),
+        actions::actions(&app.tabs[i].scene.session.document, def).len(),
         count
     );
     assert!(
-        actions::instance::frame(&app.tabs[i].scene.document, insert, &child)
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, &child)
             .unwrap()
             .end
             .distance(child.end + offset)
@@ -1340,11 +1343,11 @@ fn block_move_creation_accepts_named_point_targets_and_undoes() {
     );
     app.redo_steps(1);
     assert_eq!(
-        actions::actions(&app.tabs[i].scene.document, def).len(),
+        actions::actions(&app.tabs[i].scene.session.document, def).len(),
         count + 1
     );
     assert!(
-        actions::instance::frame(&app.tabs[i].scene.document, insert, &child)
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, &child)
             .unwrap()
             .end
             .distance(child.end + offset * 2.)
@@ -1355,7 +1358,7 @@ fn block_move_creation_accepts_named_point_targets_and_undoes() {
 #[test]
 fn block_move_creation_rejects_stale_point_choices() {
     let (mut app, insert, _, root, child, _) = setup_point_transport(false, true);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     begin(&mut app, insert);
     let i = app.active_tab;
     let _ = app.dispatch_command("BACTION MOVE");
@@ -1367,7 +1370,7 @@ fn block_move_creation_rejects_stale_point_choices() {
     let _ = app.feed_command(crate::command::StepInput::Enter);
     let document::objects::ObjectType::DynamicBlock(object) = app.tabs[i]
         .scene
-        .document
+        .session.document
         .objects
         .get_mut(&child.handle)
         .unwrap()
@@ -1378,25 +1381,25 @@ fn block_move_creation_rejects_stale_point_choices() {
         panic!()
     };
     point.position_name = "Changed".to_owned();
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(2., 3., 0.)));
     assert_eq!(
         app.command_line.last_error.as_deref(),
         Some(crate::tr!("block-action-targets", "create-stale").as_str())
     );
-    assert_eq!(app.tabs[i].scene.document, before);
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
 }
 
 #[test]
 fn block_move_point_targets_can_be_picked_in_the_viewport() {
     let (mut app, insert, def, root, child, existing) = setup_point_transport(false, true);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     begin(&mut app, insert);
     let i = app.active_tab;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 900.);
-    app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         DVec3::new(-2., -2., 0.),
         DVec3::new(5., 10., 0.),
         1600. / 900.,
@@ -1430,7 +1433,7 @@ fn block_move_point_targets_can_be_picked_in_the_viewport() {
         let (vw, vh) = scene.selection.borrow().view.vp_size;
         let tile = scene.active_model_tile_bounds(vw, vh);
         let screen = scene
-            .camera
+            .view_state.camera
             .borrow()
             .project(
                 world,
@@ -1442,13 +1445,13 @@ fn block_move_point_targets_can_be_picked_in_the_viewport() {
                 },
             )
             .unwrap();
-        app.shift_down = shift;
-        let _ = app.update(Message::ViewportLeftPressAt(iced::Point::new(
+        app.keys.shift_down = shift;
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(iced::Point::new(
             screen.x + tile.x,
             screen.y + tile.y,
-        )));
-        let _ = app.update(Message::ViewportLeftRelease);
-        app.shift_down = false;
+        ))));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
+        app.keys.shift_down = false;
     };
     let _ = app.dispatch_command("BACTION MOVE");
     feed(&mut app, &root.name);
@@ -1457,29 +1460,29 @@ fn block_move_point_targets_can_be_picked_in_the_viewport() {
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(child.handle));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(child.handle)));
     assert!(!app.tabs[i]
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(root.handle));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(root.handle)));
     click(&mut app, child.end, true);
     assert!(!app.tabs[i]
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(child.handle));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(child.handle)));
     let _ = app.feed_command(crate::command::StepInput::Enter);
     assert!(app.tabs[i]
         .active_cmd
         .as_ref()
         .unwrap()
-        .is_selection_gathering());
+        .selection_gathering().map_or(false, |cap| cap.is_selection_gathering()));
     click(&mut app, child.end, false);
     let _ = app.feed_command(crate::command::StepInput::Enter);
     let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(3., 3., 0.)));
     assert!(app.tabs[i].active_cmd.is_none());
-    assert!(actions::actions(&app.tabs[i].scene.document, def)
+    assert!(actions::actions(&app.tabs[i].scene.session.document, def)
         .iter()
         .any(|(handle, action, _, _)| *handle != existing
             && action.dependencies == vec![child.handle]));
@@ -1494,11 +1497,11 @@ fn block_move_point_targets_can_be_picked_in_the_viewport() {
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(child.handle));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(child.handle)));
     let _ = app.feed_command(crate::command::StepInput::SelectionComplete(vec![]));
     let _ = app.feed_command(crate::command::StepInput::Enter);
     assert!(app.tabs[i].active_cmd.is_none());
-    let action = actions::actions(&app.tabs[i].scene.document, def)
+    let action = actions::actions(&app.tabs[i].scene.session.document, def)
         .into_iter()
         .find(|(handle, _, _, _)| *handle == existing)
         .unwrap();
@@ -1511,27 +1514,27 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
     for (method, pick_add) in (0..3).flat_map(|method| [true, false].map(|add| (method, add))) {
         let lasso = method == 1;
         let (mut app, insert, def, root, child, existing) = setup_point_transport(false, true);
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         let i = app.active_tab;
         let other = point::create(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             def,
             Vector3::new(3., 6., 0.),
             Vector3::new(3., 8., 0.),
         )
         .unwrap();
-        let other_name = actions::all_parameters(&app.tabs[i].scene.document, def)
+        let other_name = actions::all_parameters(&app.tabs[i].scene.session.document, def)
             .into_iter()
             .find(|p| p.handle == other)
             .unwrap()
             .name;
         begin(&mut app, insert);
-        app.pick_add = pick_add;
+        app.prefs.pick_add = pick_add;
         app.pick_drag_mode = if method == 2 { 1 } else { 2 };
-        app.pick_auto = if method == 2 { 1 } else { 5 };
+        app.prefs.pick_auto = if method == 2 { 1 } else { 5 };
         let i = app.active_tab;
         app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 900.);
-        app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+        app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
             DVec3::new(-2., -2., 0.),
             DVec3::new(5., 10., 0.),
             1600. / 900.,
@@ -1541,7 +1544,7 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
             let (vw, vh) = scene.selection.borrow().view.vp_size;
             let tile = scene.active_model_tile_bounds(vw, vh);
             let point = scene
-                .camera
+                .view_state.camera
                 .borrow()
                 .project(
                     world,
@@ -1561,7 +1564,7 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
             width: 1600.,
             height: 900.,
         };
-        let camera = app.tabs[i].scene.camera.borrow();
+        let camera = app.tabs[i].scene.view_state.camera.borrow();
         let context = crate::command::PointPickContext {
             view: camera.view_proj_rte(bounds),
             eye: camera.eye(),
@@ -1588,7 +1591,7 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
         assert_eq!(pick(true).len(), 1);
         assert!(pick(false).is_empty());
         drop(camera);
-        let before_count = actions::actions(&app.tabs[i].scene.document, def).len();
+        let before_count = actions::actions(&app.tabs[i].scene.session.document, def).len();
         let corners = [
             screen(&app, DVec3::new(-1., 4., 0.)),
             screen(&app, DVec3::new(1., 8., 0.)),
@@ -1602,7 +1605,7 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
             corners[0].y.max(corners[1].y),
         );
         let select = |app: &mut OpenCADStudio, shift: bool| {
-            app.shift_down = shift;
+            app.keys.shift_down = shift;
             if lasso {
                 let mut selection = app.tabs[i].scene.selection.borrow_mut();
                 selection.input.left_down = true;
@@ -1617,22 +1620,22 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
                     iced::Point::new(lo.x, hi.y),
                 ];
                 drop(selection);
-                let _ = app.update(Message::ViewportLeftRelease);
+                let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
             } else if method == 2 {
-                let _ = app.update(Message::ViewportLeftPressAt(lo));
+                let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(lo)));
                 // A slow earlier pass (a loaded CI runner) must not withhold
                 // this move: the drag starts on it.
-                app.move_pass_due = None;
-                let _ = app.update(Message::ViewportMove(hi));
+                app.pointer_pulses.move_pass_due = None;
+                let _ = app.update(Message::Viewport(ViewportMsg::Move(hi)));
                 assert!(app.tabs[i].scene.selection.borrow().input.left_dragging);
-                let _ = app.update(Message::ViewportLeftRelease);
+                let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
             } else {
                 for p in [lo, hi] {
-                    let _ = app.update(Message::ViewportLeftPressAt(p));
-                    let _ = app.update(Message::ViewportLeftRelease);
+                    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(p)));
+                    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
                 }
             }
-            app.shift_down = false;
+            app.keys.shift_down = false;
         };
         let _ = app.dispatch_command("BACTION MOVE");
         feed(&mut app, &root.name);
@@ -1648,11 +1651,11 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
         select(&mut app, false);
         let cmd = app.tabs[i].active_cmd.as_ref().unwrap();
         assert!(
-            cmd.selection_marker_selected(child.handle),
+            cmd.selection_markers().is_some_and(|c| c.selection_marker_selected(child.handle)),
             "method={method}, add={pick_add}"
         );
         assert!(
-            !cmd.selection_marker_selected(other),
+            !cmd.selection_markers().is_some_and(|c| c.selection_marker_selected(other)),
             "replaced Point method={method}"
         );
         assert!(
@@ -1664,14 +1667,14 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
             .active_cmd
             .as_ref()
             .unwrap()
-            .selection_marker_selected(child.handle));
+            .selection_markers().is_some_and(|c| c.selection_marker_selected(child.handle)));
         let _ = app.feed_command(crate::command::StepInput::Enter);
         assert!(
             app.tabs[i]
                 .active_cmd
                 .as_ref()
                 .unwrap()
-                .is_selection_gathering(),
+                .selection_gathering().map_or(false, |cap| cap.is_selection_gathering()),
             "removed region for lasso={lasso}"
         );
         select(&mut app, false);
@@ -1679,10 +1682,10 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
         let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(3., 3., 0.)));
         assert!(app.tabs[i].active_cmd.is_none(), "lasso={lasso}");
         assert_eq!(
-            actions::actions(&app.tabs[i].scene.document, def).len(),
+            actions::actions(&app.tabs[i].scene.session.document, def).len(),
             before_count + 1
         );
-        assert!(actions::actions(&app.tabs[i].scene.document, def)
+        assert!(actions::actions(&app.tabs[i].scene.session.document, def)
             .iter()
             .any(|(handle, action, _, _)| *handle != existing
                 && action.dependencies == vec![child.handle]));
@@ -1693,7 +1696,7 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
         feed(&mut app, "Remove");
         select(&mut app, false);
         let _ = app.feed_command(crate::command::StepInput::Enter);
-        let action = actions::actions(&app.tabs[i].scene.document, def)
+        let action = actions::actions(&app.tabs[i].scene.session.document, def)
             .into_iter()
             .find(|(handle, _, _, _)| *handle == existing)
             .unwrap();
@@ -1705,19 +1708,19 @@ fn block_move_point_targets_support_window_and_lasso_selection() {
 #[test]
 fn block_move_marker_click_respects_pickadd_replacement() {
     let (mut app, insert, def, root, child, _) = setup_point_transport(false, true);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     let i = app.active_tab;
     let other = point::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         def,
         Vector3::new(3., 6., 0.),
         Vector3::new(3., 8., 0.),
     )
     .unwrap();
     begin(&mut app, insert);
-    app.pick_add = false;
+    app.prefs.pick_add = false;
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 900.);
-    app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         DVec3::new(-2., -2., 0.),
         DVec3::new(6., 10., 0.),
         1600. / 900.,
@@ -1727,7 +1730,7 @@ fn block_move_marker_click_respects_pickadd_replacement() {
         let (vw, vh) = scene.selection.borrow().view.vp_size;
         let tile = scene.active_model_tile_bounds(vw, vh);
         let screen = scene
-            .camera
+            .view_state.camera
             .borrow()
             .project(
                 world,
@@ -1739,11 +1742,11 @@ fn block_move_marker_click_respects_pickadd_replacement() {
                 },
             )
             .unwrap();
-        let _ = app.update(Message::ViewportLeftPressAt(iced::Point::new(
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(iced::Point::new(
             screen.x + tile.x,
             screen.y + tile.y,
-        )));
-        let _ = app.update(Message::ViewportLeftRelease);
+        ))));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
     };
     let _ = app.dispatch_command("BACTION MOVE");
     feed(&mut app, &root.name);
@@ -1756,24 +1759,24 @@ fn block_move_marker_click_respects_pickadd_replacement() {
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(child.handle));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(child.handle)));
     click(&mut app, DVec3::new(3., 6., 0.));
     let command = app.tabs[i].active_cmd.as_ref().unwrap();
-    assert!(!command.selection_marker_selected(child.handle));
-    assert!(command.selection_marker_selected(other));
+    assert!(!command.selection_markers().is_some_and(|c| c.selection_marker_selected(child.handle)));
+    assert!(command.selection_markers().is_some_and(|c| c.selection_marker_selected(other)));
     click(&mut app, DVec3::new(0.5, 0., 0.));
     assert!(!app.tabs[i]
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(other));
-    assert!(app.tabs[i].scene.selected.contains(&geometry));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(other)));
+    assert!(app.tabs[i].scene.session.selection_set.selected.contains(&geometry));
     click(&mut app, DVec3::new(3., 6., 0.));
     assert!(app.tabs[i].scene.selected_entities().is_empty());
     let _ = app.feed_command(crate::command::StepInput::Enter);
     let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(3., 3., 0.)));
     assert!(app.tabs[i].active_cmd.is_none());
-    assert!(actions::actions(&app.tabs[i].scene.document, def)
+    assert!(actions::actions(&app.tabs[i].scene.session.document, def)
         .iter()
         .any(|(_, action, _, _)| action.dependencies == vec![other]));
 }
@@ -1787,7 +1790,7 @@ fn block_flip_action_targets_support_commands_and_reference_history() {
     let i = app.active_tab;
     let def = app.tabs[i].active_block_edit_session().unwrap().br_handle;
     let member = members(&app)[0];
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let linear = distance::create(
         doc,
         def,
@@ -1820,7 +1823,7 @@ fn block_flip_action_targets_support_commands_and_reference_history() {
     let child = parameters.iter().find(|p| p.handle == linear).unwrap();
     let name = format!("Parameter {}", serde_json::to_string(&child.name).unwrap());
     let _ = app.dispatch_command("BACTIONBARMODE 0");
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     for complete in [false, true] {
         let _ = app.dispatch_command("BACTION FLIP");
@@ -1830,7 +1833,7 @@ fn block_flip_action_targets_support_commands_and_reference_history() {
             .active_cmd
             .as_ref()
             .unwrap()
-            .selection_marker_selected(linear));
+            .selection_markers().is_some_and(|c| c.selection_marker_selected(linear)));
         if complete {
             let _ = app.feed_command(StepInput::SelectionComplete(vec![member]));
         }
@@ -1843,21 +1846,21 @@ fn block_flip_action_targets_support_commands_and_reference_history() {
                 .as_deref()
                 .unwrap()
                 .contains("linked parameters"));
-            assert_eq!(app.tabs[i].scene.document, before);
+            assert_eq!(app.tabs[i].scene.session.document, before);
             assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
-            let _ = app.update(Message::CommandEscape);
+            let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         }
     }
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
-    let action = actions::actions(&app.tabs[i].scene.document, def)
+    let action = actions::actions(&app.tabs[i].scene.session.document, def)
         .into_iter()
         .find(|(_, _, kind, _)| *kind == actions::Kind::Flip)
         .unwrap()
         .0;
     let _ = app.dispatch_command("BSAVE");
     let _ = app.dispatch_command("BCLOSE");
-    app.tabs[i].scene.document = actions::instance::evaluate_value(
-        &app.tabs[i].scene.document,
+    app.tabs[i].scene.session.document = actions::instance::evaluate_value(
+        &app.tabs[i].scene.session.document,
         insert,
         flip,
         actions::Value::Flip(true),
@@ -1865,7 +1868,7 @@ fn block_flip_action_targets_support_commands_and_reference_history() {
     .unwrap()
     .unwrap();
     let frame = |app: &OpenCADStudio| {
-        actions::instance::frame(&app.tabs[i].scene.document, insert, child).unwrap()
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, child).unwrap()
     };
     let reflected = frame(&app);
     assert_eq!(reflected.base, -DVec3::Y * 4.);
@@ -1877,25 +1880,25 @@ fn block_flip_action_targets_support_commands_and_reference_history() {
     let size = iced::Size::new(1600., 900.);
     let scene = &app.tabs[i].scene;
     scene.selection.borrow_mut().view.vp_size = (size.width, size.height);
-    scene.camera.borrow_mut().fit_to_bounds_f64(
+    scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         DVec3::new(-2., -2., 0.),
         DVec3::new(12., 7., 0.),
         size.width / size.height,
     );
     let marker = scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(child.end, iced::Rectangle::with_size(size))
         .unwrap();
-    let _ = app.update(Message::ViewportLeftPressAt(iced::Point::new(
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(iced::Point::new(
         marker.x, marker.y,
-    )));
-    let _ = app.update(Message::ViewportLeftRelease);
+    ))));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
     assert!(app.tabs[i]
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(linear));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(linear)));
     let _ = app.feed_command(StepInput::Enter);
     assert!(
         app.tabs[i].active_cmd.is_none(),
@@ -1916,23 +1919,23 @@ fn block_flip_action_targets_support_commands_and_reference_history() {
 
     app.tabs[i].selected_authoring = Some(action);
     app.pick_drag_mode = 1;
-    app.pick_auto = 1;
+    app.prefs.pick_auto = 1;
     let _ = app.dispatch_command("BACTIONSET");
     feed(&mut app, "Add");
-    let _ = app.update(Message::ViewportLeftPressAt(iced::Point::new(
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(iced::Point::new(
         marker.x + 20.,
         marker.y - 10.,
-    )));
-    let _ = app.update(Message::ViewportMove(iced::Point::new(
+    ))));
+    let _ = app.update(Message::Viewport(ViewportMsg::Move(iced::Point::new(
         marker.x - 20.,
         marker.y + 10.,
-    )));
-    let _ = app.update(Message::ViewportLeftRelease);
+    ))));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
     assert!(app.tabs[i]
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(linear));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(linear)));
     let _ = app.feed_command(StepInput::Enter);
     assert!(
         app.tabs[i].active_cmd.is_none(),
@@ -1957,11 +1960,11 @@ fn block_move_flip_targets_support_names_markers_and_history() {
 
 fn check_move_parameter_targets(flip: bool) {
     let (mut app, insert, def, root, _, action) = setup_point_transport(false, true);
-    let _ = app.update(Message::CommandEscape);
+    let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
     let i = app.active_tab;
     let delta = DVec3::new(3., 4., 0.);
-    app.tabs[i].scene.document = actions::instance::evaluate_value(
-        &app.tabs[i].scene.document,
+    app.tabs[i].scene.session.document = actions::instance::evaluate_value(
+        &app.tabs[i].scene.session.document,
         insert,
         root.handle,
         actions::Value::Point(root.end + delta),
@@ -1969,7 +1972,7 @@ fn check_move_parameter_targets(flip: bool) {
     .unwrap()
     .unwrap();
     begin(&mut app, insert);
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let base = Vector3::new(2., 10., 0.);
     let end = Vector3::new(12., 10., 0.);
     let label = Vector3::new(7., 12., 0.);
@@ -1992,7 +1995,7 @@ fn check_move_parameter_targets(flip: bool) {
         }
         _ => panic!(),
     }
-    let target = actions::all_parameters(&app.tabs[i].scene.document, def)
+    let target = actions::all_parameters(&app.tabs[i].scene.session.document, def)
         .into_iter()
         .find(|p| p.handle == handle)
         .unwrap();
@@ -2008,27 +2011,27 @@ fn check_move_parameter_targets(flip: bool) {
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(handle));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(handle)));
     let _ = app.feed_command(crate::command::StepInput::SelectionComplete(vec![]));
     let _ = app.feed_command(crate::command::StepInput::Enter);
     assert!(app.tabs[i].active_cmd.is_none());
-    let moved = actions::instance::frame(&app.tabs[i].scene.document, insert, &target).unwrap();
+    let moved = actions::instance::frame(&app.tabs[i].scene.session.document, insert, &target).unwrap();
     assert_eq!(moved.base, target.base + delta);
     assert_eq!(moved.end, target.end + delta);
     app.undo_steps(1);
     assert_eq!(
-        actions::instance::frame(&app.tabs[i].scene.document, insert, &target)
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, &target)
             .unwrap()
             .base,
         target.base
     );
     app.redo_steps(1);
     assert_eq!(
-        actions::instance::frame(&app.tabs[i].scene.document, insert, &target).unwrap(),
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, &target).unwrap(),
         moved
     );
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 900.);
-    app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         DVec3::new(-2., -2., 0.),
         DVec3::new(15., 15., 0.),
         1600. / 900.,
@@ -2039,7 +2042,7 @@ fn check_move_parameter_targets(flip: bool) {
         width: 1600.,
         height: 900.,
     };
-    let camera = app.tabs[i].scene.camera.borrow();
+    let camera = app.tabs[i].scene.view_state.camera.borrow();
     let context = crate::command::PointPickContext {
         view: camera.view_proj_rte(bounds),
         eye: camera.eye(),
@@ -2070,7 +2073,7 @@ fn check_move_parameter_targets(flip: bool) {
         let (w, h) = scene.selection.borrow().view.vp_size;
         let tile = scene.active_model_tile_bounds(w, h);
         let at = scene
-            .camera
+            .view_state.camera
             .borrow()
             .project(
                 target.end,
@@ -2082,11 +2085,11 @@ fn check_move_parameter_targets(flip: bool) {
                 },
             )
             .unwrap();
-        let _ = app.update(Message::ViewportLeftPressAt(iced::Point::new(
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(iced::Point::new(
             at.x + tile.x,
             at.y + tile.y,
-        )));
-        let _ = app.update(Message::ViewportLeftRelease);
+        ))));
+        let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
     };
     app.tabs[i].selected_authoring = Some(action);
     let _ = app.dispatch_command("BACTIONSET");
@@ -2096,16 +2099,16 @@ fn check_move_parameter_targets(flip: bool) {
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(handle));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(handle)));
     let _ = app.feed_command(crate::command::StepInput::Enter);
     assert_eq!(
-        actions::instance::frame(&app.tabs[i].scene.document, insert, &target).unwrap(),
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, &target).unwrap(),
         actions::instance::ParameterFrame {
             base: target.base,
             end: target.end
         }
     );
-    let count = actions::actions(&app.tabs[i].scene.document, def).len();
+    let count = actions::actions(&app.tabs[i].scene.session.document, def).len();
     let _ = app.dispatch_command("BACTION MOVE");
     if flip {
         feed(&mut app, &target.name);
@@ -2117,19 +2120,19 @@ fn check_move_parameter_targets(flip: bool) {
         .active_cmd
         .as_ref()
         .unwrap()
-        .selection_marker_selected(handle));
+        .selection_markers().is_some_and(|c| c.selection_marker_selected(handle)));
     let _ = app.feed_command(crate::command::StepInput::Enter);
     let _ = app.feed_command(crate::command::StepInput::Point(DVec3::new(1., 1., 0.)));
     assert!(app.tabs[i].active_cmd.is_none());
     assert_eq!(
-        actions::actions(&app.tabs[i].scene.document, def).len(),
+        actions::actions(&app.tabs[i].scene.session.document, def).len(),
         count + 1
     );
-    assert!(actions::actions(&app.tabs[i].scene.document, def)
+    assert!(actions::actions(&app.tabs[i].scene.session.document, def)
         .iter()
         .any(|(h, a, _, _)| *h != action && a.dependencies == vec![handle]));
     assert_eq!(
-        actions::instance::frame(&app.tabs[i].scene.document, insert, &target)
+        actions::instance::frame(&app.tabs[i].scene.session.document, insert, &target)
             .unwrap()
             .base,
         target.base + delta
@@ -2140,11 +2143,11 @@ fn check_move_parameter_targets(flip: bool) {
 fn block_move_linear_target_choices_reject_ambiguity_and_stale_names() {
     for creation in [false, true] {
         let (mut app, insert, def, root, child, action) = setup_point_transport(false, true);
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         begin(&mut app, insert);
         let i = app.active_tab;
         let linear = distance::create(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             def,
             distance::Kind::Linear,
             Vector3::new(2., 10., 0.),
@@ -2154,7 +2157,7 @@ fn block_move_linear_target_choices_reject_ambiguity_and_stale_names() {
         .unwrap();
         let rename = |app: &mut OpenCADStudio, name: &str| {
             let document::objects::ObjectType::DynamicBlock(object) =
-                app.tabs[i].scene.document.objects.get_mut(&linear).unwrap()
+                app.tabs[i].scene.session.document.objects.get_mut(&linear).unwrap()
             else {
                 panic!()
             };
@@ -2189,8 +2192,8 @@ fn block_move_linear_target_choices_reject_ambiguity_and_stale_names() {
             .active_cmd
             .as_ref()
             .unwrap()
-            .selection_marker_selected(linear));
-        let _ = app.update(Message::CommandEscape);
+            .selection_markers().is_some_and(|c| c.selection_marker_selected(linear)));
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         rename(&mut app, "Door width");
         start(&mut app);
         feed(&mut app, "Parameter Door width");
@@ -2198,12 +2201,12 @@ fn block_move_linear_target_choices_reject_ambiguity_and_stale_names() {
             .active_cmd
             .as_ref()
             .unwrap()
-            .selection_marker_selected(linear));
+            .selection_markers().is_some_and(|c| c.selection_marker_selected(linear)));
         if creation {
             let _ = app.feed_command(crate::command::StepInput::Enter);
         }
         rename(&mut app, "Changed width");
-        let before = app.tabs[i].scene.document.clone();
+        let before = app.tabs[i].scene.session.document.clone();
         let depth = app.tabs[i].history.undo_stack.len();
         if creation {
             let _ = app.feed_command(crate::command::StepInput::Point(DVec3::ZERO));
@@ -2219,7 +2222,7 @@ fn block_move_linear_target_choices_reject_ambiguity_and_stale_names() {
             app.command_line.last_error.as_deref(),
             Some(expected.as_str())
         );
-        assert_eq!(app.tabs[i].scene.document, before);
+        assert_eq!(app.tabs[i].scene.session.document, before);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
     }
 }

@@ -6,6 +6,9 @@ use crate::scene::{
     block_actions as actions, block_distance_parameter as distance,
     block_properties_table as tables,
 };
+use crate::ui::properties::PropMsg;
+use crate::ui::messages::TableMsg;
+use crate::ui::messages::TabMsg;
 
 fn table_fixture(testing: bool) -> (OpenCADStudio, usize, Handle, Handle, Handle, Handle) {
     table_fixture_with_limits(testing, false)
@@ -19,7 +22,7 @@ fn table_fixture_with_limits(
     let source = app.active_tab;
     let other = app.tabs[source]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new("EDIT_ME", Vector3::UNIT_Y)))
         .unwrap();
     begin(&mut app, reference);
@@ -30,7 +33,7 @@ fn table_fixture_with_limits(
     let target = members(&app)[0];
     for end in [Vector3::new(10., 0., 0.), Vector3::new(0., 20., 0.)] {
         let parameter = distance::create(
-            &mut app.tabs[source].scene.document,
+            &mut app.tabs[source].scene.session.document,
             def,
             distance::Kind::Linear,
             Vector3::ZERO,
@@ -39,7 +42,7 @@ fn table_fixture_with_limits(
         )
         .unwrap();
         actions::create(
-            &mut app.tabs[source].scene.document,
+            &mut app.tabs[source].scene.session.document,
             def,
             actions::Kind::Move,
             parameter,
@@ -48,10 +51,10 @@ fn table_fixture_with_limits(
         )
         .unwrap();
     }
-    let columns = tables::columns(&app.tabs[source].scene.document, def);
+    let columns = tables::columns(&app.tabs[source].scene.session.document, def);
     assert_eq!(columns.len(), 2);
     let handle = tables::apply(
-        &mut app.tabs[source].scene.document,
+        &mut app.tabs[source].scene.session.document,
         def,
         &columns,
         &[vec![10., 20.], vec![15., 30.], vec![15., 30.]],
@@ -61,7 +64,7 @@ fn table_fixture_with_limits(
     // Properties remains usable when the table's display grip is disabled.
     let document::objects::ObjectType::DynamicBlock(object) = app.tabs[source]
         .scene
-        .document
+        .session.document
         .objects
         .get_mut(&handle)
         .unwrap()
@@ -75,7 +78,7 @@ fn table_fixture_with_limits(
     if limits {
         let document::objects::ObjectType::DynamicBlock(object) = app.tabs[source]
             .scene
-            .document
+            .session.document
             .objects
             .get_mut(&columns[0].handle)
             .unwrap()
@@ -131,20 +134,20 @@ fn block_table_properties_rows_are_independent_undoable_and_persistent() {
     for testing in [false, true] {
         let (mut app, source, def, insert, other, _) = table_fixture(testing);
         let i = app.active_tab;
-        let source_before = app.tabs[source].scene.document.clone();
+        let source_before = app.tabs[source].scene.session.document.clone();
         let (key, selected, labels) = row(&app);
         assert_eq!(selected, 0);
         assert!(labels[1].starts_with("2:"));
         assert!(labels[2].starts_with("3:"));
-        let before = app.tabs[i].scene.document.clone();
+        let before = app.tabs[i].scene.session.document.clone();
         let depth = app.tabs[i].history.undo_stack.len();
-        let _ = app.update(Message::PropBlockChoice { key, index: 0 });
-        assert_eq!(app.tabs[i].scene.document, before);
+        let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 0 }));
+        assert_eq!(app.tabs[i].scene.session.document, before);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
-        let _ = app.update(Message::PropBlockChoice { key, index: 1 });
+        let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
         assert_eq!(row(&app).1, 1);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
-        let changed = app.tabs[i].scene.document.clone();
+        let changed = app.tabs[i].scene.session.document.clone();
         let EntityType::Insert(reference) = changed.get_entity(insert).unwrap() else {
             panic!()
         };
@@ -161,7 +164,7 @@ fn block_table_properties_rows_are_independent_undoable_and_persistent() {
         assert_eq!(line.start, Vector3::new(5., 10., 0.));
         assert_eq!(line.end, Vector3::new(6., 10., 0.));
         if testing {
-            assert_eq!(app.tabs[source].scene.document, source_before);
+            assert_eq!(app.tabs[source].scene.session.document, source_before);
         } else {
             assert_eq!(changed.get_entity(other), before.get_entity(other));
             assert_eq!(
@@ -175,10 +178,10 @@ fn block_table_properties_rows_are_independent_undoable_and_persistent() {
                     .collect::<Vec<_>>()
             );
         }
-        let _ = app.update(Message::PropBlockChoice { key, index: 1 });
+        let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
         // Equal values in a distinct authored row retain their row identity.
-        let _ = app.update(Message::PropBlockChoice { key, index: 2 });
+        let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 2 }));
         assert_eq!(row(&app).1, 2);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 2);
         app.undo_steps(1);
@@ -186,7 +189,7 @@ fn block_table_properties_rows_are_independent_undoable_and_persistent() {
         app.redo_steps(1);
         assert_eq!(row(&app).1, 2);
         for ext in ["dwg", "dxf"] {
-            let doc = &app.tabs[i].scene.document;
+            let doc = &app.tabs[i].scene.session.document;
             let bytes = crate::io::save_to_bytes(doc, ext, doc.version).unwrap();
             let saved = crate::io::load_bytes(&format!("table-properties.{ext}"), bytes).unwrap();
             let property = crate::scene::block_parameter_properties::properties(
@@ -212,7 +215,7 @@ fn block_table_properties_reject_stale_hidden_locked_and_invalid_choices() {
     let (mut app, _, def, insert, other, handle) = table_fixture(false);
     let i = app.active_tab;
     let (key, _, _) = row(&app);
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
     for (key, index) in [
         (key, 99),
@@ -231,45 +234,45 @@ fn block_table_properties_reject_stale_hidden_locked_and_invalid_choices() {
             1,
         ),
     ] {
-        let _ = app.update(Message::PropBlockChoice { key, index });
-        assert_eq!(app.tabs[i].scene.document, before);
+        let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index }));
+        assert_eq!(app.tabs[i].scene.session.document, before);
         assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
     }
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .layers
         .get_mut("0")
         .unwrap()
         .lock();
-    let locked = app.tabs[i].scene.document.clone();
-    let _ = app.update(Message::PropBlockChoice { key, index: 1 });
-    assert_eq!(app.tabs[i].scene.document, locked);
+    let locked = app.tabs[i].scene.session.document.clone();
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
+    assert_eq!(app.tabs[i].scene.session.document, locked);
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .layers
         .get_mut("0")
         .unwrap()
         .unlock();
-    let view = tables::table(&app.tabs[i].scene.document, def)
+    let view = tables::table(&app.tabs[i].scene.session.document, def)
         .unwrap()
         .unwrap();
     tables::apply(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         def,
         &view.columns,
         &[vec![10., 20.], vec![40., 50.]],
         false,
     )
     .unwrap();
-    let edited = app.tabs[i].scene.document.clone();
-    let _ = app.update(Message::PropBlockChoice { key, index: 1 });
-    assert_eq!(app.tabs[i].scene.document, edited);
+    let edited = app.tabs[i].scene.session.document.clone();
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
+    assert_eq!(app.tabs[i].scene.session.document, edited);
     app.refresh_properties();
     let key = row(&app).0;
     let document::objects::ObjectType::DynamicBlock(object) =
-        app.tabs[i].scene.document.objects.get_mut(&handle).unwrap()
+        app.tabs[i].scene.session.document.objects.get_mut(&handle).unwrap()
     else {
         panic!()
     };
@@ -277,9 +280,9 @@ fn block_table_properties_reject_stale_hidden_locked_and_invalid_choices() {
         panic!()
     };
     table.parameter.parameter.show_properties = false;
-    let hidden = app.tabs[i].scene.document.clone();
-    let _ = app.update(Message::PropBlockChoice { key, index: 1 });
-    assert_eq!(app.tabs[i].scene.document, hidden);
+    let hidden = app.tabs[i].scene.session.document.clone();
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
+    assert_eq!(app.tabs[i].scene.session.document, hidden);
     app.refresh_properties();
     assert!(!app.tabs[i]
         .properties
@@ -296,7 +299,7 @@ fn block_table_properties_show_custom_after_an_independent_parameter_edit() {
     let (mut app, _, _, _, _, _) = table_fixture(false);
     let i = app.active_tab;
     let key = row(&app).0;
-    let _ = app.update(Message::PropBlockChoice { key, index: 2 });
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 2 }));
     assert_eq!(row(&app).1, 2);
     let field = app.tabs[i]
         .properties
@@ -311,14 +314,14 @@ fn block_table_properties_show_custom_after_an_independent_parameter_edit() {
             }
         })
         .unwrap();
-    let _ = app.update(Message::PropBlockInput {
+    let _ = app.update(Message::Prop(PropMsg::BlockInput {
         key: field,
         value: "12".into(),
-    });
-    let _ = app.update(Message::PropBlockCommit(field));
+    }));
+    let _ = app.update(Message::Prop(PropMsg::BlockCommit(field)));
     assert_eq!(row(&app).1, usize::MAX);
     let key = row(&app).0;
-    let _ = app.update(Message::PropBlockChoice { key, index: 1 });
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
     assert_eq!(row(&app).1, 1);
 }
 
@@ -370,11 +373,11 @@ fn blocks_reports_an_unmatched_table_row_as_present_and_unmatched() {
             _ => None,
         })
         .unwrap();
-    let _ = app.update(Message::PropBlockInput {
+    let _ = app.update(Message::Prop(PropMsg::BlockInput {
         key: field,
         value: "12".into(),
-    });
-    let _ = app.update(Message::PropBlockCommit(field));
+    }));
+    let _ = app.update(Message::Prop(PropMsg::BlockCommit(field)));
     assert_eq!(row(&app).1, usize::MAX);
     let (unmatched, _) = app.control_request(serde_json::json!({
         "op": "blocks",
@@ -395,7 +398,7 @@ fn block_table_properties_wrap_angles_and_display_degrees_without_actions() {
     let (mut app, _, def, insert, _, _) = table_fixture(false);
     let i = app.active_tab;
     let parameter = distance::create(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         def,
         distance::Kind::Polar,
         Vector3::ZERO,
@@ -403,14 +406,14 @@ fn block_table_properties_wrap_angles_and_display_degrees_without_actions() {
         Vector3::new(0., 10., 0.),
     )
     .unwrap();
-    let columns: Vec<_> = tables::columns(&app.tabs[i].scene.document, def)
+    let columns: Vec<_> = tables::columns(&app.tabs[i].scene.session.document, def)
         .into_iter()
         .filter(|column| column.handle == parameter && column.connection_name == "UpdatedAngle")
         .collect();
     assert_eq!(columns.len(), 1);
     let tau = std::f64::consts::TAU;
     tables::apply(
-        &mut app.tabs[i].scene.document,
+        &mut app.tabs[i].scene.session.document,
         def,
         &columns,
         &[vec![tau], vec![tau + std::f64::consts::FRAC_PI_2]],
@@ -428,13 +431,13 @@ fn block_table_properties_wrap_angles_and_display_degrees_without_actions() {
         .parse()
         .unwrap();
     assert!((displayed - 450.).abs() < 1e-9);
-    let _ = app.update(Message::PropBlockChoice { key, index: 1 });
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
     assert_eq!(row(&app).1, 1);
-    let p = actions::all_parameters(&app.tabs[i].scene.document, def)
+    let p = actions::all_parameters(&app.tabs[i].scene.session.document, def)
         .into_iter()
         .find(|p| p.handle == parameter)
         .unwrap();
-    let frame = actions::instance::frame(&app.tabs[i].scene.document, insert, &p).unwrap();
+    let frame = actions::instance::frame(&app.tabs[i].scene.session.document, insert, &p).unwrap();
     let delta = frame.end - frame.base;
     assert!(delta.x.abs() < 1e-8 && (delta.y - 10.).abs() < 1e-8);
 }
@@ -444,20 +447,20 @@ fn block_table_properties_reject_shared_scratch_references_and_edit_nested_rows(
     let (mut app, _, _, insert, _, _) = table_fixture(true);
     let i = app.active_tab;
     let key = row(&app).0;
-    let EntityType::Insert(reference) = app.tabs[i].scene.document.get_entity(insert).unwrap()
+    let EntityType::Insert(reference) = app.tabs[i].scene.session.document.get_entity(insert).unwrap()
     else {
         panic!()
     };
     let name = reference.block_name.clone();
     app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new(name, Vector3::UNIT_Y)))
         .unwrap();
-    let before = app.tabs[i].scene.document.clone();
+    let before = app.tabs[i].scene.session.document.clone();
     let depth = app.tabs[i].history.undo_stack.len();
-    let _ = app.update(Message::PropBlockChoice { key, index: 1 });
-    assert_eq!(app.tabs[i].scene.document, before);
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
+    assert_eq!(app.tabs[i].scene.session.document, before);
     assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
 
     let (mut app, _, _, other, _, _) = table_fixture(false);
@@ -469,18 +472,18 @@ fn block_table_properties_reject_shared_scratch_references_and_edit_nested_rows(
     );
     let outer = app.tabs[i]
         .scene
-        .document
+        .session.document
         .add_entity(EntityType::Insert(Insert::new("OUTER", Vector3::ZERO)))
         .unwrap();
     let nested = app.tabs[i]
         .scene
-        .document
+        .session.document
         .block_records
         .get("OUTER")
         .unwrap()
         .entity_handles[0];
     begin(&mut app, outer);
-    app.tabs[i].scene.deselect_all();
+    app.tabs[i].scene.session.deselect_all();
     app.tabs[i].scene.select_entity(nested, true);
     app.tabs[i].selected_handle = Some(nested);
     app.refresh_properties();
@@ -488,11 +491,11 @@ fn block_table_properties_reject_shared_scratch_references_and_edit_nested_rows(
     assert_eq!(key.insert, nested);
     assert!(key.editor_session.is_some());
     assert_eq!(selected, 0);
-    let _ = app.update(Message::PropBlockChoice { key, index: 2 });
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 2 }));
     assert_eq!(row(&app).1, 2);
     assert_eq!(
         crate::scene::block_parameter_properties::current_table_row(
-            &app.tabs[i].scene.document,
+            &app.tabs[i].scene.session.document,
             None,
             other,
         ),
@@ -507,12 +510,12 @@ fn block_table_properties_reject_rows_that_conflict_with_parameter_value_sets() 
     for testing in [false, true] {
         let (mut app, _, _, _, _, _) = table_fixture_with_limits(testing, true);
         let i = app.active_tab;
-        let before = app.tabs[i].scene.document.clone();
+        let before = app.tabs[i].scene.session.document.clone();
         let depth = app.tabs[i].history.undo_stack.len();
         let key = row(&app).0;
-        let _ = app.update(Message::PropBlockChoice { key, index: 1 });
+        let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
         assert!(
-            app.tabs[i].scene.document == before,
+            app.tabs[i].scene.session.document == before,
             "testing={testing}: {:?}",
             app.command_line.last_error
         );
@@ -533,7 +536,7 @@ fn block_table_properties_preserve_both_polar_components_in_either_column_order(
                 .br_handle;
             let member = members(&app)[0];
             let parameter = distance::create(
-                &mut app.tabs[source].scene.document,
+                &mut app.tabs[source].scene.session.document,
                 def,
                 distance::Kind::Polar,
                 Vector3::ZERO,
@@ -542,7 +545,7 @@ fn block_table_properties_preserve_both_polar_components_in_either_column_order(
             )
             .unwrap();
             actions::create(
-                &mut app.tabs[source].scene.document,
+                &mut app.tabs[source].scene.session.document,
                 def,
                 actions::Kind::Move,
                 parameter,
@@ -550,7 +553,7 @@ fn block_table_properties_preserve_both_polar_components_in_either_column_order(
                 glam::DVec3::ZERO,
             )
             .unwrap();
-            let mut columns = tables::columns(&app.tabs[source].scene.document, def);
+            let mut columns = tables::columns(&app.tabs[source].scene.session.document, def);
             assert_eq!(columns.len(), 2);
             if reversed {
                 columns.reverse();
@@ -568,7 +571,7 @@ fn block_table_properties_preserve_both_polar_components_in_either_column_order(
                     .collect::<Vec<_>>()
             };
             tables::apply(
-                &mut app.tabs[source].scene.document,
+                &mut app.tabs[source].scene.session.document,
                 def,
                 &columns,
                 &[
@@ -593,21 +596,21 @@ fn block_table_properties_preserve_both_polar_components_in_either_column_order(
             app.tabs[i].selected_handle = Some(insert);
             app.refresh_properties();
             let key = row(&app).0;
-            let _ = app.update(Message::PropBlockChoice { key, index: 1 });
+            let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
             assert_eq!(
                 row(&app).1,
                 1,
                 "testing={testing} reversed={reversed}: {:?}",
                 app.command_line.last_error
             );
-            let p = actions::all_parameters(&app.tabs[i].scene.document, def)
+            let p = actions::all_parameters(&app.tabs[i].scene.session.document, def)
                 .into_iter()
                 .find(|p| p.handle == parameter)
                 .unwrap();
             let frame = if testing {
-                actions::instance::test_frame(&app.tabs[i].scene.document, insert, &p)
+                actions::instance::test_frame(&app.tabs[i].scene.session.document, insert, &p)
             } else {
-                actions::instance::frame(&app.tabs[i].scene.document, insert, &p)
+                actions::instance::frame(&app.tabs[i].scene.session.document, insert, &p)
             }
             .unwrap();
             assert!(frame.end.distance(glam::DVec3::new(0., 15., 0.)) < 1e-8);
@@ -619,12 +622,12 @@ fn block_table_properties_preserve_both_polar_components_in_either_column_order(
 fn the_value_list_closes_with_the_reference_it_belongs_to() {
     let (mut app, _, def, _, _, table) = table_fixture(false);
     let i = app.active_tab;
-    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.document, def, table, Some(1))
+    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.session.document, def, table, Some(1))
         .unwrap();
     app.refresh_properties();
     app.open_table_popup();
     assert!(
-        app.table_popup.is_some(),
+        app.table_edit_ui.table_popup.is_some(),
         "the list opens for the lone selected reference"
     );
     let _ = app.automation_op(r#"{"op":"select","clear":true}"#);
@@ -634,7 +637,7 @@ fn the_value_list_closes_with_the_reference_it_belongs_to() {
         "the grip is gone with the selection"
     );
     assert!(
-        app.table_popup.is_none(),
+        app.table_edit_ui.table_popup.is_none(),
         "the list has nothing to hang from once that reference is not selected"
     );
 }
@@ -647,7 +650,7 @@ fn the_value_list_closes_with_the_reference_it_belongs_to() {
 fn a_value_list_is_not_painted_when_its_grip_is_gone() {
     let (mut app, _, def, _, _, table) = table_fixture(false);
     let i = app.active_tab;
-    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.document, def, table, Some(1))
+    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.session.document, def, table, Some(1))
         .unwrap();
     app.refresh_properties();
     app.open_table_popup();
@@ -661,7 +664,7 @@ fn a_value_list_is_not_painted_when_its_grip_is_gone() {
         app.table_popup_anchor(i, bounds).is_some(),
         "the open list hangs from the grip while the grip is drawn"
     );
-    let doc = &mut app.tabs[i].scene.document;
+    let doc = &mut app.tabs[i].scene.session.document;
     let Some(document::objects::ObjectType::DynamicBlock(native)) = doc.objects.get_mut(&table)
     else {
         panic!("the fixture's table is a dynamic block object");
@@ -676,7 +679,7 @@ fn a_value_list_is_not_painted_when_its_grip_is_gone() {
         "the grip is gone with its binding"
     );
     assert!(
-        app.table_popup.is_some(),
+        app.table_edit_ui.table_popup.is_some(),
         "and the rows the list shows are not deleted while the drawing stops showing the grip"
     );
     assert!(
@@ -693,7 +696,7 @@ fn a_value_list_is_not_painted_when_its_grip_is_gone() {
 fn a_value_list_is_not_painted_while_its_reference_is_being_edited() {
     let (mut app, _, def, insert, _, table) = table_fixture(false);
     let i = app.active_tab;
-    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.document, def, table, Some(1))
+    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.session.document, def, table, Some(1))
         .unwrap();
     app.refresh_properties();
     app.open_table_popup();
@@ -715,7 +718,7 @@ fn a_value_list_is_not_painted_while_its_reference_is_being_edited() {
         "the editing context takes the grip down"
     );
     assert!(
-        app.table_popup.is_none(),
+        app.table_edit_ui.table_popup.is_none(),
         "and the entry closes the list rather than leaving it open behind the editor"
     );
 }
@@ -724,12 +727,12 @@ fn a_value_list_is_not_painted_while_its_reference_is_being_edited() {
 fn the_value_list_follows_its_grip_when_the_view_moves() {
     let (mut app, _, def, _, _, table) = table_fixture(false);
     let i = app.active_tab;
-    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.document, def, table, Some(1))
+    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.session.document, def, table, Some(1))
         .unwrap();
     app.refresh_properties();
     app.open_table_popup();
     assert!(
-        app.table_popup.is_some(),
+        app.table_edit_ui.table_popup.is_some(),
         "the list opens for the lone selected reference"
     );
     let bounds = iced::Rectangle {
@@ -744,7 +747,7 @@ fn the_value_list_follows_its_grip_when_the_view_moves() {
     let world = app.tabs[i].table_grip.as_ref().unwrap().world;
     let projected = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(world, bounds)
         .expect("the same grip point projects");
@@ -753,13 +756,13 @@ fn the_value_list_follows_its_grip_when_the_view_moves() {
         iced::Point::new(bounds.x + projected.x, bounds.y + projected.y),
         "the list hangs from its grip, not from the screen point it was opened at"
     );
-    app.tabs[i].scene.camera.borrow_mut().target += glam::DVec3::new(40., 25., 0.);
+    app.tabs[i].scene.view_state.camera.borrow_mut().target += glam::DVec3::new(40., 25., 0.);
     let after = app
         .table_popup_anchor(i, bounds)
         .expect("the same grip still projects after the view changes");
     let repanned = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(world, bounds)
         .expect("the same grip point projects");
@@ -781,12 +784,12 @@ fn the_value_list_follows_its_grip_when_the_view_moves() {
 fn the_value_list_hangs_from_the_grip_a_floating_viewport_draws() {
     let (mut app, _, def, _, _, table) = table_fixture(false);
     let i = app.active_tab;
-    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.document, def, table, Some(1))
+    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.session.document, def, table, Some(1))
         .unwrap();
     app.refresh_properties();
     app.open_table_popup();
     assert!(
-        app.table_popup.is_some(),
+        app.table_edit_ui.table_popup.is_some(),
         "the list opens for the lone selected reference"
     );
 
@@ -797,7 +800,7 @@ fn the_value_list_hangs_from_the_grip_a_floating_viewport_draws() {
         .world;
 
     let scene = &mut app.tabs[i].scene;
-    scene.document.add_layout("Sheet").unwrap();
+    scene.session.document.add_layout("Sheet").unwrap();
     scene.set_current_layout("Sheet".into());
     let mut viewport = document::entities::Viewport::new();
     viewport.id = 2;
@@ -809,7 +812,7 @@ fn the_value_list_hangs_from_the_grip_a_floating_viewport_draws() {
     viewport.view_direction = Vector3::UNIT_Z;
     viewport.turn_on();
     let viewport = scene.add_entity(EntityType::Viewport(Box::new(viewport)));
-    scene.active_viewport = Some(viewport);
+    scene.session.active_viewport = Some(viewport);
 
     let canvas = iced::Rectangle {
         x: 0.,
@@ -831,7 +834,7 @@ fn the_value_list_hangs_from_the_grip_a_floating_viewport_draws() {
     );
     let sheet = app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(world, canvas)
         .expect("the grip projects through the sheet camera too");
@@ -854,17 +857,17 @@ fn the_value_list_closes_when_its_drawing_tab_is_left() {
     app.tabs
         .push(crate::app::tab_document::DocumentTab::new_drawing(1));
     let other = app.tabs.len() - 1;
-    crate::scene::block_grips::config::set(&mut app.tabs[home].scene.document, def, table, Some(1))
+    crate::scene::block_grips::config::set(&mut app.tabs[home].scene.session.document, def, table, Some(1))
         .unwrap();
     app.refresh_properties();
     app.open_table_popup();
     assert!(
-        app.table_popup.is_some(),
+        app.table_edit_ui.table_popup.is_some(),
         "the list opens on the drawing that owns the reference"
     );
-    let _ = app.update(Message::TabSwitch(other));
+    let _ = app.update(Message::Tab(TabMsg::Switch(other)));
     assert!(
-        app.table_popup.is_none(),
+        app.table_edit_ui.table_popup.is_none(),
         "the list names an insert of one drawing, so leaving that drawing drops it"
     );
 }
@@ -875,17 +878,17 @@ fn the_value_list_closes_when_its_drawing_tab_is_closed() {
     let home = app.active_tab;
     app.tabs
         .push(crate::app::tab_document::DocumentTab::new_drawing(1));
-    crate::scene::block_grips::config::set(&mut app.tabs[home].scene.document, def, table, Some(1))
+    crate::scene::block_grips::config::set(&mut app.tabs[home].scene.session.document, def, table, Some(1))
         .unwrap();
     app.refresh_properties();
     app.open_table_popup();
     assert!(
-        app.table_popup.is_some(),
+        app.table_edit_ui.table_popup.is_some(),
         "the list opens on the drawing that owns the reference"
     );
     let _ = app.on_tab_close(home);
     assert!(
-        app.table_popup.is_none(),
+        app.table_edit_ui.table_popup.is_none(),
         "the list names an insert of that drawing, so closing it takes the list with it"
     );
 }
@@ -894,18 +897,18 @@ fn the_value_list_closes_when_its_drawing_tab_is_closed() {
 fn an_open_value_list_marks_the_row_selected_after_it_opened() {
     let (mut app, _, def, _, _, table) = table_fixture(false);
     let i = app.active_tab;
-    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.document, def, table, Some(1))
+    crate::scene::block_grips::config::set(&mut app.tabs[i].scene.session.document, def, table, Some(1))
         .unwrap();
     app.refresh_properties();
     app.open_table_popup();
     assert!(
-        app.table_popup.is_some(),
+        app.table_edit_ui.table_popup.is_some(),
         "the list opens on the lone selected reference"
     );
     let key = row(&app).0;
-    let _ = app.update(Message::PropBlockChoice { key, index: 2 });
+    let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 2 }));
     assert!(
-        app.table_popup.is_some(),
+        app.table_edit_ui.table_popup.is_some(),
         "choosing a row on the panel does not close the list belonging to that reference"
     );
     let (_, selected, options) = row(&app);
@@ -915,22 +918,22 @@ fn an_open_value_list_marks_the_row_selected_after_it_opened() {
         "the grip knows the row chosen after the list opened"
     );
     assert_eq!(
-        app.table_popup.as_ref().unwrap().current,
+        app.table_edit_ui.table_popup.as_ref().unwrap().current,
         Some(2),
         "and the open list marks that row, not the one chosen when it opened"
     );
     assert_eq!(
-        app.table_popup.as_ref().unwrap().rows.len(),
+        app.table_edit_ui.table_popup.as_ref().unwrap().rows.len(),
         options.len(),
         "the reprint still shows every row of the table"
     );
     assert_eq!(
-        app.table_popup.as_ref().unwrap().current,
+        app.table_edit_ui.table_popup.as_ref().unwrap().current,
         Some(selected),
         "and it marks the row the panel has selected"
     );
     assert!(
-        !app.table_popup.as_ref().unwrap().header.is_empty(),
+        !app.table_edit_ui.table_popup.as_ref().unwrap().header.is_empty(),
         "the reprinted list keeps its heading"
     );
 }
@@ -941,7 +944,7 @@ fn block_table_properties_and_grip_popup_refresh_the_same_indexed_row() {
         let (mut app, _, def, _, _, table) = table_fixture(testing);
         let i = app.active_tab;
         crate::scene::block_grips::config::set(
-            &mut app.tabs[i].scene.document,
+            &mut app.tabs[i].scene.session.document,
             def,
             table,
             Some(1),
@@ -949,12 +952,12 @@ fn block_table_properties_and_grip_popup_refresh_the_same_indexed_row() {
         .unwrap();
         app.refresh_properties();
         let key = row(&app).0;
-        let _ = app.update(Message::PropBlockChoice { key, index: 2 });
+        let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 2 }));
         assert_eq!(row(&app).1, 2);
         assert_eq!(app.tabs[i].table_grip.as_ref().unwrap().current, Some(2));
         app.open_table_popup();
-        assert_eq!(app.table_popup.as_ref().unwrap().current, Some(2));
-        let _ = app.update(Message::TableRowPick(1));
+        assert_eq!(app.table_edit_ui.table_popup.as_ref().unwrap().current, Some(2));
+        let _ = app.update(Message::Table(TableMsg::RowPick(1)));
         assert_eq!(row(&app).1, 1);
         assert_eq!(app.tabs[i].table_grip.as_ref().unwrap().current, Some(1));
     }
@@ -969,7 +972,7 @@ fn block_table_row_history_preserves_transported_linear_frames() {
             let source = app.active_tab;
             let other = app.tabs[source]
                 .scene
-                .document
+                .session.document
                 .add_entity(EntityType::Insert(Insert::new("EDIT_ME", Vector3::UNIT_Y)))
                 .unwrap();
             begin(&mut app, reference);
@@ -978,7 +981,7 @@ fn block_table_row_history_preserves_transported_linear_frames() {
                 .unwrap()
                 .br_handle;
             let line = members(&app)[0];
-            let doc = &mut app.tabs[source].scene.document;
+            let doc = &mut app.tabs[source].scene.session.document;
             let parent = distance::create(
                 doc,
                 def,
@@ -1030,9 +1033,9 @@ fn block_table_row_history_preserves_transported_linear_frames() {
                 .block_test
                 .as_ref()
                 .map_or(reference, |test| test.insert);
-            let source_before = app.tabs[source].scene.document.clone();
+            let source_before = app.tabs[source].scene.session.document.clone();
             let input = actions::Value::Point(target.end + DVec3::X * 2.);
-            let doc = &app.tabs[i].scene.document;
+            let doc = &app.tabs[i].scene.session.document;
             let changed = if testing {
                 actions::instance::evaluate_test_value(
                     doc,
@@ -1047,7 +1050,7 @@ fn block_table_row_history_preserves_transported_linear_frames() {
             }
             .unwrap()
             .unwrap();
-            app.tabs[i].scene.document = changed;
+            app.tabs[i].scene.session.document = changed;
             app.tabs[i].scene.bump_geometry();
             app.tabs[i].scene.select_entity(insert, true);
             app.tabs[i].selected_handle = Some(insert);
@@ -1056,7 +1059,7 @@ fn block_table_row_history_preserves_transported_linear_frames() {
             assert_eq!(selected, 0);
             let depth = app.tabs[i].history.undo_stack.len();
             let check = |app: &OpenCADStudio, selected: usize, offset: f64| {
-                let doc = &app.tabs[i].scene.document;
+                let doc = &app.tabs[i].scene.session.document;
                 assert_eq!(row(app).1, selected);
                 let frame = actions::instance::frame(doc, insert, &target).unwrap();
                 assert_eq!(frame.base, target.base + DVec3::X * offset);
@@ -1079,7 +1082,7 @@ fn block_table_row_history_preserves_transported_linear_frames() {
                     Vector3::new(2. + if chained { offset } else { 0. }, 0., 0.)
                 );
                 if testing {
-                    assert_eq!(app.tabs[source].scene.document, source_before);
+                    assert_eq!(app.tabs[source].scene.session.document, source_before);
                 } else {
                     let other_frame = actions::instance::frame(doc, other, &target).unwrap();
                     assert_eq!(other_frame.base, target.base);
@@ -1087,7 +1090,7 @@ fn block_table_row_history_preserves_transported_linear_frames() {
                 }
             };
             check(&app, 0, 0.);
-            let _ = app.update(Message::PropBlockChoice { key, index: 1 });
+            let _ = app.update(Message::Prop(PropMsg::BlockChoice { key, index: 1 }));
             assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
             check(&app, 1, 10.);
             app.undo_steps(1);
@@ -1109,7 +1112,7 @@ fn drawing1_dxf_and_berb_dwg_stretch_grips_evaluate_without_error() {
             .unwrap();
         let mut app = OpenCADStudio::new_for_test();
         let i = app.active_tab;
-        app.tabs[i].scene.document = doc.clone();
+        app.tabs[i].scene.session.document = doc.clone();
 
         for e in doc.entities() {
             if let EntityType::Insert(ins) = e {
@@ -1149,7 +1152,7 @@ fn drawing1_dxf_and_berb_dwg_stretch_grips_evaluate_without_error() {
             .unwrap();
         let mut app = OpenCADStudio::new_for_test();
         let i = app.active_tab;
-        app.tabs[i].scene.document = doc.clone();
+        app.tabs[i].scene.session.document = doc.clone();
 
         for e in doc.entities() {
             if let EntityType::Insert(ins) = e {

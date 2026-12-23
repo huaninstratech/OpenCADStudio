@@ -11,6 +11,10 @@ use crate::app::{ExtractionPrompt, Message, ModalKind, OpenCADStudio};
 use crate::ui::window::extraction_outdated::OutdatedChoice;
 use iced::Task;
 
+// The system variables answered here, for HELP, the `VAR` badge and
+// `SETVAR ?` (`modules::registry::VariableNames`).
+inventory::submit!(crate::modules::registry::VariableNames(|| vec!["DXEVAL"]));
+
 pub(super) struct LinkedCellRange {
     pub row: usize,
     pub column: usize,
@@ -49,7 +53,7 @@ impl OpenCADStudio {
             range,
         } in updates
         {
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             let Some(document::EntityType::Table(table)) = document.get_entity_mut(table_handle)
             else {
                 continue;
@@ -89,16 +93,16 @@ impl OpenCADStudio {
         event: i32,
         resume: Option<Message>,
     ) -> Option<Task<Message>> {
-        if std::mem::take(&mut self.extraction_checked) || i >= self.tabs.len() {
+        if std::mem::take(&mut self.extraction.extraction_checked) || i >= self.tabs.len() {
             return None;
         }
-        let dxeval = annotation_data::dxeval(&self.tabs[i].scene.document);
+        let dxeval = annotation_data::dxeval(&self.tabs[i].scene.session.document);
         let automatic = event != EVENT_OPEN && dxeval & (event << 4) != 0;
         if !automatic && dxeval & event == 0 {
             return None;
         }
         let outdated = annotation_data::outdated_extraction_tables(
-            &self.tabs[i].scene.document,
+            &self.tabs[i].scene.session.document,
             self.tabs[i].current_path.as_deref(),
         );
         if outdated.is_empty() {
@@ -108,7 +112,7 @@ impl OpenCADStudio {
             self.update_outdated(i, outdated);
             return None;
         }
-        self.extraction_outdated = Some(ExtractionPrompt {
+        self.extraction.extraction_outdated = Some(ExtractionPrompt {
             count: outdated.len(),
             tables: outdated,
             resume,
@@ -134,7 +138,7 @@ impl OpenCADStudio {
     /// One answer of the outdated table window; the event goes on when no
     /// table is left to answer for.
     pub(crate) fn on_extraction_outdated(&mut self, choice: OutdatedChoice) -> Task<Message> {
-        let Some(mut prompt) = self.extraction_outdated.take() else {
+        let Some(mut prompt) = self.extraction.extraction_outdated.take() else {
             return Task::none();
         };
         let i = self.active_tab;
@@ -157,7 +161,7 @@ impl OpenCADStudio {
             OutdatedChoice::SkipAll => prompt.tables.clear(),
         }
         if !prompt.tables.is_empty() {
-            self.extraction_outdated = Some(prompt);
+            self.extraction.extraction_outdated = Some(prompt);
             return Task::none();
         }
         if self.focus_dialog(ModalKind::ExtractionOutdated) {
@@ -166,7 +170,7 @@ impl OpenCADStudio {
         }
         match prompt.resume {
             Some(message) => {
-                self.extraction_checked = true;
+                self.extraction.extraction_checked = true;
                 Task::done(message)
             }
             None => Task::none(),
@@ -184,13 +188,13 @@ impl OpenCADStudio {
         {
             return None;
         }
-        let current = annotation_data::dxeval(&self.tabs[i].scene.document);
+        let current = annotation_data::dxeval(&self.tabs[i].scene.session.document);
         let value = value.trim();
         match value.parse::<i32>() {
             Ok(n) if (0..=511).contains(&n) => {
                 if n != current {
                     crate::io::set_drawing_variable(
-                        &mut self.tabs[i].scene.document,
+                        &mut self.tabs[i].scene.session.document,
                         "DXEVAL",
                         &n.to_string(),
                     );
@@ -206,9 +210,14 @@ impl OpenCADStudio {
                 }
                 self.command_line
                     .push_output(&crate::ui::command_line::value_prompt("DXEVAL", &current));
-                self.pending_setvar = Some("DXEVAL".into());
+                self.pending.pending_setvar = Some("DXEVAL".into());
             }
         }
         Some(Task::none())
     }
 }
+
+inventory::submit!(crate::app::commands::AppCommandFamily {
+    order: 20,
+    dispatch: |app, cmd, i| app.dispatch_dxeval(cmd, i),
+});

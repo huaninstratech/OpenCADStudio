@@ -6,6 +6,7 @@ use document::entities::Line;
 use document::types::Vector3;
 use document::Handle;
 use std::time::Duration;
+use crate::ui::messages::ViewportMsg;
 
 fn drawing() -> (OpenCADStudio, Handle, Handle) {
     let mut app = OpenCADStudio::new_for_test();
@@ -22,7 +23,7 @@ fn drawing() -> (OpenCADStudio, Handle, Handle) {
     let inside = line([4.0, 4.0], [6.0, 6.0]);
     let away = line([30.0, 30.0], [32.0, 30.0]);
     app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1600., 900.);
-    app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+    app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
         glam::DVec3::new(-2., -2., 0.),
         glam::DVec3::new(34., 34., 0.),
         1600. / 900.,
@@ -35,7 +36,7 @@ fn screen(app: &OpenCADStudio, x: f64, y: f64) -> Point {
     let (w, h) = scene.selection.borrow().view.vp_size;
     let b = scene.active_model_tile_bounds(w, h);
     let s = scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(
             glam::DVec3::new(x, y, 0.0),
@@ -54,7 +55,7 @@ fn screen(app: &OpenCADStudio, x: f64, y: f64) -> Point {
 /// release where the cursor ended.
 fn press_move_release(app: &mut OpenCADStudio, at: Point, offset: (f32, f32), held_ms: u64) {
     let _ = app.on_viewport_move(at);
-    let _ = app.update(Message::ViewportLeftPressAt(at));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(at)));
     {
         let i = app.active_tab;
         let mut sel = app.tabs[i].scene.selection.borrow_mut();
@@ -64,7 +65,7 @@ fn press_move_release(app: &mut OpenCADStudio, at: Point, offset: (f32, f32), he
             .map(|time| time - Duration::from_millis(held_ms));
     }
     let _ = app.on_viewport_move(Point::new(at.x + offset.0, at.y + offset.1));
-    let _ = app.update(Message::ViewportLeftRelease);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
 }
 
 fn armed_window(app: &OpenCADStudio) -> bool {
@@ -73,13 +74,13 @@ fn armed_window(app: &OpenCADStudio) -> bool {
 }
 
 fn selected(app: &OpenCADStudio, h: Handle) -> bool {
-    app.tabs[app.active_tab].scene.selected.contains(&h)
+    app.tabs[app.active_tab].scene.session.selection_set.selected.contains(&h)
 }
 
 /// The first click wobbles 8 px, the second click closes the window.
 fn wobbly_window(pick_auto: u8) -> (OpenCADStudio, Handle, Handle) {
     let (mut app, inside, away) = drawing();
-    app.pick_auto = pick_auto;
+    app.prefs.pick_auto = pick_auto;
     app.pick_drag_mode = 2;
     let first = screen(&app, 2.0, 2.0);
     press_move_release(&mut app, first, (6.0, -5.0), 0);
@@ -109,7 +110,7 @@ fn a_wobbly_click_starts_a_click_click_window_with_the_lasso_off() {
 #[test]
 fn a_held_press_and_drag_still_selects_on_release() {
     let (mut app, inside, away) = drawing();
-    app.pick_auto = 1;
+    app.prefs.pick_auto = 1;
     app.pick_drag_mode = 2;
     let from = screen(&app, 2.0, 2.0);
     let to = screen(&app, 10.0, 10.0);
@@ -122,7 +123,7 @@ fn a_held_press_and_drag_still_selects_on_release() {
 #[test]
 fn a_fast_long_rectangle_stroke_is_a_drag_without_the_lasso() {
     let (mut app, inside, _) = drawing();
-    app.pick_auto = 1;
+    app.prefs.pick_auto = 1;
     app.pick_drag_mode = 2;
     let from = screen(&app, 2.0, 2.0);
     let to = screen(&app, 10.0, 10.0);
@@ -134,11 +135,11 @@ fn a_fast_long_rectangle_stroke_is_a_drag_without_the_lasso() {
 #[test]
 fn press_and_drag_only_keeps_its_short_start() {
     let (mut app, _, _) = drawing();
-    app.pick_auto = 1;
+    app.prefs.pick_auto = 1;
     app.pick_drag_mode = 1;
     let from = screen(&app, 2.0, 2.0);
     let _ = app.on_viewport_move(from);
-    let _ = app.update(Message::ViewportLeftPressAt(from));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(from)));
     let _ = app.on_viewport_move(Point::new(from.x + 6.0, from.y));
     let i = app.active_tab;
     assert!(app.tabs[i].scene.selection.borrow().input.left_dragging);

@@ -6,6 +6,7 @@ use crate::app::{Message, OpenCADStudio};
 use crate::ui::ribbon::text_editor::TextEditorRibbon;
 use document::entities::mtext_format::MTextParagraphAlignment;
 use iced::Task;
+use crate::ui::messages::MTextMsg;
 
 /// The `_MTED` tool of each character format.
 const FORMATS: [(MTextFmt, &str); 5] = [
@@ -22,7 +23,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn text_editor_ribbon_state(&self) -> Option<TextEditorRibbon> {
         let ed = self.mtext_editor.as_ref()?;
         let i = self.active_tab;
-        let doc = &self.tabs[i].scene.document;
+        let doc = &self.tabs[i].scene.session.document;
         let mut lit = Vec::new();
         let mut off = Vec::new();
         for (kind, id) in FORMATS {
@@ -65,7 +66,7 @@ impl OpenCADStudio {
         if p.wysiwyg {
             lit.push("_MTED WYSIWYG");
         }
-        if crate::app::commands::mtext_toolbar() == 1 {
+        if self.prefs.mtext_toolbar == 1 {
             lit.push("_MTED TOOLBAR");
         }
         if p.show_background {
@@ -110,7 +111,14 @@ impl OpenCADStudio {
                     .into_owned(),
             }
         };
-        let mut styles: Vec<String> = doc.text_styles.iter().map(|s| s.name.clone()).collect();
+        // The nameless shape-file entries (linetype shapes) are not styles
+        // to pick, as in the other style lists.
+        let mut styles: Vec<String> = doc
+            .text_styles
+            .iter()
+            .filter(|s| !s.is_shape_file && !s.name.is_empty())
+            .map(|s| s.name.clone())
+            .collect();
         styles.sort_by_key(|name| name.to_lowercase());
         let style_faces = styles
             .iter()
@@ -134,7 +142,7 @@ impl OpenCADStudio {
             style_faces,
             style_annotative,
             style: ed.style.clone(),
-            height: ed.span_field("height", &ed.height).to_string(),
+            height: ed.span_field("height", &ed.height_field()).to_string(),
             font,
             color: ed.whole_text_color(),
             color_open: ed.color_picker_open,
@@ -155,7 +163,7 @@ impl OpenCADStudio {
         let state = self.text_editor_ribbon_state();
         let editing = state.is_some();
         if crate::ui::ribbon::text_editor::set(state) {
-            let doc = &self.tabs[self.active_tab].scene.document;
+            let doc = &self.tabs[self.active_tab].scene.session.document;
             crate::ui::ribbon::text_editor::set_fonts(
                 crate::ui::font_picker::catalogue(doc, true)
                     .into_iter()
@@ -183,13 +191,13 @@ impl OpenCADStudio {
         let message = match action {
             "ANNOTATIVE" => {
                 let on = self.mtext_editor.as_ref().is_some_and(|ed| ed.annotative);
-                Message::MTextAnnotative(!on)
+                Message::MText(MTextMsg::Annotative(!on))
             }
-            "BOLD" => Message::MTextFmt(MTextFmt::Bold),
-            "ITALIC" => Message::MTextFmt(MTextFmt::Italic),
-            "UNDERLINE" => Message::MTextFmt(MTextFmt::Underline),
-            "OVERLINE" => Message::MTextFmt(MTextFmt::Overline),
-            "STRIKE" => Message::MTextFmt(MTextFmt::Strike),
+            "BOLD" => Message::MText(MTextMsg::Fmt(MTextFmt::Bold)),
+            "ITALIC" => Message::MText(MTextMsg::Fmt(MTextFmt::Italic)),
+            "UNDERLINE" => Message::MText(MTextMsg::Fmt(MTextFmt::Underline)),
+            "OVERLINE" => Message::MText(MTextMsg::Fmt(MTextFmt::Overline)),
+            "STRIKE" => Message::MText(MTextMsg::Fmt(MTextFmt::Strike)),
             "CLEAR" => {
                 self.mtext_clear(match arg {
                     "PARA" => ClearMode::Paragraph,
@@ -202,15 +210,15 @@ impl OpenCADStudio {
                 self.mtext_match_toggle();
                 return Some(Task::none());
             }
-            "STACK" => Message::MTextStack,
-            "SUPERSCRIPT" => Message::MTextScript(true),
-            "SUBSCRIPT" => Message::MTextScript(false),
-            "CASE" => Message::MTextFmt(if arg == "LOWER" {
+            "STACK" => Message::MText(MTextMsg::Stack),
+            "SUPERSCRIPT" => Message::MText(MTextMsg::Script(true)),
+            "SUBSCRIPT" => Message::MText(MTextMsg::Script(false)),
+            "CASE" => Message::MText(MTextMsg::Fmt(if arg == "LOWER" {
                 MTextFmt::Lowercase
             } else {
                 MTextFmt::Uppercase
-            }),
-            "JUSTIFY" => Message::MTextJustify(match arg {
+            })),
+            "JUSTIFY" => Message::MText(MTextMsg::Justify(match arg {
                 "TC" => AttachmentPoint::TopCenter,
                 "TR" => AttachmentPoint::TopRight,
                 "ML" => AttachmentPoint::MiddleLeft,
@@ -220,21 +228,21 @@ impl OpenCADStudio {
                 "BC" => AttachmentPoint::BottomCenter,
                 "BR" => AttachmentPoint::BottomRight,
                 _ => AttachmentPoint::TopLeft,
-            }),
-            "ALIGN" => Message::MTextAlign(match arg {
+            })),
+            "ALIGN" => Message::MText(MTextMsg::Align(match arg {
                 "LEFT" => ParaAlign::Left,
                 "CENTER" => ParaAlign::Center,
                 "RIGHT" => ParaAlign::Right,
                 "JUSTIFY" => ParaAlign::Justify,
                 "DISTRIBUTE" => ParaAlign::Distribute,
                 _ => ParaAlign::Default,
-            }),
+            })),
             "LIST" => match arg {
-                "OFF" => Message::MTextList(None),
-                "NUMBER" => Message::MTextList(Some(ListKind::Number)),
-                "BULLET" => Message::MTextList(Some(ListKind::Bullet)),
-                "LOWER" => Message::MTextList(Some(ListKind::LowerLetter)),
-                "UPPER" => Message::MTextList(Some(ListKind::UpperLetter)),
+                "OFF" => Message::MText(MTextMsg::List(None)),
+                "NUMBER" => Message::MText(MTextMsg::List(Some(ListKind::Number))),
+                "BULLET" => Message::MText(MTextMsg::List(Some(ListKind::Bullet))),
+                "LOWER" => Message::MText(MTextMsg::List(Some(ListKind::LowerLetter))),
+                "UPPER" => Message::MText(MTextMsg::List(Some(ListKind::UpperLetter))),
                 "START" | "CONTINUE" => {
                     self.mtext_list_restart(arg == "CONTINUE");
                     return Some(Task::none());
@@ -257,8 +265,8 @@ impl OpenCADStudio {
                 return Some(Task::none());
             }
             "SPACING" => match arg.parse::<f64>() {
-                Ok(factor) => Message::MTextLineSpacing(factor),
-                Err(_) => Message::MTextLineSpacing(1.0),
+                Ok(factor) => Message::MText(MTextMsg::LineSpacing(factor)),
+                Err(_) => Message::MText(MTextMsg::LineSpacing(1.0)),
             },
             "COLUMNBREAK" => {
                 self.mtext_column_break();
@@ -292,17 +300,17 @@ impl OpenCADStudio {
                     (Some("DYNAMIC"), Some("MANUAL")) => "Dynamic manual",
                     (Some("DYNAMIC"), _) => "Dynamic auto",
                     (Some("STATIC"), count) => {
-                        let _ = self.update(Message::MTextColumnMode("Static".to_string()));
-                        return Some(self.update(Message::MTextColumnCount(
+                        let _ = self.update(Message::MText(MTextMsg::ColumnMode("Static".to_string())));
+                        return Some(self.update(Message::MText(MTextMsg::ColumnCount(
                             count.unwrap_or("2").to_string(),
-                        )));
+                        ))));
                     }
                     _ => "No columns",
                 };
-                Message::MTextColumnMode(mode.to_string())
+                Message::MText(MTextMsg::ColumnMode(mode.to_string()))
             }
-            "SYMBOL" => Message::MTextInsert(symbol_text(arg)),
-            "FIELD" => Message::MTextInsertField,
+            "SYMBOL" => Message::MText(MTextMsg::Insert(symbol_text(arg))),
+            "FIELD" => Message::MText(MTextMsg::InsertField),
             "AUTOCAPS" => {
                 if let Some(ed) = self.mtext_editor.as_mut() {
                     ed.auto_caps = !ed.auto_caps;
@@ -320,8 +328,8 @@ impl OpenCADStudio {
                 return Some(Task::none());
             }
             "TOOLBAR" => {
-                let on = crate::app::commands::mtext_toolbar() != 1;
-                crate::app::commands::set_mtext_toolbar(if on { 1 } else { 2 });
+                let on = self.prefs.mtext_toolbar != 1;
+                self.prefs.mtext_toolbar = if on { 1 } else { 2 };
                 self.save_config();
                 return Some(Task::none());
             }
@@ -329,10 +337,10 @@ impl OpenCADStudio {
                 self.mtext_combine_paragraphs();
                 return Some(Task::none());
             }
-            "UNDO" => Message::MTextUndo,
-            "REDO" => Message::MTextRedo,
-            "CLOSE" => Message::MTextOk,
-            "CANCEL" => Message::MTextCancel,
+            "UNDO" => Message::MText(MTextMsg::Undo),
+            "REDO" => Message::MText(MTextMsg::Redo),
+            "CLOSE" => Message::MText(MTextMsg::Ok),
+            "CANCEL" => Message::MText(MTextMsg::Cancel),
             "SELECTALL" => {
                 self.mtext_select_all();
                 return Some(Task::none());
@@ -344,7 +352,7 @@ impl OpenCADStudio {
                 if action == "CUT" {
                     self.raw_delete(false);
                 }
-                return Some(iced::clipboard::write(text).discard());
+                return Some(crate::sys::clipboard_write(text));
             }
             // Paste, or Paste Special: as plain text, or without the
             // character or the paragraph formatting it was copied with.
@@ -352,8 +360,8 @@ impl OpenCADStudio {
             "PASTE" => {
                 let mode = arg.to_string();
                 return Some(
-                    iced::clipboard::read_text()
-                        .map(move |text| Message::MTextPasteAs(mode.clone(), text.ok().map(|t| (*t).clone()))),
+                    crate::sys::clipboard_read_text()
+                        .map(move |text| Message::MText(MTextMsg::PasteAs(mode.clone(), text))),
                 );
             }
             // A code page puts it in force; none opens the window.

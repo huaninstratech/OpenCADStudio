@@ -7,6 +7,8 @@ use super::*;
 use crate::app::node_graph::ops;
 use crate::ui::node_graph::{GraphMsg, NodeRow, ObjectKind, PaletteItem};
 use graph::{Kind, NodeId, Port};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ui::messages::BackgroundMsg;
 
 type Parsed<T> = Result<T, Value>;
 
@@ -81,7 +83,7 @@ impl OpenCADStudio {
             }
             "state" => Task::none(),
             "show" | "hide" => {
-                if self.show_node_graph != (action == "show") {
+                if self.panels_shown.show_node_graph != (action == "show") {
                     self.on_graph(GraphMsg::Toggle)
                 } else {
                     Task::none()
@@ -189,6 +191,9 @@ impl OpenCADStudio {
             "run" => self.graph_run(i),
             #[cfg(not(target_arch = "wasm32"))]
             "save" => {
+                if let Some(refusal) = self.read_only_save_refusal() {
+                    return Err(refusal);
+                }
                 let path = req["path"]
                     .as_str()
                     .ok_or_else(|| failure("path_required", "Supply path: where to write the .ocg file"))?;
@@ -236,7 +241,7 @@ impl OpenCADStudio {
         crate::app::update::background_task(
             "Node graph load",
             move || reader(&path),
-            move |read| Message::GraphLoadRead(tab_id, generation, read),
+            move |read| Message::Background(BackgroundMsg::GraphLoadRead(tab_id, generation, read)),
         )
     }
 
@@ -364,6 +369,8 @@ impl OpenCADStudio {
                 json!({
                     "id": node.id,
                     "type": kind,
+                    // The user's name for the node, `null` while it has none.
+                    "name": ui.and_then(|ui| ui.name.as_deref()),
                     "kind": family,
                     "category": category,
                     "position": ui.map(|ui| [ui.pos.x, ui.pos.y]),
@@ -384,7 +391,7 @@ impl OpenCADStudio {
             .collect();
         let port = |port: &Port| json!({ "node": port.node, "field": port.field });
         json!({
-            "visible": self.show_node_graph,
+            "visible": self.panels_shown.show_node_graph,
             "nodes": nodes,
             "links": graph.engine.links.iter().map(|link| json!({
                 "from": port(&link.from),
@@ -421,7 +428,7 @@ mod shape_node_tests {
         let i = app.active_tab;
         let made = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::LwPolyline(polyline) => Some(polyline.clone()),
@@ -488,7 +495,7 @@ mod radial_dimension_node_tests {
             let i = app.active_tab;
             let circle = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .next()
                 .unwrap()
@@ -512,7 +519,7 @@ mod radial_dimension_node_tests {
             }
             let dimension = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .find_map(|entity| match entity {
                     document::EntityType::Dimension(dimension) => {
@@ -549,7 +556,7 @@ mod object_node_tests {
             let _ = app.graph_run(i);
             let made = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .any(|entity| kind.matches(entity));
             assert!(made, "{} made nothing", kind.name());
@@ -577,11 +584,11 @@ mod create_node_tests {
         let i = app.active_tab;
         let first = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .next()
             .map(|e| json!({"handle": e.common().handle.value()}));
-        let before = app.tabs[i].scene.document.entities().count();
+        let before = app.tabs[i].scene.session.document.entities().count();
         let spec = super::ops::resolve(node).expect("node type");
         let id = app.tabs[i].graph.add_node(
             super::PaletteItem::Op(spec),
@@ -597,7 +604,7 @@ mod create_node_tests {
         }
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .skip(before)
             .map(|entity| match entity {
@@ -685,7 +692,7 @@ mod create_node_tests {
             assert!(
                 app.tabs[i]
                     .scene
-                    .document
+                    .session.document
                     .entities()
                     .any(|e| kind.matches(e)),
                 "{}",
@@ -704,7 +711,7 @@ mod modify_node_tests {
     fn h(app: &crate::app::OpenCADStudio, n: usize) -> Value {
         let e = app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .entities()
             .nth(n)
             .unwrap();
@@ -714,7 +721,7 @@ mod modify_node_tests {
         Value::Array(
             app.tabs[app.active_tab]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .map(|e| json!({"handle": e.common().handle.value()}))
                 .collect(),
@@ -723,11 +730,11 @@ mod modify_node_tests {
     fn state(app: &crate::app::OpenCADStudio) -> Vec<String> {
         app.tabs[app.active_tab]
             .scene
-            .document
+            .session.document
             .entities()
             .map(|e| {
                 let mut j = crate::app::automation::entity_json(
-                    &app.tabs[app.active_tab].scene.document,
+                    &app.tabs[app.active_tab].scene.session.document,
                     e,
                     "geometry",
                     None,
@@ -981,7 +988,7 @@ mod modify_node_tests {
             use crate::command::StepInput;
             let line = app.tabs[app.active_tab]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .next()
                 .unwrap()
@@ -1039,6 +1046,28 @@ mod data_node_tests {
         graph.node(id).and_then(|node| node.outputs.get(field).cloned()).unwrap_or(Value::Null)
     }
 
+    /// The automation state names a renamed node, and `null` otherwise.
+    #[test]
+    fn the_state_reports_node_names() {
+        let mut app = crate::app::OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let named = add(&mut app, "Range", json!({}));
+        let plain = add(&mut app, "Number", json!({}));
+        let i = app.active_tab;
+        app.tabs[i].graph.ui.get_mut(&named).unwrap().name = Some("Stations".to_owned());
+        let state = app.node_graph_state(i);
+        let name = |id: super::NodeId| {
+            state["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["id"] == json!(id))
+                .map(|node| node["name"].clone())
+        };
+        assert_eq!(name(named), Some(json!("Stations")));
+        assert_eq!(name(plain), Some(Value::Null));
+    }
+
     /// A CSV written by one node reads back through another, and a
     /// non-CSV path is refused.
     #[test]
@@ -1062,6 +1091,41 @@ mod data_node_tests {
         assert_eq!(output(&app, refused, "written"), json!(false));
         assert!(!dir.join("x.exe").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A graph can come from another person: no node uses a server that is
+    /// not allowed.
+    #[test]
+    fn nodes_use_a_server_only_after_it_is_allowed() {
+        let folder = tempfile::tempdir().unwrap();
+        let Some(share) = crate::servers::for_tests::Share::of(folder.path()) else {
+            return;
+        };
+        let pdf = folder.path().join("plan.pdf");
+        lopdf::Document::with_version("1.5").save(&pdf).unwrap();
+        let mut app = crate::app::OpenCADStudio::new_for_test();
+        let _ = app.automation_op(r#"{"op":"new"}"#);
+        let underlays = |app: &crate::app::OpenCADStudio| {
+            let document = &app.tabs[app.active_tab].scene.session.document;
+            let underlay =
+                |e: &&document::EntityType| matches!(e, document::EntityType::Underlay(_));
+            document.entities().filter(underlay).count()
+        };
+        let csv = json!({"rows": [["a"]], "path": share.path("out.csv")});
+        let plan = json!({"file": share.path("plan.pdf"), "point": {"x": 0.0, "y": 0.0}});
+
+        let writer = add(&mut app, "Write CSV", csv.clone());
+        assert_eq!(output(&app, writer, "written"), json!(false));
+        assert!(!folder.path().join("out.csv").exists());
+        add(&mut app, "PDF Underlay", plan.clone());
+        assert_eq!(underlays(&app), 0);
+
+        share.allow();
+        let writer = add(&mut app, "Write CSV", csv);
+        assert_eq!(output(&app, writer, "written"), json!(true));
+        assert!(folder.path().join("out.csv").exists());
+        add(&mut app, "PDF Underlay", plan);
+        assert!(underlays(&app) > 0);
     }
 
     /// A list on a scalar input runs the node once per item.
@@ -1212,6 +1276,7 @@ mod load_read_tests {
             document_id: None,
             origin_document: app.tabs[app.active_tab].id,
             geometry_revision: 0,
+            undo_depth: 0,
             result: json!({}),
             cancelled: false,
             failure: None,

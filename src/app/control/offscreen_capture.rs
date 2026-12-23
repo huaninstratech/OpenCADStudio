@@ -4,13 +4,14 @@
 
 use super::{failure, sheets, string, vision, OpenCADStudio};
 use crate::app::Message;
-use crate::io::pdf_export::{PdfPageInput, PdfPlotOptions, PlotContent, PlotQuality, PlotWire};
+use crate::output::pdf_export::{PdfPageInput, PdfPlotOptions, PlotContent, PlotQuality, PlotWire};
 use crate::scene::model::hatch_model::HatchPattern;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use crate::ui::messages::ControlMsg;
 
 const MM_PER_PX: f64 = 25.4 / 96.0;
 const HIGHLIGHT_COLOR: [f32; 4] = [0.0, 0.72, 1.0, 1.0];
@@ -23,6 +24,7 @@ enum RequestedRenderer {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum EffectiveBackend {
     Gpu,
     Cpu,
@@ -32,6 +34,9 @@ enum EffectiveBackend {
 /// `aspect_fit`, or explicit `renderer` capture instead of a live window screenshot.
 pub(super) fn is_offscreen_capture(req: &Value) -> bool {
     req.get("layout").is_some_and(|v| !v.is_null())
+        || req.get("fit_layer").is_some_and(|v| !v.is_null())
+        || req.get("visible_layers").is_some_and(|v| !v.is_null())
+        || req.get("include_spatial").and_then(Value::as_bool) == Some(false)
         || req
             .get("aspect_fit")
             .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
@@ -253,10 +258,10 @@ fn union_entity_bounds(scene: &crate::scene::Scene, handles: &[document::Handle]
         if !scene.entity_belongs_to_current_layout(handle) {
             continue;
         }
-        let Some(entity) = scene.document.get_entity(handle) else {
+        let Some(entity) = scene.session.document.get_entity(handle) else {
             continue;
         };
-        let (b_min, b_max) = crate::scene::convert::tess::entity_bounds_in(&scene.document, entity);
+        let (b_min, b_max) = crate::scene::convert::tess::entity_bounds_in(&scene.session.document, entity);
         let min_dvec = glam::DVec3::from(b_min);
         let max_dvec = glam::DVec3::from(b_max);
         if !min_dvec.is_finite() || !max_dvec.is_finite() {
@@ -318,11 +323,7 @@ fn resolve_extents_bounds(
     if target_layout == "Model" {
         if let Some((min, max)) = scene
             .visible_block_bounds(scene.model_space_block_handle())
-            .or_else(|| {
-                scene
-                    .model_space_extents()
-                    .map(|(a, b)| (a.as_dvec3(), b.as_dvec3()))
-            })
+            .or_else(|| scene.model_space_extents())
         {
             if min.is_finite() && max.is_finite() {
                 return pad_bounds(min.x, min.y, max.x, max.y, 0.03);
@@ -490,6 +491,7 @@ fn build_offscreen_page(
             text_as_outlines: true,
             non_scaling_stroke: false,
             layer_attributes: false,
+            pdf_layers: true,
         },
     };
     (page, vis_bounds)
@@ -502,18 +504,22 @@ fn highlight_plot_content(content: &mut PlotContent, hl: &rustc_hash::FxHashSet<
             pw.wire.color = HIGHLIGHT_COLOR;
             pw.wire.aci = 0;
             pw.wire.line_weight_px = pw.wire.line_weight_px.max(2.5);
-            for vert in &mut pw.wire.text_verts {
-                if vert.color[3] >= 0.01 {
-                    vert.color[0] = HIGHLIGHT_COLOR[0];
-                    vert.color[1] = HIGHLIGHT_COLOR[1];
-                    vert.color[2] = HIGHLIGHT_COLOR[2];
+            if !pw.wire.text_verts.is_empty() {
+                for vert in &mut pw.wire.text_verts {
+                    if vert.color[3] >= 0.01 {
+                        vert.color[0] = HIGHLIGHT_COLOR[0];
+                        vert.color[1] = HIGHLIGHT_COLOR[1];
+                        vert.color[2] = HIGHLIGHT_COLOR[2];
+                    }
                 }
             }
-            for run in &mut pw.wire.searchable_text {
-                if run.color[3] >= 0.01 {
-                    run.color[0] = HIGHLIGHT_COLOR[0];
-                    run.color[1] = HIGHLIGHT_COLOR[1];
-                    run.color[2] = HIGHLIGHT_COLOR[2];
+            if !pw.wire.searchable_text.is_empty() {
+                for run in &mut pw.wire.searchable_text {
+                    if run.color[3] >= 0.01 {
+                        run.color[0] = HIGHLIGHT_COLOR[0];
+                        run.color[1] = HIGHLIGHT_COLOR[1];
+                        run.color[2] = HIGHLIGHT_COLOR[2];
+                    }
                 }
             }
         }
@@ -736,11 +742,54 @@ impl OpenCADStudio {
                 .ok_or_else(|| failure("invalid_request", "layout must be a string"))?;
             sheets::canonical_layout_name(&self.tabs[self.active_tab].scene, raw_str)?
         } else {
-            self.tabs[self.active_tab].scene.current_layout.clone()
+            self.tabs[self.active_tab].scene.session.current_layout.clone()
         };
 
         let max_dimension = req["max_dimension"].as_u64().unwrap_or(1600).clamp(256, 4096) as u32;
         let annotate = req["annotate"].as_bool().unwrap_or(false);
+        let include_spatial = req["include_spatial"].as_bool().unwrap_or(true);
+        let fit_layer: Option<String> = match req.get("fit_layer") {
+            Some(v) if !v.is_null() => {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        failure("invalid_request", "fit_layer must be a non-empty string")
+                    })?;
+                Some(s.to_string())
+            }
+            _ => None,
+        };
+        let visible_layers: Option<Vec<String>> = match req.get("visible_layers") {
+            Some(v) if !v.is_null() => {
+                let arr = v
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(|| {
+                        failure(
+                            "invalid_request",
+                            "visible_layers must be a non-empty array of layer names or patterns",
+                        )
+                    })?;
+                let mut patterns = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            failure(
+                                "invalid_request",
+                                "visible_layers entries must be non-empty strings",
+                            )
+                        })?;
+                    patterns.push(s.to_string());
+                }
+                Some(patterns)
+            }
+            _ => None,
+        };
         let focus_handles = parse_hex_handles(req, "focus_handles")?;
         let highlight_handles_vec = parse_hex_handles(req, "highlight_handles")?;
         let highlight_set: Option<rustc_hash::FxHashSet<document::Handle>> =
@@ -753,13 +802,13 @@ impl OpenCADStudio {
         let tab = &self.tabs[self.active_tab];
         let tab_id = tab.id;
         let edit_revision = tab.edit_revision;
-        let original_camera_gen = tab.scene.camera_generation;
-        let original_layout = tab.scene.current_layout.clone();
-        let original_block_edit = tab.scene.block_edit_block;
-        let original_camera = tab.scene.camera.borrow().clone();
+        let original_camera_gen = tab.scene.epochs.camera_generation;
+        let original_layout = tab.scene.session.current_layout.clone();
+        let original_block_edit = tab.scene.block_edit.block_edit_block;
+        let original_camera = tab.scene.view_state.camera.borrow().clone();
         let live_vp_size = tab.scene.selection.borrow().view.vp_size;
         let doc_unit = crate::app::properties::insunits_name(
-            tab.scene.document.header.insertion_units,
+            tab.scene.session.document.header.insertion_units,
         );
         #[cfg(not(target_arch = "wasm32"))]
         let model_render_mode = tab.scene.active_model_tile_render_mode();
@@ -767,12 +816,59 @@ impl OpenCADStudio {
         let (job, img_w, img_h, grounding) = self.tabs[self.active_tab]
             .scene
             .with_transient_layout(&target_layout, |scene| -> Result<_, Value> {
+                let saved_layer_flags: Option<Vec<(String, bool, bool)>> =
+                    if let Some(ref patterns) = visible_layers {
+                        let mut saved = Vec::new();
+                        for layer in scene.session.document.layers.iter_mut() {
+                            saved.push((layer.name.clone(), layer.flags.off, layer.flags.frozen));
+                            let keep = patterns.iter().any(|pat| {
+                                crate::io::xref_model::wildcard_match(&layer.name, pat)
+                            });
+                            if keep {
+                                layer.flags.off = false;
+                                layer.flags.frozen = false;
+                            } else {
+                                layer.flags.off = true;
+                            }
+                        }
+                        if matches!(backend, EffectiveBackend::Gpu) {
+                            scene.bump_geometry();
+                        }
+                        Some(saved)
+                    } else {
+                        None
+                    };
+
+                let build_res = (|| -> Result<_, Value> {
                 let paper_space_last = target_layout != "Model"
                     && scene
-                        .plot_settings_for(&target_layout)
+                        .session.plot_settings_for(&target_layout)
                         .map(|ps| ps.flags.draw_viewports_first)
                         .unwrap_or(true);
                 let layout_block = scene.current_layout_block_handle();
+                let focus_handles: Vec<document::Handle> = if !focus_handles.is_empty() {
+                    focus_handles.clone()
+                } else if let Some(ref layer_name) = fit_layer {
+                    let matched: Vec<document::Handle> = scene
+                        .session
+                        .document
+                        .entities()
+                        .filter(|e| {
+                            e.common().owner_handle == layout_block
+                                && e.common().layer.eq_ignore_ascii_case(layer_name)
+                        })
+                        .map(|e| e.common().handle)
+                        .collect();
+                    if matched.is_empty() {
+                        return Err(failure(
+                            "invalid_request",
+                            format!("fit_layer '{layer_name}' matched no entities in layout '{target_layout}'"),
+                        ));
+                    }
+                    matched
+                } else {
+                    Vec::new()
+                };
 
                 match backend {
                     EffectiveBackend::Cpu => {
@@ -890,7 +986,7 @@ impl OpenCADStudio {
                                 let cx = (vis_bounds[0] + vis_bounds[2]) * 0.5;
                                 let cy = (vis_bounds[1] + vis_bounds[3]) * 0.5;
                                 let cam = make_top_down_camera(cx, cy, vis_bounds, &original_camera);
-                                *scene.camera.borrow_mut() = cam;
+                                *scene.view_state.camera.borrow_mut() = cam;
                                 (w, h, vis_bounds, None)
                             };
 
@@ -907,9 +1003,9 @@ impl OpenCADStudio {
                                 paper_space_last,
                             );
                             let clear_color = if target_layout == "Model" {
-                                scene.bg_color
+                                scene.view_state.bg_color
                             } else {
-                                scene.desk_bg_color
+                                scene.view_state.desk_bg_color
                             };
                             let grounding = vision::compute_offscreen_grounding(
                                 scene,
@@ -933,6 +1029,20 @@ impl OpenCADStudio {
                         }
                     }
                 }
+                })();
+
+                if let Some(saved) = saved_layer_flags {
+                    for (name, off, frozen) in saved {
+                        if let Some(layer) = scene.session.document.layers.get_mut(&name) {
+                            layer.flags.off = off;
+                            layer.flags.frozen = frozen;
+                        }
+                    }
+                    if matches!(backend, EffectiveBackend::Gpu) {
+                        scene.bump_geometry();
+                    }
+                }
+                build_res
             })?;
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -989,7 +1099,6 @@ impl OpenCADStudio {
                 }
                 save_capture_png(&image, &path).map_err(|e| failure("capture_failed", e))?;
 
-                let spatial_obj = spatial_metadata_json(doc_unit, &image, &grounding);
                 let mut payload = json!({
                     "path": path,
                     "scope": "viewport",
@@ -1005,15 +1114,18 @@ impl OpenCADStudio {
                     "document_id": tab_id,
                     "revision": edit_revision,
                     "camera_revision": original_camera_gen,
-                    "_spatial": spatial_obj,
                     "pixel_to_world_matrix": grounding.pixel_to_world_matrix,
                     "world_to_pixel_matrix": grounding.world_to_pixel_matrix,
                     "viewport_world_bounds": grounding.viewport_world_bounds,
                     "camera": grounding.camera,
                     "annotated": annotate,
-                    "annotations": grounding.visible_entities.clone(),
-                    "visible_entities": grounding.visible_entities,
                 });
+                if include_spatial {
+                    let spatial_obj = spatial_metadata_json(doc_unit, &image, &grounding);
+                    payload["_spatial"] = spatial_obj;
+                    payload["annotations"] = json!(grounding.visible_entities.clone());
+                    payload["visible_entities"] = json!(grounding.visible_entities);
+                }
                 if let Some(adapter) = gpu_adapter {
                     payload["gpu_adapter"] = json!(adapter);
                 }
@@ -1022,11 +1134,305 @@ impl OpenCADStudio {
                 }
                 Ok(payload)
             },
-            Message::ControlOffscreenCaptureDone,
+            |v0| Message::Control(ControlMsg::OffscreenCaptureDone(v0)),
         );
 
         Ok(task)
     }
+}
+
+/// Largest side of one GPU render while a plot rasterizes a viewport; bigger
+/// viewports are rendered in tiles and stitched.
+const SHADED_PLOT_TILE: u32 = 4096;
+/// Largest side of a whole rasterized viewport, so a huge sheet at a high
+/// resolution cannot ask for gigabytes.
+const SHADED_PLOT_MAX_SIDE: f64 = 16384.0;
+/// Raster pixels on each side of a rasterized viewport painted with the
+/// background, where the GPU draws the viewport's screen border (antialiased
+/// over three to four pixels).
+const SHADED_PLOT_EDGE_PX: u32 = 4;
+
+/// Paint a band of `band` pixels along each side of an RGBA buffer with
+/// `rgba`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(in crate::app) fn paint_raster_edges(pixels: &mut [u8], w: u32, h: u32, band: u32, rgba: [u8; 4]) {
+    for y in 0..h {
+        for x in 0..w {
+            if x < band || y < band || x + band >= w || y + band >= h {
+                let at = (y as usize * w as usize + x as usize) * 4;
+                if let Some(px) = pixels.get_mut(at..at + 4) {
+                    px.copy_from_slice(&rgba);
+                }
+            }
+        }
+    }
+}
+
+/// Shade-plot resolution of a plot quality: Low 150 dpi, Normal 300, High
+/// 600, or the layout's own resolution when its page setup asks for a
+/// custom one, as the reference application plots shaded viewports.
+pub(in crate::app) fn shade_plot_dpi(
+    quality: &str,
+    layout: Option<&document::objects::PlotSettings>,
+) -> f64 {
+    use document::objects::ShadePlotResolutionLevel as Level;
+    match quality {
+        "Low" | "Draft" => 150.0,
+        "High" | "Presentation" | "Maximum" | "Custom" => layout
+            .filter(|ps| ps.shade_plot_resolution == Level::Custom && ps.shade_plot_dpi >= 50)
+            .map_or(600.0, |ps| f64::from(ps.shade_plot_dpi.min(1200))),
+        _ => 300.0,
+    }
+}
+
+/// Chord a shaded viewport's vector edges are thinned to, in millimetres of
+/// the sheet.
+const VECTOR_EDGE_CHORD_MM: f64 = 0.02;
+/// Gap between the ends of two vector edge pieces that still joins them
+/// into one polyline, in millimetres of the sheet.
+const VECTOR_EDGE_JOIN_MM: f64 = 0.01;
+/// Pen width of a shaded viewport's vector edges, in millimetres of the
+/// sheet: a fine line, near the one-pixel edge of the screen, so the edges
+/// frame the shaded faces without darkening them. It is not the entity's
+/// lineweight nor its plot style pen, which make dense edges (threads,
+/// strands) run together over the image.
+const VECTOR_EDGE_WIDTH_MM: f32 = 0.09;
+
+/// A shaded viewport as a plot draws it: the image the GPU rendered over
+/// its paper rectangle and, drawn over it, the visible edges of its solids.
+pub(in crate::app) struct ShadedViewportPlot {
+    pub handle: document::Handle,
+    pub image: crate::scene::PlotImage,
+    /// Paper-space polylines, one wire per object.
+    pub edges: Vec<crate::scene::WireModel>,
+}
+
+/// The shaded viewports of the current paper layout rendered by the GPU at
+/// the given shade-plot resolution, each as an image over its paper
+/// rectangle, so a plot shows them as the screen does instead of as vector
+/// triangles. Empty without a GPU, or when a render fails: the plot then
+/// keeps the vector projection.
+///
+/// With `vector_edges`, a viewport whose visual style shows edges also
+/// gets the edges of its solids as vectors, kept where the mesh depth of
+/// that same render shows them; its image is then drawn without the
+/// rasterized edges, at the full level of detail of every mesh.
+pub(in crate::app) fn shaded_viewport_rasters(
+    scene: &crate::scene::Scene,
+    render_mode_override: Option<document::entities::ViewportRenderMode>,
+    paper_space_last: bool,
+    dpi: f64,
+    vector_edges: bool,
+) -> Vec<ShadedViewportPlot> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (scene, render_mode_override, paper_space_last, dpi, vector_edges);
+        Vec::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::scene::plot_edges::{DepthTile, EdgeProjection, EdgeVisibility};
+        let viewports = scene.shaded_plot_viewports(render_mode_override);
+        if viewports.is_empty() || !super::offscreen_gpu::gpu_available() {
+            return Vec::new();
+        }
+        // Without the depth to hide them by, the image keeps its own edges.
+        let vector_edges = vector_edges && super::offscreen_gpu::gpu_reads_mesh_depth();
+        let dpi = if dpi.is_finite() && dpi > 0.0 { dpi.clamp(50.0, 1200.0) } else { 300.0 };
+        let mm_per_unit = 1.0 / scene.paper_space_unit_factor().max(1e-9);
+        let original_camera = scene.view_state.camera.borrow().clone();
+        let model_render_mode = scene.active_model_tile_render_mode();
+        let clear_color = scene.view_state.desk_bg_color;
+        let mut out = Vec::new();
+        for (handle, rect) in viewports {
+            let (width, height) = (rect[2] - rect[0], rect[3] - rect[1]);
+            let mut per_unit = dpi / 25.4 * mm_per_unit;
+            let longest = width.max(height) * per_unit;
+            if longest > SHADED_PLOT_MAX_SIDE {
+                per_unit *= SHADED_PLOT_MAX_SIDE / longest;
+            }
+            let w = (width * per_unit).ceil().max(1.0) as u32;
+            let h = (height * per_unit).ceil().max(1.0) as u32;
+            let mut pixels = vec![255u8; w as usize * h as usize * 4];
+            let top = rect[1] + f64::from(h) / per_unit;
+            // The edges of its solids, sampled along the raster, when the
+            // viewport's style shows edges.
+            let mut edges = (vector_edges && scene.viewport_shows_mesh_edges(handle))
+                .then(|| scene.shaded_plot_edges(handle))
+                .flatten()
+                .map(|found| {
+                    let projection = EdgeProjection::new(&found.camera, rect, per_unit, top);
+                    let mut visibility = EdgeVisibility::new(projection, &found.sources);
+                    visibility.inset(
+                        width * per_unit,
+                        height * per_unit,
+                        f64::from(SHADED_PLOT_EDGE_PX),
+                    );
+                    if let Some(ring) = &found.clip {
+                        visibility.clip_to(ring);
+                    }
+                    (visibility, found.sources)
+                })
+                .filter(|(visibility, _)| visibility.sample_count() > 0);
+            let instance = scene.paper_viewport_render_instance_id(handle);
+            let mut failed = false;
+            loop {
+                // The tiles are drawn without the edges the vectors stand in
+                // for. When those cannot be had, the viewport is drawn again
+                // whole, with its own edges.
+                let mut raster_alone = false;
+                'tiles: for row in (0..h).step_by(SHADED_PLOT_TILE as usize) {
+                    for col in (0..w).step_by(SHADED_PLOT_TILE as usize) {
+                        let tile_w = SHADED_PLOT_TILE.min(w - col);
+                        let tile_h = SHADED_PLOT_TILE.min(h - row);
+                        let bounds = [
+                            rect[0] + f64::from(col) / per_unit,
+                            top - f64::from(row + tile_h) / per_unit,
+                            rect[0] + f64::from(col + tile_w) / per_unit,
+                            top - f64::from(row) / per_unit,
+                        ];
+                        let cx = (bounds[0] + bounds[2]) * 0.5;
+                        let cy = (bounds[1] + bounds[3]) * 0.5;
+                        *scene.view_state.camera.borrow_mut() =
+                            make_top_down_camera(cx, cy, bounds, &original_camera);
+                        let canvas = iced::Rectangle {
+                            x: 0.0,
+                            y: 0.0,
+                            width: tile_w as f32,
+                            height: tile_h as f32,
+                        };
+                        let build = |with_edges: bool| {
+                            let mut primitive = scene.build_offscreen_primitive(
+                                canvas,
+                                model_render_mode,
+                                None,
+                                paper_space_last,
+                            );
+                            let found = with_edges && primitive.plot_with_vector_edges(instance);
+                            (primitive, found)
+                        };
+                        let (primitive, found) = build(edges.is_some());
+                        let rendered = super::offscreen_gpu::render_primitive_rgba_with_depth(
+                            primitive,
+                            tile_w,
+                            tile_h,
+                            clear_color,
+                            found.then_some(instance),
+                        );
+                        if rendered.is_err() && found {
+                            // The depth readback is what failed, maybe.
+                            log::warn!("shaded viewport plot depth readback failed; plotting the raster alone");
+                            raster_alone = true;
+                            break 'tiles;
+                        }
+                        let rendered = match rendered {
+                            Ok(rendered) => rendered,
+                            Err(error) => {
+                                log::warn!("shaded viewport plot raster failed: {error}");
+                                failed = true;
+                                break 'tiles;
+                            }
+                        };
+                        if let Some((visibility, _)) = edges.as_mut() {
+                            match &rendered.depth {
+                                Some(depth) => visibility.resolve_tile(&DepthTile {
+                                    depth: &depth.depth,
+                                    width: depth.width,
+                                    height: depth.height,
+                                    stride: depth.width,
+                                    origin: [
+                                        i64::from(col) + i64::from(depth.origin[0]),
+                                        i64::from(row) + i64::from(depth.origin[1]),
+                                    ],
+                                }),
+                                // No depth to hide edges by, as in a style that
+                                // draws its faces see-through.
+                                None if found => {
+                                    raster_alone = true;
+                                    break 'tiles;
+                                }
+                                None => {}
+                            }
+                        }
+                        let image = rendered.image;
+                        for y in 0..tile_h.min(image.height()) {
+                            let source = (y * image.width()) as usize * 4;
+                            let target = ((row + y) * w + col) as usize * 4;
+                            let len = tile_w.min(image.width()) as usize * 4;
+                            pixels[target..target + len].copy_from_slice(&image.as_raw()[source..source + len]);
+                        }
+                    }
+                }
+                if !raster_alone {
+                    break;
+                }
+                edges = None;
+            }
+            if failed {
+                continue;
+            }
+            // The GPU draws the viewport's screen border on the rectangle's
+            // edge over the white sheet; the vector plot draws the border
+            // itself when it plots.
+            paint_raster_edges(&mut pixels, w, h, SHADED_PLOT_EDGE_PX, [255; 4]);
+            let area = [rect[0], rect[1], rect[0] + f64::from(w) / per_unit, top];
+            let Some(image) = crate::scene::model::image_model::ImageModel::from_rgba_rect(pixels, w, h, area)
+            else {
+                continue;
+            };
+            let clip = vec![[rect[0], rect[1]], [rect[2], rect[1]], [rect[2], rect[3]], [rect[0], rect[3]]];
+            let edges = edges.map_or_else(Vec::new, |(visibility, sources)| {
+                vector_edge_wires(&visibility, &sources, mm_per_unit)
+            });
+            out.push(ShadedViewportPlot {
+                handle,
+                image: crate::scene::PlotImage {
+                    image,
+                    clips: vec![clip],
+                    raster_fade: 0,
+                    region_adjustments: None,
+                },
+                edges,
+            });
+        }
+        *scene.view_state.camera.borrow_mut() = original_camera;
+        out
+    }
+}
+
+/// The visible edges of a viewport as paper-space wires, one per object,
+/// coloured and weighted like its edges.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(in crate::app) fn vector_edge_wires(
+    visibility: &crate::scene::plot_edges::EdgeVisibility,
+    sources: &[crate::scene::plot_edges::PlotEdgeSource],
+    mm_per_unit: f64,
+) -> Vec<crate::scene::WireModel> {
+    let mm = 1.0 / mm_per_unit.max(1e-12);
+    let lines = visibility.polylines(sources.len(), VECTOR_EDGE_JOIN_MM * mm, VECTOR_EDGE_CHORD_MM * mm);
+    sources
+        .iter()
+        .zip(lines)
+        .filter(|(_, lines)| !lines.is_empty())
+        .map(|(source, lines)| {
+            let mut points = Vec::new();
+            for line in lines {
+                points.extend(line.into_iter().map(|[x, y]| [x, y, 0.0]));
+                points.push([f64::NAN; 3]);
+            }
+            let mut wire = crate::scene::WireModel::solid_f64(
+                source.handle.value().to_string(),
+                points,
+                source.color,
+                false,
+            );
+            wire.set_effective_layer(source.effective_layer.clone());
+            // Line weights are in screen pixels of 96 dpi.
+            wire.line_weight_px = VECTOR_EDGE_WIDTH_MM / (25.4 / 96.0);
+            wire.plot_visible = source.plot_visible;
+            wire
+        })
+        .collect()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1157,15 +1563,15 @@ mod tests {
 
             let mut off_layer = document::tables::Layer::new("OFF_L");
             off_layer.flags.off = true;
-            let _ = scene.document.layers.add(off_layer);
+            let _ = scene.session.document.layers.add(off_layer);
 
             let mut frozen_layer = document::tables::Layer::new("FROZEN_L");
             frozen_layer.flags.frozen = true;
-            let _ = scene.document.layers.add(frozen_layer);
+            let _ = scene.session.document.layers.add(frozen_layer);
 
             let mut dp_layer = document::tables::Layer::new("Defpoints");
             dp_layer.is_plottable = false;
-            let _ = scene.document.layers.add(dp_layer);
+            let _ = scene.session.document.layers.add(dp_layer);
 
             let mut off_line = document::entities::Line::from_points(
                 document::types::Vector3::new(5.0, 5.0, 0.0),
@@ -1252,18 +1658,18 @@ mod tests {
         let idx = app.active_tab;
         {
             let scene = &mut app.tabs[idx].scene;
-            scene.deselect_all();
+            scene.session.deselect_all();
             scene.select_entity(line_handle, false);
             {
-                let mut cam = scene.camera.borrow_mut();
+                let mut cam = scene.view_state.camera.borrow_mut();
                 cam.target = glam::DVec3::new(17.5, -9.25, 0.0);
                 cam.distance = 123.0;
             }
-            scene.camera_generation += 7;
+            scene.epochs.camera_generation += 7;
         }
-        let orig_cam_target = app.tabs[idx].scene.camera.borrow().target;
-        let orig_cam_distance = app.tabs[idx].scene.camera.borrow().distance;
-        let orig_cam_gen = app.tabs[idx].scene.camera_generation;
+        let orig_cam_target = app.tabs[idx].scene.view_state.camera.borrow().target;
+        let orig_cam_distance = app.tabs[idx].scene.view_state.camera.borrow().distance;
+        let orig_cam_gen = app.tabs[idx].scene.epochs.camera_generation;
         let orig_selection = app.tabs[idx].scene.selected_handles_in_order();
 
         let layout_file = TempFile::new(&format!("layout1-{renderer}"), "png");
@@ -1288,10 +1694,10 @@ mod tests {
         // Verify zero live-state mutation.
         {
             let scene = &app.tabs[idx].scene;
-            assert_eq!(scene.current_layout, "Model");
-            assert_eq!(scene.camera.borrow().target, orig_cam_target);
-            assert_eq!(scene.camera.borrow().distance, orig_cam_distance);
-            assert_eq!(scene.camera_generation, orig_cam_gen);
+            assert_eq!(scene.session.current_layout, "Model");
+            assert_eq!(scene.view_state.camera.borrow().target, orig_cam_target);
+            assert_eq!(scene.view_state.camera.borrow().distance, orig_cam_distance);
+            assert_eq!(scene.epochs.camera_generation, orig_cam_gen);
             assert_eq!(scene.selected_handles_in_order(), orig_selection);
         }
 
@@ -1319,7 +1725,7 @@ mod tests {
             request(&mut app, json!({"op": "layout_activate", "name": "Layout1"}))["ok"],
             true
         );
-        app.tabs[app.active_tab].scene.deselect_all();
+        app.tabs[app.active_tab].scene.session.deselect_all();
         let _ = app.tabs[app.active_tab].scene.entity_wires();
 
         let base_file = TempFile::new(&format!("model-base-{renderer}"), "png");
@@ -1335,7 +1741,7 @@ mod tests {
             }),
         );
         assert_eq!(cap_base["ok"], true, "{cap_base}");
-        assert_eq!(app.tabs[app.active_tab].scene.current_layout, "Layout1");
+        assert_eq!(app.tabs[app.active_tab].scene.session.current_layout, "Layout1");
 
         let hl_file = TempFile::new(&format!("model-hl-{renderer}"), "png");
         let cap_hl = request(

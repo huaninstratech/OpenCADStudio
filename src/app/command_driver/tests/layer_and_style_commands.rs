@@ -14,7 +14,7 @@ mod layer_and_style_commands {
 
     fn add_layer(app: &mut OpenCADStudio, name: &str, color: document::types::Color) -> document::Handle {
         let i = app.active_tab;
-        let doc = &mut app.tabs[i].scene.document;
+        let doc = &mut app.tabs[i].scene.session.document;
         let mut layer = document::tables::Layer::new(name);
         layer.handle = doc.allocate_handle();
         layer.color = color;
@@ -32,7 +32,7 @@ mod layer_and_style_commands {
         }
         let next_id = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .filter_map(|entity| match entity {
                 document::EntityType::Viewport(vp) => Some(vp.id),
@@ -49,7 +49,7 @@ mod layer_and_style_commands {
         viewport.status = document::entities::ViewportStatusFlags::default_on();
         app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity_to_layout(document::EntityType::Viewport(Box::new(viewport)), layout)
             .expect("the layout accepts a viewport")
     }
@@ -67,7 +67,7 @@ mod layer_and_style_commands {
 
         // COLOR
         app.handle_vp_layer_override(viewport, "WALLS", Channel::Color, "3");
-        let color_overrides = app.tabs[i].scene.document.layer_viewport_overrides(
+        let color_overrides = app.tabs[i].scene.session.document.layer_viewport_overrides(
             walls,
             Kind::LayerViewportColorOverride,
         );
@@ -79,7 +79,7 @@ mod layer_and_style_commands {
 
         // LINETYPE (dashed ships in the default linetypes)
         app.handle_vp_layer_override(viewport, "WALLS", Channel::Linetype, "DASHED");
-        let line_overrides = app.tabs[i].scene.document.layer_viewport_overrides(
+        let line_overrides = app.tabs[i].scene.session.document.layer_viewport_overrides(
             walls,
             Kind::LayerViewportLinetypeOverride,
         );
@@ -88,7 +88,7 @@ mod layer_and_style_commands {
 
         // LINEWEIGHT
         app.handle_vp_layer_override(viewport, "WALLS", Channel::Lineweight, "0.53");
-        let lw_overrides = app.tabs[i].scene.document.layer_viewport_overrides(
+        let lw_overrides = app.tabs[i].scene.session.document.layer_viewport_overrides(
             walls,
             Kind::LayerViewportLineweightOverride,
         );
@@ -98,7 +98,7 @@ mod layer_and_style_commands {
 
         // ALPHA (77% transparent)
         app.handle_vp_layer_override(viewport, "WALLS", Channel::Alpha, "77");
-        let alpha_overrides = app.tabs[i].scene.document.layer_viewport_overrides(
+        let alpha_overrides = app.tabs[i].scene.session.document.layer_viewport_overrides(
             walls,
             Kind::LayerViewportAlphaOverride,
         );
@@ -115,25 +115,39 @@ mod layer_and_style_commands {
         let viewport = add_viewport(&mut app, "Sheet2");
 
         app.handle_vp_layer_override(viewport, "WALLS", Channel::Color, "not-a-color");
-        let color_overrides = app.tabs[i].scene.document.layer_viewport_overrides(
+        let color_overrides = app.tabs[i].scene.session.document.layer_viewport_overrides(
             walls,
             document::objects::KnownXRecordKind::LayerViewportColorOverride,
         );
         assert!(color_overrides.is_empty(), "{color_overrides:?}");
 
         app.handle_vp_layer_override(viewport, "WALLS", Channel::Linetype, "NoSuchLinetype");
-        let lt_overrides = app.tabs[i].scene.document.layer_viewport_overrides(
+        let lt_overrides = app.tabs[i].scene.session.document.layer_viewport_overrides(
             walls,
             document::objects::KnownXRecordKind::LayerViewportLinetypeOverride,
         );
         assert!(lt_overrides.is_empty(), "{lt_overrides:?}");
 
         app.handle_vp_layer_override(viewport, "WALLS", Channel::Alpha, "99");
-        let alpha_overrides = app.tabs[i].scene.document.layer_viewport_overrides(
+        let alpha_overrides = app.tabs[i].scene.session.document.layer_viewport_overrides(
             walls,
             document::objects::KnownXRecordKind::LayerViewportAlphaOverride,
         );
         assert!(alpha_overrides.is_empty(), "{alpha_overrides:?}");
+
+        let weights = |app: &OpenCADStudio| {
+            app.tabs[i].scene.session.document.layer_viewport_overrides(
+                walls,
+                document::objects::KnownXRecordKind::LayerViewportLineweightOverride,
+            )
+        };
+        app.handle_vp_layer_override(viewport, "WALLS", Channel::Lineweight, "thick");
+        assert!(weights(&app).is_empty(), "{:?}", weights(&app));
+        app.handle_vp_layer_override(viewport, "WALLS", Channel::Lineweight, "bylayer");
+        assert_eq!(
+            weights(&app),
+            vec![(viewport, document::objects::XRecordValue::Int32(-1))]
+        );
     }
 
     #[test]
@@ -150,12 +164,12 @@ mod layer_and_style_commands {
         let global = app
             .tabs[i]
             .scene
-            .document
+            .session.document
             .layers
             .get("WALLS")
             .expect("the layer exists");
         assert!(!global.flags.frozen, "the layer itself must stay thawed");
-        let frozen_of = |app: &OpenCADStudio, handle: document::Handle| match app.tabs[i].scene.document.get_entity(handle) {
+        let frozen_of = |app: &OpenCADStudio, handle: document::Handle| match app.tabs[i].scene.session.document.get_entity(handle) {
             Some(document::EntityType::Viewport(vp)) => vp.frozen_layers.clone(),
             other => panic!("expected a viewport, got {other:?}"),
         };
@@ -174,6 +188,52 @@ mod layer_and_style_commands {
             !frozen_of(&app, viewport).contains(&walls),
             "viewport 1 is thawed again"
         );
+    }
+
+    #[test]
+    fn vplayer_takes_quoted_names_lists_and_wildcards() {
+        use document::objects::KnownXRecordKind as Kind;
+
+        let mut app = new_app();
+        let i = app.active_tab;
+        let red = document::types::Color::Index(1);
+        let names = ["ZONE A", "ZONE B", "PIPES", "WALLS"];
+        let layers = names.map(|name| add_layer(&mut app, name, red));
+        let viewport = add_viewport(&mut app, "Sheet4");
+        let frozen = |app: &OpenCADStudio| match app.tabs[i].scene.session.document.get_entity(viewport) {
+            Some(document::EntityType::Viewport(vp)) => layers.map(|layer| vp.frozen_layers.contains(&layer)),
+            other => panic!("expected a viewport, got {other:?}"),
+        };
+        let run = |app: &mut OpenCADStudio, line: &str| {
+            use crate::command::{result::DocumentEdit, CadCommand, CmdResult};
+            let step = crate::modules::layout::vplayer::VplayerCommand::new(viewport).on_text_input(line);
+            match step {
+                Some(CmdResult::Edit(DocumentEdit::VpLayerUpdate { vp_handle, freeze, thaw })) => {
+                    app.handle_vp_layer_update(vp_handle, freeze, thaw)
+                }
+                Some(CmdResult::Edit(DocumentEdit::VpLayerOverride { vp_handle, layer, channel, value })) => {
+                    app.handle_vp_layer_override(vp_handle, &layer, channel, &value)
+                }
+                _ => panic!("{line}: no edit"),
+            }
+        };
+
+        run(&mut app, r#"F "zone a" PIPES"#);
+        assert_eq!(frozen(&app), [true, false, true, false]);
+        run(&mut app, "T *");
+        assert_eq!(frozen(&app), [false; 4]);
+        run(&mut app, "F zone*,walls");
+        assert_eq!(frozen(&app), [true, true, false, true]);
+
+        run(&mut app, r#"COLOR "ZONE ?" 8"#);
+        let coloured = layers.map(|layer| {
+            let document = &app.tabs[i].scene.session.document;
+            document.layer_viewport_overrides(layer, Kind::LayerViewportColorOverride).len()
+        });
+        assert_eq!(coloured, [1, 1, 0, 0]);
+
+        run(&mut app, "F NOSUCH");
+        assert!(out_text(&app).contains("no layer named \"NOSUCH\""), "{}", out_text(&app));
     }
 
     #[test]
@@ -218,7 +278,7 @@ mod layer_and_style_commands {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .header
                 .current_dimstyle_name,
             "SHEET-1-50"
@@ -227,7 +287,7 @@ mod layer_and_style_commands {
         let _ = app.run_command_line("DIMLINEAR 0,0 10,0 5,2");
         let dimension = app.tabs[i]
             .scene
-            .document
+            .session.document
             .entities()
             .find_map(|entity| match entity {
                 document::EntityType::Dimension(dimension) => Some(dimension),
@@ -249,7 +309,7 @@ mod layer_and_style_commands {
         let mut app = new_app();
         let i = app.active_tab;
         {
-            let doc = &mut app.tabs[i].scene.document;
+            let doc = &mut app.tabs[i].scene.session.document;
             let mut record = document::tables::BlockRecord::new("VALVE");
             record.handle = doc.allocate_handle();
             let owner = record.handle;
@@ -279,7 +339,7 @@ mod layer_and_style_commands {
         let _ = app.feed_active_cmd("GATE-VALVE");
         let out = out_text(&app);
         assert!(out.contains("RENAME"), "{out}");
-        let doc = &app.tabs[i].scene.document;
+        let doc = &app.tabs[i].scene.session.document;
         assert!(doc.block_records.get("VALVE").is_none(), "old name is gone");
         assert!(
             doc.block_records.get("GATE-VALVE").is_some(),
@@ -303,7 +363,7 @@ mod layer_and_style_commands {
         let mut app = new_app();
         let i = app.active_tab;
         {
-            let doc = &mut app.tabs[i].scene.document;
+            let doc = &mut app.tabs[i].scene.session.document;
             let mut record = document::tables::BlockRecord::new("VALVE");
             record.handle = doc.allocate_handle();
             doc.block_records.add(record).unwrap();
@@ -318,7 +378,7 @@ mod layer_and_style_commands {
         assert!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .block_records
                 .contains("VALVE"),
             "the empty input leaves the definition alone"
@@ -348,7 +408,7 @@ mod layer_and_style_commands {
         assert!(out.contains("DIMTXT = 3"), "{out}");
         let style = app.tabs[i]
             .scene
-            .document
+            .session.document
             .dim_styles
             .get("ISO-25")
             .expect("ISO-25 exists");
@@ -361,7 +421,7 @@ mod layer_and_style_commands {
         let i = app.active_tab;
         let before = app.tabs[i]
             .scene
-            .document
+            .session.document
             .dim_styles
             .get("ISO-25")
             .unwrap()
@@ -372,7 +432,7 @@ mod layer_and_style_commands {
         assert!(out.contains("must be greater than 0"), "{out}");
         let after = app.tabs[i]
             .scene
-            .document
+            .session.document
             .dim_styles
             .get("ISO-25")
             .unwrap()
@@ -386,7 +446,7 @@ mod layer_and_style_commands {
         assert_eq!(
             app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .dim_styles
                 .get("ISO-25")
                 .unwrap()
@@ -409,14 +469,14 @@ mod layer_and_style_commands {
         assert!(app
             .tabs[i]
             .scene
-            .document
+            .session.document
             .dim_styles
             .get("SHEET-1-50")
             .is_none());
         assert!(app
             .tabs[i]
             .scene
-            .document
+            .session.document
             .dim_styles
             .contains("SHEET_1_50"));
 
@@ -428,7 +488,7 @@ mod layer_and_style_commands {
         assert!(app
             .tabs[i]
             .scene
-            .document
+            .session.document
             .dim_styles
             .contains("SHEET_1_50"), "the current style is not deleted");
 
@@ -439,7 +499,7 @@ mod layer_and_style_commands {
         assert!(!app
             .tabs[i]
             .scene
-            .document
+            .session.document
             .dim_styles
             .contains("SHEET_1_50"));
     }

@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::app::{Message, OpenCADStudio, PendingExternalChange, SaveContinuation, SavePurpose};
+use crate::ui::messages::ExternalChangeMsg;
 
 /// The file the reload is told to read back, gone whatever the test does
 /// next — including a failing assert.
@@ -50,7 +51,7 @@ fn reloading_forgets_the_places_the_replaced_drawing_remembered() {
     let temp =
         TempFile(std::env::temp_dir().join(format!("open_cad_studio_reload_{reloaded_id}.dxf")));
     std::fs::write(&temp.0, b"").expect("the file the reload reads back");
-    app.pending_external_change = Some(PendingExternalChange {
+    app.pending.pending_external_change = Some(PendingExternalChange {
         tab_id: reloaded_id,
         path: temp.0.clone(),
         version: document::DxfVersion::AC1027,
@@ -59,7 +60,7 @@ fn reloading_forgets_the_places_the_replaced_drawing_remembered() {
         set_current_path: true,
     });
 
-    let _ = app.update(Message::ExternalChangeReload);
+    let _ = app.update(Message::ExternalChange(ExternalChangeMsg::Reload));
 
     assert_ne!(
         app.tabs[i].id, reloaded_id,

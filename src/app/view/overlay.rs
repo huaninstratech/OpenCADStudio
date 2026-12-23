@@ -1,4 +1,5 @@
 use super::super::Message;
+use crate::scene::pick::selection_state::MenuPlacement;
 mod mtext_menu;
 #[cfg(test)]
 mod mtext_tests;
@@ -22,6 +23,14 @@ use iced::widget::{
 use iced::{
     Background, Border, Color, Element, Event, Fill, Length, Rectangle, Size, Theme, Vector,
 };
+use crate::app::update::qselect::QSelectMsg;
+use crate::ui::messages::MTextMsg;
+use crate::ui::messages::SnapMsg;
+use crate::ui::messages::TableMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::TextInlineMsg;
+use crate::ui::messages::ColorWindowMsg;
+use crate::ui::messages::ContextMenuMsg;
 
 pub(super) fn position_canvas_overlay<'a>(
     anchor: iced::Point,
@@ -51,8 +60,8 @@ pub(super) fn text_inline_overlay(
     let field_w = (240.0 * ed.font_px / 13.0).min((cw - 20.0).max(240.0));
     let field = text_input(t!("Text").as_ref(), &ed.value)
         .id(iced::widget::Id::new(TEXT_INLINE_ID))
-        .on_input(Message::TextInlineInput)
-        .on_submit(Message::TextInlineOk)
+        .on_input(|v0| Message::TextInline(TextInlineMsg::Input(v0)))
+        .on_submit(Message::TextInline(TextInlineMsg::Ok))
         .padding(6)
         .size(ed.font_px)
         .width(iced::Length::Fixed(field_w));
@@ -103,6 +112,9 @@ const MTEXT_EDITOR_MIN_SIZE: Size = Size::new(900.0, 370.0);
 struct MTextPreview {
     /// Disconnected polylines as (x, y) world points + colour (NaN-split done).
     segments: Vec<(Vec<(f32, f32)>, Color, f32)>,
+    /// Filled glyph triangles of TrueType text (three points each) and their
+    /// colour; the outline strokes alone left the letters hollow.
+    fills: Vec<(Vec<(f32, f32)>, Color)>,
     /// Per-visible-character boxes (world frame) for click-to-select.
     boxes: Vec<crate::entities::text_support::GlyphBox>,
     /// Current selection as a visible-char range.
@@ -118,6 +130,9 @@ struct MTextPreview {
     content_h: f32,
     /// The box-width ruler above the text; absent on a turned preview.
     ruler: Option<BoxRuler>,
+    /// The caret paragraph's tab stops on the ruler: kind (`L`, `C`, `R`,
+    /// `D`) and distance from the box's left edge, in layout units.
+    tabs: Vec<(char, f32)>,
     /// The text's rotation (cos, sin). Strokes and glyph boxes are laid out
     /// upright; the preview turns them only when drawing, and turns pointer
     /// positions back, so caret and selection stay in the layout frame.
@@ -281,6 +296,10 @@ impl MTextPreview {
 
 #[derive(Default)]
 struct MTextPreviewState {
+    /// The glyph strokes and fills, tessellated once per change of the text
+    /// or its placement rather than on every frame (#5070).
+    glyphs: iced::widget::canvas::Cache,
+    glyphs_key: std::cell::Cell<u64>,
     dragging: bool,
     /// A ruler drag: where it started (px) and the box width then.
     width_drag: Option<(f32, f32)>,
@@ -332,9 +351,9 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     if self.cell.is_some_and(|cell| !cell.contains(p)) {
                         return Some(
                             Action::publish(if self.inplace {
-                                Message::MTextOk
+                                Message::MText(MTextMsg::Ok)
                             } else {
-                                Message::TableEditorClick(p)
+                                Message::Table(TableMsg::EditorClick(p))
                             })
                             .and_capture(),
                         );
@@ -349,14 +368,14 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     }
                     state.dragging = true;
                     let off = self.offset_at(p);
-                    return Some(Action::publish(Message::MTextSelStart(off)).and_capture());
+                    return Some(Action::publish(Message::MText(MTextMsg::SelStart(off))).and_capture());
                 }
             }
             Event::Mouse(Me::ButtonPressed(Button::Right)) if self.inplace => {
                 let p = cursor.position_in(bounds)?;
                 if self.cell.is_some_and(|cell| cell.contains(p)) {
                     let off = self.offset_at(p);
-                    return Some(Action::publish(Message::MTextContextOpen(p, off)).and_capture());
+                    return Some(Action::publish(Message::MText(MTextMsg::ContextOpen(p, off))).and_capture());
                 }
             }
             Event::Mouse(Me::CursorMoved { .. }) => {
@@ -365,9 +384,9 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     let (x, y) = self.cell?.unproject(point);
                     let (_, y) = turn((self.rotation.0, -self.rotation.1), x, y);
                     return Some(
-                        Action::publish(Message::MTextHeightDrag(Some(f64::from(
+                        Action::publish(Message::MText(MTextMsg::HeightDrag(Some(f64::from(
                             (height + start - y).max(0.001),
-                        ))))
+                        )))))
                         .and_capture(),
                     );
                 }
@@ -380,25 +399,25 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     } else {
                         self.dragged_width(width, point.x - start)?
                     };
-                    return Some(Action::publish(Message::MTextBoxDrag(Some(width))).and_capture());
+                    return Some(Action::publish(Message::MText(MTextMsg::BoxDrag(Some(width)))).and_capture());
                 }
                 if state.dragging {
                     if let Some(p) = cursor.position_in(bounds) {
                         let off = self.offset_at(p);
-                        return Some(Action::publish(Message::MTextSelTo(off)));
+                        return Some(Action::publish(Message::MText(MTextMsg::SelTo(off))));
                     }
                 }
             }
             Event::Mouse(Me::ButtonReleased(Button::Left)) => {
                 if state.height_drag.take().is_some() {
-                    return Some(Action::publish(Message::MTextHeightDrag(None)).and_capture());
+                    return Some(Action::publish(Message::MText(MTextMsg::HeightDrag(None))).and_capture());
                 }
                 if state.width_drag.take().is_some() {
-                    return Some(Action::publish(Message::MTextBoxDrag(None)).and_capture());
+                    return Some(Action::publish(Message::MText(MTextMsg::BoxDrag(None))).and_capture());
                 }
                 if state.dragging {
                     state.dragging = false;
-                    return Some(Action::publish(Message::MTextSelEnd).and_capture());
+                    return Some(Action::publish(Message::MText(MTextMsg::SelEnd)).and_capture());
                 }
             }
             _ => {}
@@ -441,7 +460,7 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
 
     fn draw(
         &self,
-        _state: &MTextPreviewState,
+        state: &MTextPreviewState,
         renderer: &iced::Renderer,
         theme: &Theme,
         bounds: iced::Rectangle,
@@ -460,7 +479,9 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
             });
             frame.fill(
                 &outline,
-                if self.inplace && self.background {
+                if let Some(fill) = cell.fill {
+                    fill
+                } else if self.inplace && self.background {
                     // Show Background: the box is filled, the drawing behind
                     // it hidden.
                     theme.palette().background.weak.color
@@ -475,9 +496,15 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
             );
             frame.stroke(
                 &outline,
-                Stroke::default()
+                Stroke {
+                    line_dash: iced::widget::canvas::LineDash {
+                        segments: if cell.fill.is_some() { &[4.0, 3.0] } else { &[] },
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                }
                     .with_color(theme.palette().primary.base.color)
-                    .with_width(2.0),
+                    .with_width(if cell.fill.is_some() { 1.0 } else { 2.0 }),
             );
         }
         if self.inplace {
@@ -503,6 +530,11 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                             p.move_to(point);
                             p.line_to(point + normal * if i % 5 == 0 { 7.0 } else { 3.5 });
                         }
+                        let span = (ruler.right - ruler.left).max(f32::EPSILON);
+                        for &(kind, at) in self.tabs.iter().filter(|(_, at)| *at <= span) {
+                            let base = a + edge * (at / span) + normal * 13.0;
+                            tab_mark(p, kind, base, normal * 6.0, along * 4.0);
+                        }
                     });
                     frame.stroke(
                         &ruler_line,
@@ -510,13 +542,27 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                             .with_color(theme.palette().primary.base.color)
                             .with_width(1.0),
                     );
+                    // Over the drawing (a white sheet, a dark model) the theme's
+                    // text colour can vanish; the ruler's own colour reads on
+                    // both.
+                    let see_through = self.drawing_shows_through();
+                    let label_color = if see_through {
+                        theme.palette().primary.base.color
+                    } else {
+                        theme.palette().background.base.text
+                    };
+                    let handle_color = if see_through {
+                        theme.palette().primary.base.color
+                    } else {
+                        Color::WHITE
+                    };
                     let labels = (length / 70.0).floor().clamp(1.0, 12.0) as usize;
                     for i in 0..=labels {
                         let fraction = i as f32 / labels as f32;
                         frame.fill_text(iced::widget::canvas::Text {
                             content: format!("{:.1}", (ruler.right - ruler.left) * fraction),
                             position: a + edge * fraction + normal * 24.0,
-                            color: theme.palette().background.base.text,
+                            color: label_color,
                             size: iced::Pixels(9.0),
                             ..Default::default()
                         });
@@ -525,7 +571,7 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     frame.fill_rectangle(
                         handle - iced::Vector::new(4.0, 4.0),
                         iced::Size::new(8.0, 8.0),
-                        Color::WHITE,
+                        handle_color,
                     );
                     let a = cell.corners[2];
                     let b = cell.corners[3];
@@ -533,7 +579,7 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     frame.fill_rectangle(
                         bottom - iced::Vector::new(4.0, 4.0),
                         iced::Size::new(8.0, 8.0),
-                        Color::WHITE,
+                        handle_color,
                     );
                 }
             }
@@ -603,19 +649,92 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                 );
             }
         }
-        for (seg, col, width) in &self.segments {
-            if seg.len() < 2 {
-                continue;
-            }
-            let path = Path::new(|p| {
-                p.move_to(map(seg[0].0, seg[0].1));
-                for &(x, y) in &seg[1..] {
-                    p.line_to(map(x, y));
+        let shows_through = self.drawing_shows_through();
+        // The glyphs are cached: rebuilding their paths every frame (each
+        // caret blink and mouse move) made a text of a few lines crawl.
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::hash::DefaultHasher::new();
+            for (tris, col) in &self.fills {
+                for (x, y) in tris {
+                    (x.to_bits(), y.to_bits()).hash(&mut h);
                 }
-            });
-            let col = readable_on(*col, theme.palette().background.base);
-            frame.stroke(&path, Stroke::default().with_color(col).with_width(*width));
+                [col.r, col.g, col.b].map(f32::to_bits).hash(&mut h);
+            }
+            for (seg, col, width) in &self.segments {
+                for (x, y) in seg {
+                    (x.to_bits(), y.to_bits()).hash(&mut h);
+                }
+                [col.r, col.g, col.b, *width].map(f32::to_bits).hash(&mut h);
+            }
+            for corner in self.cell.iter().flat_map(|cell| cell.corners) {
+                (corner.x.to_bits(), corner.y.to_bits()).hash(&mut h);
+            }
+            [
+                self.minx,
+                self.miny,
+                self.scale,
+                self.content_h,
+                self.rotation.0,
+                self.rotation.1,
+                bounds.width,
+                bounds.height,
+            ]
+            .map(f32::to_bits)
+            .hash(&mut h);
+            let base = theme.palette().background.base;
+            [base.color.r, base.color.g, base.color.b, base.text.r, base.text.g, base.text.b]
+                .map(f32::to_bits)
+                .hash(&mut h);
+            (shows_through, self.ruler.is_some()).hash(&mut h);
+            h.finish()
+        };
+        if state.glyphs_key.replace(key) != key {
+            state.glyphs.clear();
         }
+        let glyphs = state.glyphs.draw(renderer, bounds.size(), |glyph_frame| {
+            for (tris, col) in &self.fills {
+                let col = if shows_through {
+                    *col
+                } else {
+                    readable_on(*col, theme.palette().background.base)
+                };
+                let path = Path::new(|p| {
+                    for t in tris.chunks_exact(3) {
+                        p.move_to(map(t[0].0, t[0].1));
+                        p.line_to(map(t[1].0, t[1].1));
+                        p.line_to(map(t[2].0, t[2].1));
+                        p.close();
+                    }
+                });
+                glyph_frame.fill(&path, col);
+            }
+            for (seg, col, width) in &self.segments {
+                if seg.len() < 2 {
+                    continue;
+                }
+                let path = Path::new(|p| {
+                    p.move_to(map(seg[0].0, seg[0].1));
+                    for &(x, y) in &seg[1..] {
+                        p.line_to(map(x, y));
+                    }
+                });
+                // Where the drawing shows through the editor the strokes already
+                // carry colours for its background (the sheet in a layout); only
+                // an editor with a surface of its own needs them made readable on
+                // the theme.
+                let col = if shows_through {
+                    *col
+                } else {
+                    readable_on(*col, theme.palette().background.base)
+                };
+                glyph_frame.stroke(&path, Stroke::default().with_color(col).with_width(*width));
+            }
+        });
+        let mut layers = vec![
+            std::mem::replace(&mut frame, Frame::new(renderer, bounds.size())).into_geometry(),
+            glyphs,
+        ];
         if let Some(ruler) = self.ruler.filter(|_| !self.inplace) {
             // The box width: a rule between the box edges with end ticks and
             // a handle on the edge that moves.
@@ -628,6 +747,17 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                 for x in [l, r] {
                     p.move_to(iced::Point::new(x, 4.0));
                     p.line_to(iced::Point::new(x, MTEXT_RULER_H - 4.0));
+                }
+                for &(kind, at) in &self.tabs {
+                    let x = map(ruler.left + at, 0.0).x;
+                    let base = iced::Point::new(x, MTEXT_RULER_H - 2.0);
+                    tab_mark(
+                        p,
+                        kind,
+                        base,
+                        iced::Vector::new(0.0, -6.0),
+                        iced::Vector::new(4.0, 0.0),
+                    );
                 }
             });
             frame.stroke(&rule, Stroke::default().with_color(color).with_width(1.0));
@@ -667,21 +797,27 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                     .with_width(1.5),
             );
         } else if collapsed {
+            // The caret spans the line's band, the height the selection
+            // highlight fills, not the glyph's own box (#5070).
+            let band = |b| line_band(&self.boxes, b);
             let bar = if let Some(b) = self.boxes.iter().find(|b| b.vis == self.caret) {
                 let cx = if b.is_rtl { b.xmax } else { b.xmin };
-                Some((cx, b.ymin, b.ymax))
+                let (low, high) = band(b);
+                Some((cx, low, high))
             } else if self.caret > 0 {
                 self.boxes
                     .iter()
                     .find(|b| b.vis == self.caret - 1)
                     .map(|b| {
                         let cx = if b.is_rtl { b.xmin } else { b.xmax };
-                        (cx, b.ymin, b.ymax)
+                        let (low, high) = band(b);
+                        (cx, low, high)
                     })
             } else {
                 self.boxes.first().map(|b| {
                     let cx = if b.is_rtl { b.xmax } else { b.xmin };
-                    (cx, b.ymin, b.ymax)
+                    let (low, high) = band(b);
+                    (cx, low, high)
                 })
             };
             if let Some((cx, y0, y1)) = bar {
@@ -699,7 +835,8 @@ impl iced::widget::canvas::Program<Message> for MTextPreview {
                 );
             }
         }
-        vec![frame.into_geometry()]
+        layers.push(frame.into_geometry());
+        layers
     }
 }
 
@@ -715,11 +852,59 @@ fn ed_marks(ed: &super::super::mtext_editor::MTextEditorState) -> Vec<(usize, us
 }
 
 /// The fields the editor shades, when FIELDDISPLAY is on.
-fn ed_fields(ed: &super::super::mtext_editor::MTextEditorState) -> Vec<(usize, usize)> {
-    if crate::entities::field::display() {
+fn ed_fields(
+    ed: &super::super::mtext_editor::MTextEditorState,
+    field_display: bool,
+) -> Vec<(usize, usize)> {
+    if field_display {
         ed.field_shading()
     } else {
         Vec::new()
+    }
+}
+
+/// The caret paragraph's tab stops, for the ruler.
+fn ed_tabs(ed: &super::super::mtext_editor::MTextEditorState) -> Vec<(char, f32)> {
+    use document::entities::mtext_format::TabStop;
+    let h = ed.height_value();
+    ed.caret_paragraph_props()
+        .tab_stops
+        .iter()
+        .map(|tab| {
+            let kind = match tab {
+                TabStop::Left(_) => 'L',
+                TabStop::Center(_) => 'C',
+                TabStop::Right(_) => 'R',
+                TabStop::Decimal(_) | TabStop::DecimalWithCharacter { .. } => 'D',
+            };
+            (kind, (tab.position() * h) as f32)
+        })
+        .collect()
+}
+
+/// A tab-stop mark at `base`: a stem along `up` with a foot along `along`
+/// on the side the text runs from it (both sides for centre and decimal,
+/// which adds a dot).
+fn tab_mark(
+    p: &mut iced::widget::canvas::path::Builder,
+    kind: char,
+    base: iced::Point,
+    up: iced::Vector,
+    along: iced::Vector,
+) {
+    p.move_to(base);
+    p.line_to(base + up);
+    let (back, ahead) = match kind {
+        'L' => (0.0, 1.0),
+        'R' => (1.0, 0.0),
+        _ => (1.0, 1.0),
+    };
+    p.move_to(base - along * back);
+    p.line_to(base + along * ahead);
+    if kind == 'D' {
+        let dot = base + up * 0.5 + along * 0.6;
+        p.move_to(dot);
+        p.line_to(dot + along * 0.3);
     }
 }
 
@@ -728,6 +913,16 @@ fn ed_highlight() -> Option<Color> {
     crate::app::mtext_prefs::prefs()
         .highlight
         .map(|[r, g, b]| Color::from_rgb8(r, g, b))
+}
+
+impl MTextPreview {
+    /// The editor box is not filled opaquely, so the drawing is seen behind
+    /// the text (matches the fill chosen in `draw`).
+    fn drawing_shows_through(&self) -> bool {
+        self.cell.is_some()
+            && !(self.inplace && self.background)
+            && (self.translucent || !self.inplace)
+    }
 }
 
 fn readable_on(col: Color, background: iced::theme::palette::Pair) -> Color {
@@ -773,15 +968,43 @@ fn mtext_preview_segments(
     out
 }
 
+/// The fill triangles of the preview (TrueType glyphs), in the preview's
+/// world frame like [`mtext_preview_segments`]. SHX text has none.
+fn mtext_preview_fills(
+    ed: &super::super::mtext_editor::MTextEditorState,
+) -> Vec<(Vec<(f32, f32)>, Color)> {
+    ed.preview_wires
+        .iter()
+        .filter(|w| w.fill_tris.len() >= 3)
+        .map(|w| {
+            let col = Color {
+                r: w.color[0],
+                g: w.color[1],
+                b: w.color[2],
+                a: 1.0,
+            };
+            let tris = w
+                .fill_tris
+                .chunks_exact(3)
+                .filter(|t| t.iter().all(|p| p[0].is_finite() && p[1].is_finite()))
+                .flat_map(|t| t.iter().map(|p| (p[0], p[1])))
+                .collect();
+            (tris, col)
+        })
+        .collect()
+}
+
 /// The existing text surface projected into a table cell at drawing scale.
 pub(super) fn table_cell_editor_overlay(
     ed: &super::super::mtext_editor::MTextEditorState,
     cell: super::super::table_cell_edit::CellCanvas,
     size: (f32, f32),
+    field_display: bool,
 ) -> Element<'static, Message> {
     let angle = ed.rotation_input_value().unwrap_or(0.0) as f32;
     let prog = MTextPreview {
         segments: mtext_preview_segments(ed),
+        fills: mtext_preview_fills(ed),
         boxes: ed.glyph_boxes.clone(),
         sel: ed.sel,
         caret: ed.caret,
@@ -791,18 +1014,34 @@ pub(super) fn table_cell_editor_overlay(
         scale: 1.0,
         content_h: size.1,
         ruler: None,
+        tabs: Vec::new(),
         rotation: (angle.cos(), angle.sin()),
         cell: Some(cell),
         inplace: false,
         translucent: false,
         marks: ed_marks(ed),
-        fields: ed_fields(ed),
+        fields: ed_fields(ed, field_display),
         highlight: ed_highlight(),
         background: false,
     };
     crate::ui::ime_zone::ime_zone(
         iced::widget::canvas(prog).width(size.0).height(size.1),
-        Message::CommandAppendChar,
+        |v0| Message::CommandLine(CommandLineMsg::AppendChar(v0)),
+    )
+}
+
+/// The screen axes of one drawing unit along X and Y (`x`, `y`, pixels, y
+/// down) made level on the screen, at the same size and handedness: the
+/// frame the in-place editor lays a text out in when it is not WYSIWYG
+/// (MTEXTFIXED 2). In a view turned about Z (DVIEW twist, a turned UCS
+/// view) the drawing's X is not across the screen, and a level text was
+/// shown turned with it.
+pub(super) fn level_on_screen(x: Vector, y: Vector) -> (Vector, Vector) {
+    let size = x.x.hypot(x.y);
+    let mirrored = x.x * y.y - x.y * y.x > 0.0;
+    (
+        Vector::new(size, 0.0),
+        Vector::new(0.0, if mirrored { size } else { -size }),
     )
 }
 
@@ -823,12 +1062,13 @@ fn with_editor_menus<'a>(
     cell: super::super::table_cell_edit::CellCanvas,
     angle: f32,
     bottom_inset: f32,
+    toolbar_setting_on: bool,
     surface: Element<'a, Message>,
 ) -> Element<'a, Message> {
     let (sin, cos) = angle.sin_cos();
     let place = |u: f32, v: f32| cell.project(u * cos - v * sin, u * sin + v * cos);
     let tag = mtext_menu::context::smart_tag(ed, place);
-    let menu = mtext_menu::context::context_menu(ed);
+    let menu = mtext_menu::context::context_menu(ed, toolbar_setting_on);
     if tag.is_none() && menu.is_none() {
         return surface;
     }
@@ -840,8 +1080,8 @@ fn with_editor_menus<'a>(
         layers = layers
             .push(
                 mouse_area(iced::widget::Space::new().width(Fill).height(Fill))
-                    .on_press(Message::MTextContextClose)
-                    .on_right_press(Message::MTextContextClose),
+                    .on_press(Message::MText(MTextMsg::ContextClose))
+                    .on_right_press(Message::MText(MTextMsg::ContextClose)),
             )
             .push(position_canvas_overlay_clamped(at, bottom_inset, Vector::ZERO, panel));
     }
@@ -855,11 +1095,14 @@ pub(super) fn mtext_inplace_overlay<'a>(
     cell: super::super::table_cell_edit::CellCanvas,
     size: (f32, f32),
     show_toolbar: bool,
+    toolbar_setting_on: bool,
+    field_display: bool,
     bottom_inset: f32,
 ) -> Element<'a, Message> {
     let angle = editor_angle(ed);
     let prog = MTextPreview {
         segments: mtext_preview_segments(ed),
+        fills: mtext_preview_fills(ed),
         boxes: ed.glyph_boxes.clone(),
         sel: ed.sel,
         caret: ed.caret,
@@ -869,7 +1112,7 @@ pub(super) fn mtext_inplace_overlay<'a>(
         scale: 1.0,
         content_h: size.1,
         ruler: ed.ruler.then(|| {
-            let width = ed.rect_width as f32;
+            let width = ed.frame_width() as f32;
             let growth = ed.box_growth();
             let left = if growth == 2.0 {
                 -width * 0.5
@@ -884,24 +1127,28 @@ pub(super) fn mtext_inplace_overlay<'a>(
                 growth,
             }
         }),
+        tabs: ed_tabs(ed),
         rotation: (angle.cos(), angle.sin()),
         cell: Some(cell),
         inplace: true,
         // A multileader owns additional graphics and cannot be hidden whole.
         translucent: ed.editing.is_none() || ed.hidden_source_tab.is_some(),
         marks: ed_marks(ed),
-        fields: ed_fields(ed),
+        fields: ed_fields(ed, field_display),
         highlight: ed_highlight(),
         background: crate::app::mtext_prefs::prefs().show_background,
     };
     let surface = crate::ui::ime_zone::ime_zone(
         iced::widget::canvas(prog).width(size.0).height(size.1),
-        Message::CommandAppendChar,
+        |v0| Message::CommandLine(CommandLineMsg::AppendChar(v0)),
     );
-    let surface = with_editor_menus(ed, cell, angle, bottom_inset, surface);
+    let surface = with_editor_menus(ed, cell, angle, bottom_inset, toolbar_setting_on, surface);
     // Keep the commonly edited fields visible together on a normal viewport.
     // The first row still scrolls horizontally when the viewport is narrow.
-    let toolbar_width = size.0.min(1000.0).max(1.0);
+    // The toolbar takes the width its controls need and scrolls sideways
+    // only in a window narrower than that; this is the width it is kept
+    // inside the window by.
+    let toolbar_width = size.0.min(1200.0).max(1.0);
     // With the ribbon's Text Editor tab on show (MTEXTTOOLBAR 2), the text
     // has no toolbar of its own; a panel the tab opens shows by the text.
     if !show_toolbar {
@@ -927,18 +1174,24 @@ pub(super) fn mtext_inplace_overlay<'a>(
             .center_y(58)
             .padding([2, 3]),
     )
-    .on_press(Message::MTextToolbarGrab)
+    .on_press(Message::MText(MTextMsg::ToolbarGrab))
     .interaction(iced::mouse::Interaction::Grab);
     let toolbar = container(
         row![
             drag_handle,
-            mtext_editor_content(ed, &styles, crate::ui::modal::ModalSizing::FILL, 0.0, true,)
+            mtext_editor_content(
+                ed,
+                &styles,
+                crate::ui::modal::ModalSizing::FILL,
+                0.0,
+                true,
+                field_display,
+            )
         ]
         .spacing(2),
     )
     .style(container::bordered_box)
-    .padding(3)
-    .width(toolbar_width);
+    .padding(3);
     let x = cell
         .corners
         .iter()
@@ -963,12 +1216,14 @@ pub(super) fn mtext_inplace_overlay<'a>(
         (x + ed.toolbar_offset.x).clamp(0.0, (size.0 - toolbar_width).max(0.0)),
         (toolbar_y + ed.toolbar_offset.y).clamp(0.0, (size.1 - 100.0).max(0.0)),
     );
+    // Laid out at its own width and kept inside the canvas: a toolbar wider
+    // than the room right of the text moves left.
     mouse_area(stack![
         surface,
-        position_canvas_overlay(anchor, toolbar.into())
+        position_canvas_overlay_clamped(anchor, 0.0, Vector::ZERO, toolbar.into())
     ])
-    .on_move(Message::MTextToolbarMove)
-    .on_release(Message::MTextToolbarRelease)
+    .on_move(|v0| Message::MText(MTextMsg::ToolbarMove(v0)))
+    .on_release(Message::MText(MTextMsg::ToolbarRelease))
     .into()
 }
 
@@ -978,6 +1233,7 @@ pub(super) fn mtext_editor_overlay<'a>(
     modal_offset: iced::Vector,
     modal_resize: iced::Vector,
     modal_content_size: Option<iced::Size>,
+    field_display: bool,
 ) -> Element<'a, Message> {
     let writing_area_px = modal_content_size
         .map(|size| size.width - 2.0 * MTEXT_PREVIEW_PAD)
@@ -989,6 +1245,7 @@ pub(super) fn mtext_editor_overlay<'a>(
         crate::ui::modal::ModalSizing::INTRINSIC,
         (writing_area_px * 0.5).max(1.0),
         false,
+        field_display,
     );
     let content = mtext_editor_content(
         ed,
@@ -996,6 +1253,7 @@ pub(super) fn mtext_editor_overlay<'a>(
         crate::ui::modal::ModalSizing::FILL,
         (writing_area_px * 0.5).max(1.0),
         false,
+        field_display,
     );
     let content = crate::ui::modal::intrinsic_with_min(
         measurement,
@@ -1009,7 +1267,7 @@ pub(super) fn mtext_editor_overlay<'a>(
         iced::widget::Space::new().width(Fill).height(Fill),
         t!("Text Editor"),
         content,
-        Message::MTextOk,
+        Message::MText(MTextMsg::Ok),
         modal_offset,
         crate::ui::modal::ModalOptions::STANDARD,
     )
@@ -1022,7 +1280,7 @@ fn reset_menu(field: &'static str, value: &str) -> Element<'static, Message> {
     let row = iced::widget::mouse_area(
         container(text(crate::tf!("Reset to style ({value})")).size(12)).padding([5, 12]),
     )
-    .on_press(Message::MTextResetToStyle(field))
+    .on_press(Message::MText(MTextMsg::ResetToStyle(field)))
     .interaction(iced::mouse::Interaction::Pointer);
     container(row)
         .style(container::bordered_box)
@@ -1036,6 +1294,7 @@ fn mtext_editor_content<'a>(
     sizing: crate::ui::modal::ModalSizing,
     intrinsic_preview_height: f32,
     toolbar_only: bool,
+    field_display: bool,
 ) -> Element<'a, Message> {
     let width = sizing.width;
     let height = sizing.height;
@@ -1046,18 +1305,21 @@ fn mtext_editor_content<'a>(
     };
     use iced::widget::canvas;
 
+    // A number box whose text reads as `kind`, with the red edge and the
+    // reason while it does not read.
     let small_input = |placeholder: &'static str,
                        val: &str,
+                       kind: crate::entities::entry::EntryKind,
                        on: fn(String) -> Message,
                        w: f32|
      -> Element<'static, Message> {
-        text_input(placeholder, val)
+        let input = text_input(placeholder, val)
             .on_input(on)
-            .on_submit(Message::MTextFieldSubmit)
+            .on_submit(Message::MText(MTextMsg::FieldSubmit))
             .width(iced::Length::Fixed(w))
             .padding(3)
-            .size(12)
-            .into()
+            .size(12);
+        crate::ui::style::panel_look::number_checked(input, val, kind, text_input::default)
     };
 
     // ── Row 1: the object's own values, each labelled ──────────────────────
@@ -1135,11 +1397,11 @@ fn mtext_editor_content<'a>(
         crate::ui::dropdown_list::pick_list(Some(ed.style.clone()), style_opts, |value| {
             value.to_string()
         })
-        .on_select(Message::MTextStyle)
+        .on_select(|v0| Message::MText(MTextMsg::Style(v0)))
         .text_size(11)
         .width(iced::Length::Fixed(if toolbar_only { 82.0 } else { 96.0 }));
     let annotative = checkbox(ed.annotative)
-        .on_toggle(Message::MTextAnnotative)
+        .on_toggle(|v0| Message::MText(MTextMsg::Annotative(v0)))
         .size(14);
     // Without a font of its own the text draws with the style's, which the
     // field shows (the mark under the label says "By style").
@@ -1158,7 +1420,7 @@ fn mtext_editor_content<'a>(
         file,
         width: iced::Length::Fixed(if toolbar_only { 120.0 } else { 150.0 }),
         read_only: false,
-        on_event: Message::MTextFontPicker,
+        on_event: |v0| Message::MText(MTextMsg::FontPicker(v0)),
     });
     // Same colour picker as the Properties panel (named swatches + "More…" full
     // palette), applied to the selection or the whole text.
@@ -1170,9 +1432,9 @@ fn mtext_editor_content<'a>(
             by_block: false,
             ..Default::default()
         },
-        Message::MTextColorChanged,
-        Message::MTextColorPickerToggle,
-        Message::OpenColorWindow(crate::app::ColorPickTarget::MText, ed.whole_text_color()),
+        |v0| Message::MText(MTextMsg::ColorChanged(v0)),
+        Message::MText(MTextMsg::ColorPickerToggle),
+        Message::ColorWindow(ColorWindowMsg::OpenColorWindow(crate::app::ColorPickTarget::MText, ed.whole_text_color())),
     ))
     .width(iced::Length::Fixed(if toolbar_only {
         110.0
@@ -1193,6 +1455,7 @@ fn mtext_editor_content<'a>(
     };
     let font_origin = Some(ed.value_origin("font"));
     let height_origin = ed.height_origin();
+    let height_text = ed.height_field();
     let width_origin = Some(ed.value_origin("width"));
     let oblique_origin = Some(ed.value_origin("oblique"));
     let row1 = row![
@@ -1217,8 +1480,9 @@ fn mtext_editor_content<'a>(
                 height_origin,
                 small_input(
                     "2.5",
-                    ed.span_field("height", &ed.height),
-                    Message::MTextHeight,
+                    ed.span_field("height", &height_text),
+                    crate::entities::entry::LENGTH,
+                    |v0| Message::MText(MTextMsg::Height(v0)),
                     64.0
                 )
             )
@@ -1232,7 +1496,8 @@ fn mtext_editor_content<'a>(
                 small_input(
                     "1",
                     ed.span_field("width", &ed.width),
-                    Message::MTextWidth,
+                    crate::entities::entry::EntryKind::Scalar,
+                    |v0| Message::MText(MTextMsg::Width(v0)),
                     64.0
                 )
             )
@@ -1247,7 +1512,8 @@ fn mtext_editor_content<'a>(
                     small_input(
                         "0",
                         ed.span_field("oblique", &ed.oblique),
-                        Message::MTextOblique,
+                        crate::entities::entry::EntryKind::Angle,
+                        |v0| Message::MText(MTextMsg::Oblique(v0)),
                         52.0
                     ),
                     text("°").size(12)
@@ -1261,7 +1527,13 @@ fn mtext_editor_content<'a>(
             t!("Rotation"),
             None,
             row![
-                small_input("0", &ed.rotation, Message::MTextRotation, 52.0),
+                small_input(
+                    "0",
+                    &ed.rotation,
+                    crate::entities::entry::EntryKind::Angle,
+                    |v0| Message::MText(MTextMsg::Rotation(v0)),
+                    52.0
+                ),
                 text("°").size(12)
             ]
             .spacing(3)
@@ -1289,6 +1561,13 @@ fn mtext_editor_content<'a>(
     // ── Row 2: character formatting, undo, alignment and the menus ─────────
     // Below its full width the row scrolls sideways; the thin bar sits
     // under the controls, never over them.
+    // The floating toolbar is as wide as its controls (#5070): its rows
+    // scroll only when the window is narrower than that.
+    let row_width = if toolbar_only {
+        iced::Length::Shrink
+    } else {
+        width
+    };
     let row2 = iced::widget::scrollable(mtext_toolbar::format_row(ed))
         .id("mtext-toolbar-2")
         .direction(iced::widget::scrollable::Direction::Horizontal(
@@ -1297,7 +1576,7 @@ fn mtext_editor_content<'a>(
                 .scroller_width(4)
                 .spacing(2),
         ))
-        .width(width);
+        .width(row_width);
 
     if toolbar_only {
         let fields = scrollable(row1)
@@ -1306,7 +1585,7 @@ fn mtext_editor_content<'a>(
                     .width(3)
                     .scroller_width(3),
             ))
-            .width(width);
+            .width(row_width);
         return column![
             fields,
             row![row2, mtext_toolbar::compact_status_bar(ed)]
@@ -1314,7 +1593,6 @@ fn mtext_editor_content<'a>(
                 .align_y(iced::Alignment::Center)
         ]
         .spacing(2)
-        .width(width)
         .into();
     }
 
@@ -1386,7 +1664,7 @@ fn mtext_editor_content<'a>(
         // none (the status bar's field still sets the width). The box grows
         // from its attachment: rightwards, both ways or leftwards.
         let ruler = (rotation == (1.0, 0.0)).then(|| {
-            let width = ed.rect_width as f32;
+            let width = ed.frame_width() as f32;
             let growth = ed.box_growth();
             let (left, right) = if growth == 2.0 {
                 (-width * 0.5, width * 0.5)
@@ -1425,6 +1703,7 @@ fn mtext_editor_content<'a>(
         };
         let prog = MTextPreview {
             segments,
+            fills: mtext_preview_fills(ed),
             boxes: ed.glyph_boxes.clone(),
             sel: ed.sel,
             caret: ed.caret,
@@ -1434,12 +1713,13 @@ fn mtext_editor_content<'a>(
             scale,
             content_h,
             ruler,
+            tabs: ed_tabs(ed),
             rotation,
             cell: None,
             inplace: false,
             translucent: false,
             marks: ed_marks(ed),
-            fields: ed_fields(ed),
+            fields: ed_fields(ed, field_display),
             highlight: ed_highlight(),
             background: false,
         };
@@ -1452,7 +1732,7 @@ fn mtext_editor_content<'a>(
         use iced::widget::scrollable::{Direction, Scrollbar};
         // Typing into the preview goes through the platform input method, so
         // Chinese, Japanese and Korean text can be entered (#2231).
-        let cv = crate::ui::ime_zone::ime_zone(cv, Message::CommandAppendChar);
+        let cv = crate::ui::ime_zone::ime_zone(cv, |v0| Message::CommandLine(CommandLineMsg::AppendChar(v0)));
         container(
             iced::widget::scrollable(cv)
                 .direction(Direction::Both {
@@ -1514,6 +1794,53 @@ pub(super) fn position_canvas_overlay_clamped<'a>(
         gap: 0.0,
         offset,
         passive: false,
+        placed: None,
+        flyout_back: None,
+    })
+}
+
+/// As [`position_canvas_overlay_clamped`], fitted once: the spot is kept in
+/// `placed` and later layouts reuse it, moving the panel only as far as it
+/// must to stay inside the safe area. When the panel grows (a submenu
+/// opened) it keeps its top and becomes as tall as the room below it allows,
+/// its rows scrolling inside it, so nothing under the pointer moves.
+pub(super) fn position_canvas_overlay_placed<'a>(
+    anchor: iced::Point,
+    bottom_inset: f32,
+    offset: Vector,
+    placed: MenuPlacement,
+    panel: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(ClampedPin {
+        content: iced::widget::opaque(panel),
+        anchor,
+        bottom_inset: bottom_inset.max(0.0),
+        gap: 0.0,
+        offset,
+        passive: false,
+        placed: Some(placed),
+        flyout_back: None,
+    })
+}
+
+/// A submenu's flyout: its top at `anchor` (the menu's right edge, at the
+/// submenu's row), or left of the menu (`back` wide) when the right side
+/// has no room; moved up only as far as it must to stay on screen.
+fn position_menu_flyout<'a>(
+    anchor: iced::Point,
+    bottom_inset: f32,
+    back: f32,
+    panel: Element<'a, Message>,
+) -> Element<'a, Message> {
+    Element::new(ClampedPin {
+        content: iced::widget::opaque(panel),
+        anchor,
+        bottom_inset: bottom_inset.max(0.0),
+        gap: 0.0,
+        offset: Vector::ZERO,
+        passive: false,
+        placed: None,
+        flyout_back: Some(back),
     })
 }
 
@@ -1531,6 +1858,8 @@ pub(super) fn position_canvas_overlay_near_cursor<'a>(
         gap: 12.0,
         offset: Vector::ZERO,
         passive: false,
+        placed: None,
+        flyout_back: None,
     })
 }
 
@@ -1555,6 +1884,8 @@ pub(super) fn grip_tip_overlay<'a>(
         gap: 12.0,
         offset: Vector::ZERO,
         passive: true,
+        placed: None,
+        flyout_back: None,
     })
 }
 
@@ -1596,6 +1927,8 @@ pub(super) fn measurement_overlay<'a>(
         gap: 18.0,
         offset: Vector::ZERO,
         passive: true,
+        placed: None,
+        flyout_back: None,
     })
 }
 
@@ -1608,6 +1941,11 @@ struct ClampedPin<'a> {
     offset: Vector,
     /// Readouts prefer above the cursor and never participate in input.
     passive: bool,
+    /// Where the popup was first fitted: once set, it stays there.
+    placed: Option<MenuPlacement>,
+    /// A submenu flyout: the width of the menu it opens from, to open on
+    /// its left when the right side has no room.
+    flyout_back: Option<f32>,
 }
 
 impl Widget<Message, Theme, iced::Renderer> for ClampedPin<'_> {
@@ -1675,6 +2013,55 @@ impl Widget<Message, Theme, iced::Renderer> for ClampedPin<'_> {
         // A cursor over the command-line inset can put even the "above"
         // candidate below the safe area. Keep this passive readout inside it.
         let y = if self.passive { y.min(max_y) } else { y };
+        // A placed popup keeps its first spot (#194: it jumped when the
+        // notifications above the command line faded). Grown taller than
+        // the room below it (a submenu opened near the bottom), it keeps its
+        // top and is cut to that room, its rows scrolling inside it: moving
+        // it up put another row under the pointer, so the next click picked
+        // the wrong one (#334). Only with less than a few rows of room left
+        // does it move up.
+        const MIN_ROOM: f32 = 96.0;
+        let (x, y) = match self.placed.as_ref() {
+            Some(placed) => match placed.get() {
+                Some(at) => {
+                    let x = at.x.min(max_x).max(MARGIN);
+                    let room = max.height - bottom_inset - MARGIN - at.y;
+                    if content.height <= room || room < MIN_ROOM {
+                        (x, at.y.min(max_y).max(MARGIN))
+                    } else {
+                        node = self.content.as_widget_mut().layout(
+                            tree,
+                            renderer,
+                            &layout::Limits::new(Size::ZERO, Size::new(safe.width, room)),
+                        );
+                        (x, at.y.max(MARGIN))
+                    }
+                }
+                None => {
+                    placed.set(Some(iced::Point::new(x, y)));
+                    (x, y)
+                }
+            },
+            None => (x, y),
+        };
+        // A flyout opens right of its menu, or left of it when there is no
+        // room; it keeps its row's height and moves up only as far as it
+        // must, so the menu it opens from never moves (#334).
+        let (x, y) = match self.flyout_back {
+            Some(back) => {
+                let right = self.anchor.x;
+                let left = self.anchor.x - back - content.width;
+                let x = if right <= max_x {
+                    right
+                } else if left >= MARGIN {
+                    left
+                } else {
+                    max_x
+                };
+                (x, self.anchor.y.min(max_y).max(MARGIN))
+            }
+            None => (x, y),
+        };
         node = node.move_to(iced::Point::new(x, y));
         let size = limits.resolve(Length::Fill, Length::Fill, node.size());
         layout::Node::with_children(size, vec![node])
@@ -1786,8 +2173,6 @@ impl Widget<Message, Theme, iced::Renderer> for ClampedPin<'_> {
 /// Horizontal inset so the pointer rests inside the default row, not on the
 /// panel's border, when the menu opens.
 const MENU_CURSOR_INSET_X: f32 = 24.0;
-/// Width of the right-click menu's editor.
-const MENU_EDITOR_W: f32 = 300.0;
 /// Width of the icon gutter every row reserves so labels line up whether or
 /// not the row carries a glyph (object snaps, command icons).
 const MENU_GUTTER_W: f32 = 18.0;
@@ -1834,6 +2219,8 @@ pub(super) fn viewport_context_menu_overlay(
     bottom_inset: f32,
     menu: &ContextMenu,
     highlighted: Option<usize>,
+    placed: MenuPlacement,
+    beside: bool,
 ) -> Element<'static, Message> {
     // The kit menu's separator: a hairline centred in the separator
     // height the model counts (`MENU_SEP_H`).
@@ -1843,6 +2230,9 @@ pub(super) fn viewport_context_menu_overlay(
     // keyboard highlight lands on the same row the model counts.
     let mut sel_idx = 0usize;
     let mut items: Vec<Element<'static, Message>> = Vec::new();
+    // With `beside`, the open submenu's entries: drawn in a flyout next to
+    // the menu instead of inside it under their row.
+    let mut flyout: Vec<Element<'static, Message>> = Vec::new();
 
     for row in &menu.rows {
         match row {
@@ -1859,11 +2249,13 @@ pub(super) fn viewport_context_menu_overlay(
                 items: children,
                 open,
             } => {
-                let is_hl = highlighted == Some(sel_idx);
                 let enabled = !children.is_empty();
+                // Beside the menu, an open submenu's row stays lit while
+                // its flyout shows.
+                let is_hl = highlighted == Some(sel_idx) || (beside && *open && enabled);
                 let caret = if !enabled {
                     crate::ui::icons::themed_disabled_arrow_right(km::CARET)
-                } else if *open {
+                } else if *open && !beside {
                     crate::ui::icons::themed_arrow_down(km::CARET)
                 } else {
                     crate::ui::icons::themed_arrow_right(km::CARET)
@@ -1892,14 +2284,18 @@ pub(super) fn viewport_context_menu_overlay(
                         context_menu_row_style(theme, status, is_hl)
                     });
                 if enabled {
-                    btn = btn.on_press(Message::ContextMenuSubmenuToggle(*id));
+                    btn = btn.on_press(Message::ContextMenu(ContextMenuMsg::SubmenuToggle(*id)));
                 }
                 items.push(btn.into());
                 sel_idx += 1;
                 if *open {
                     for child in children {
                         let is_hl = highlighted == Some(sel_idx);
-                        items.push(context_menu_row(child, km::INDENT, is_hl));
+                        if beside {
+                            flyout.push(context_menu_row(child, 0.0, is_hl));
+                        } else {
+                            items.push(context_menu_row(child, km::INDENT, is_hl));
+                        }
                         sel_idx += 1;
                     }
                 }
@@ -1928,13 +2324,38 @@ pub(super) fn viewport_context_menu_overlay(
         -MENU_CURSOR_INSET_X,
         -(menu.default_row_y() + MENU_ROW_H * 0.5),
     );
-    position_canvas_overlay_clamped(pos, bottom_inset, offset, panel.into())
+    let fitted = placed.get();
+    let main = position_canvas_overlay_placed(pos, bottom_inset, offset, placed, panel.into());
+    let Some(row_y) = menu.open_submenu_row_y().filter(|_| !flyout.is_empty()) else {
+        return main;
+    };
+    // The flyout's first entry lines up with its submenu's row. It opens
+    // from where the menu was fitted: a submenu opens after the menu is
+    // shown, so that spot is known.
+    let at = fitted.unwrap_or(pos + offset);
+    let frame = crate::ui::kit::menu::inset(MENU_PAD_TOP);
+    let flyout_panel = container(column(flyout).spacing(0).width(Length::Fill))
+        .style(crate::ui::kit::menu::frame_style)
+        .padding(frame)
+        .width(Length::Fixed(menu.width));
+    let overlap = km::line();
+    let anchor = iced::Point::new(at.x + menu.width - overlap, at.y + row_y - frame.top);
+    iced::widget::stack![
+        main,
+        position_menu_flyout(anchor, bottom_inset, menu.width - overlap, flyout_panel.into()),
+    ]
+    .into()
 }
 
-/// The right-click menu turned into its editor, where it was: every row
-/// with a tick to show or hide it (submenu entries indented under their
-/// submenu), the user's own commands with up / down / remove, and a field
-/// to add a command by name or alias.
+/// The right-click menu turned into its editor, where it was, drawn as
+/// the menu is (#2619): every row with its icon and a check mark at the end
+/// while it is shown, faded while hidden, a click on the row showing or
+/// hiding it (submenu entries listed under their submenu, icons in one
+/// column and labels in another, as in every row); the user's own
+/// commands with up / down / remove; a field to add a command by name or
+/// alias, `--` for a line or `>Name` for a group, with the ribbon commands
+/// it matches listed under it to add with a click. As wide as its widest
+/// row.
 pub(super) fn context_menu_editor_overlay(
     pos: iced::Point,
     bottom_inset: f32,
@@ -1943,57 +2364,102 @@ pub(super) fn context_menu_editor_overlay(
     draft: &str,
 ) -> Element<'static, Message> {
     use crate::app::ContextMenuEditMsg as E;
-    use crate::ui::popup::context_menu::row_key;
+    use crate::ui::popup::context_menu::{
+        command_suggestions, editor_width, row_key, user_entry_icon, MENU_GROUP, MENU_SEPARATOR,
+    };
     let edit = |msg: E| Message::ContextMenuEdit(msg);
     let shown = |key: &str| !custom.hidden.iter().any(|hidden| hidden == key);
-    let tick = |key: String, label: String, indent: f32| -> Element<'static, Message> {
-        let on = shown(&key);
-        row![
-            iced::widget::Space::new().width(indent),
-            iced::widget::checkbox(on)
-                .label(label)
-                .text_size(ui_text::UI)
-                .size(km::CHECK)
-                .on_toggle(move |_| Message::ContextMenuEdit(E::Toggle(key.clone()))),
-        ]
-        .into()
+    let sep = || crate::ui::kit::menu::entry(crate::ui::kit::menu::Item::Separator);
+    let label_text = |label: String, faded: bool| {
+        text(label)
+            .size(ui_text::UI)
+            .line_height(ui_text::line())
+            .wrapping(iced::widget::text::Wrapping::None)
+            .style(move |theme: &Theme| iced::widget::text::Style {
+                color: Some(if faded {
+                    chrome::muted(theme)
+                } else {
+                    chrome::text(theme)
+                }),
+            })
     };
-    let mut items: Vec<Element<'static, Message>> = vec![crate::ui::kit::value_text(
-        crate::tr!("context-menu", "editor-title"),
-        true,
-    )];
+    // A row as the menu draws it, the check mark at its end while shown.
+    let tick = |key: String, label: String, icon: Option<MenuIcon>| {
+        let on = shown(&key);
+        let mut content = row![
+            context_menu_gutter(icon, on),
+            label_text(label, !on),
+            iced::widget::Space::new().width(Fill),
+        ]
+        .spacing(km::TOOL_GAP)
+        .align_y(iced::Center);
+        if on {
+            content = content.push(crate::ui::icons::themed(
+                crate::ui::icons::CHECK,
+                MENU_CHECK_SIZE,
+            ));
+        }
+        let row: Element<'static, Message> = button(content)
+            .padding(iced::Padding {
+                top: 0.0,
+                right: km::MENU_PAD_X,
+                bottom: 0.0,
+                left: km::TOOL_GAP,
+            })
+            .width(Fill)
+            .height(Length::Fixed(MENU_ROW_H))
+            .style(|theme: &Theme, status| context_menu_row_style(theme, status, false))
+            .on_press(Message::ContextMenuEdit(E::Toggle(key)))
+            .into();
+        row
+    };
+    // Headings line up with the rows' labels.
+    let heading = |caption: String| -> Element<'static, Message> {
+        container(crate::ui::kit::value_text(caption, true))
+            .padding(iced::Padding {
+                top: 0.0,
+                right: km::MENU_PAD_X,
+                bottom: 0.0,
+                left: km::TOOL_GAP + MENU_GUTTER_W + km::TOOL_GAP,
+            })
+            .width(Fill)
+            .height(Length::Fixed(MENU_ROW_H))
+            .align_y(iced::Center)
+            .into()
+    };
+    let mut items: Vec<Element<'static, Message>> =
+        vec![heading(crate::tr!("context-menu", "editor-title"))];
     for row in rows {
         match row {
             // Repeat stays: it is the menu's default row.
             MenuRow::Item(item) if item.default => {}
             MenuRow::Item(item) => {
                 if let Some(key) = row_key(row) {
-                    items.push(tick(key, item.label.clone(), 0.0));
+                    items.push(tick(key, item.label.clone(), item.icon));
                 }
             }
             MenuRow::Submenu {
                 id,
                 label,
+                icon,
                 items: children,
                 ..
             } => {
                 if let Some(key) = row_key(row) {
-                    items.push(tick(key, label.clone(), 0.0));
+                    items.push(tick(key, label.clone(), *icon));
                 }
                 // Recent Input lists whatever ran last: only the whole of it hides.
                 let fixed = *id != crate::ui::popup::context_menu::SubmenuId::RecentInput;
                 for child in children.iter().filter(|_| fixed) {
                     let key = row_key(&MenuRow::Item(child.clone())).unwrap_or_default();
-                    items.push(tick(key, child.label.clone(), km::INDENT));
+                    items.push(tick(key, child.label.clone(), child.icon));
                 }
             }
             MenuRow::Separator => {}
         }
     }
-    items.push(crate::ui::kit::value_text(
-        crate::tr!("context-menu", "my-commands"),
-        true,
-    ));
+    items.push(sep());
+    items.push(heading(crate::tr!("context-menu", "my-commands")));
     let small = |glyph: &'static str, msg: Message| {
         button(container(text(glyph).size(ui_text::UI).line_height(ui_text::line())).center(Fill))
             .on_press(msg)
@@ -2003,63 +2469,118 @@ pub(super) fn context_menu_editor_overlay(
             .style(crate::ui::kit::flat_button_style(false))
     };
     for (index, (label, command)) in custom.custom.iter().enumerate() {
-        items.push(
-            row![
-                crate::ui::kit::one_line(text(format!("{label}  ({command})")))
-                    .size(ui_text::UI)
-                    .line_height(ui_text::line())
-                    .width(Fill),
-                small("↑", edit(E::Move(index, true))),
-                small("↓", edit(E::Move(index, false))),
-                small("×", edit(E::Remove(index))),
-            ]
-            .align_y(iced::Center)
-            .into(),
-        );
-    }
-    items.push(
-        row![
-            iced::widget::text_input(&crate::tr!("context-menu", "command-placeholder"), draft)
-                .on_input(|typed| Message::ContextMenuEdit(E::Draft(typed)))
-                .on_submit(edit(E::Add))
-                .size(ui_text::UI)
-                .line_height(ui_text::line())
-                .padding(crate::ui::kit::BOX_PAD)
-                .style(crate::ui::kit::combo_style)
-                .width(Fill),
-            crate::ui::kit::text_button(
-                crate::tr!("context-menu", "add"),
-                Some(edit(E::Add)),
-                false
-            ),
+        let group = command == MENU_GROUP;
+        let mut content = row![
+            context_menu_gutter(user_entry_icon(command), true),
+            label_text(if group { format!("{label} ▸") } else { label.clone() }, false),
+            iced::widget::Space::new().width(Fill),
         ]
         .spacing(km::TOOL_GAP)
-        .align_y(iced::Center)
+        .align_y(iced::Center);
+        // The command the row runs, muted as a hint, unless it is a line
+        // or a group.
+        if command != MENU_SEPARATOR && !group {
+            content = content.push(label_text(command.clone(), true));
+        }
+        content = content.push(row![
+            small("↑", edit(E::Move(index, true))),
+            small("↓", edit(E::Move(index, false))),
+            small("×", edit(E::Remove(index))),
+        ]);
+        items.push(
+            container(content)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: km::MENU_PAD_X,
+                    bottom: 0.0,
+                    left: km::TOOL_GAP,
+                })
+                .width(Fill)
+                .height(Length::Fixed(MENU_ROW_H))
+                .align_y(iced::Center)
+                .into(),
+        );
+    }
+    let pad = iced::Padding {
+        top: km::TOOL_GAP,
+        right: km::MENU_PAD_X,
+        bottom: km::TOOL_GAP,
+        left: km::TOOL_GAP,
+    };
+    items.push(
+        container(
+            row![
+                iced::widget::text_input(&crate::tr!("context-menu", "command-placeholder"), draft)
+                    .on_input(|typed| Message::ContextMenuEdit(E::Draft(typed)))
+                    .on_submit(edit(E::Add))
+                    .size(ui_text::UI)
+                    .line_height(ui_text::line())
+                    .padding(crate::ui::kit::BOX_PAD)
+                    .style(crate::ui::kit::combo_style)
+                    .width(Fill),
+                crate::ui::kit::text_button(
+                    crate::tr!("context-menu", "add"),
+                    Some(edit(E::Add)),
+                    false
+                ),
+            ]
+            .spacing(km::TOOL_GAP)
+            .align_y(iced::Center),
+        )
+        .padding(pad)
         .into(),
     );
+    // What the field matches, as the ribbon's search shows it: a click adds it.
+    for (command, label) in command_suggestions(draft, 8) {
+        let content = row![
+            context_menu_gutter(user_entry_icon(&command), true),
+            label_text(label.clone(), false),
+            iced::widget::Space::new().width(Fill),
+            label_text(command.clone(), true),
+        ]
+        .spacing(km::TOOL_GAP)
+        .align_y(iced::Center);
+        items.push(
+            button(content)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: km::MENU_PAD_X,
+                    bottom: 0.0,
+                    left: km::TOOL_GAP,
+                })
+                .width(Fill)
+                .height(Length::Fixed(MENU_ROW_H))
+                .style(|theme: &Theme, status| context_menu_row_style(theme, status, false))
+                .on_press(edit(E::AddCommand(command, label)))
+                .into(),
+        );
+    }
+    items.push(sep());
     items.push(
-        row![
+        container(row![
             iced::widget::Space::new().width(Fill),
             crate::ui::kit::text_button(
                 crate::tr!("context-menu", "done"),
                 Some(edit(E::Done)),
-                true
+                false
             ),
-        ]
+        ])
+        .padding(pad)
         .into(),
     );
-    let body = scrollable(
-        column(items)
-            .spacing(km::TOOL_GAP)
-            .padding([km::TOOL_GAP, km::GRID_INSET_L])
-            .width(Length::Fixed(MENU_EDITOR_W)),
-    )
-    .style(crate::ui::kit::scroll_style)
-    .height(Length::Shrink);
+    let width = editor_width(rows, custom);
+    let body = scrollable(column(items).spacing(0).width(Length::Fill))
+        .height(Length::Shrink)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(km::SCROLL_THUMB_W)
+                .scroller_width(km::SCROLL_THUMB_W),
+        ))
+        .style(crate::ui::kit::scroll_style);
     let panel = container(body)
         .style(crate::ui::kit::menu::frame_style)
         .padding(crate::ui::kit::menu::inset(MENU_PAD_TOP))
-        .width(Length::Fixed(MENU_EDITOR_W));
+        .width(Length::Fixed(width));
     position_canvas_overlay_clamped(
         pos,
         bottom_inset,
@@ -2126,7 +2647,7 @@ fn context_menu_row(item: &MenuItem, indent: f32, highlighted: bool) -> Element<
         .height(Length::Fixed(MENU_ROW_H))
         .style(move |theme: &Theme, status| context_menu_row_style(theme, status, highlighted));
     if enabled {
-        btn = btn.on_press(Message::ContextMenuPick(item.action.clone()));
+        btn = btn.on_press(Message::ContextMenu(ContextMenuMsg::Pick(item.action.clone())));
     }
     btn.into()
 }
@@ -2297,18 +2818,28 @@ pub(super) fn snap_override_overlay(pos: iced::Point) -> Element<'static, Messag
         cells.push(cell_icon(
             crate::ui::icons::osnap(snap_type),
             label,
-            Message::SnapOverridePick(snap_type),
+            Message::Snap(SnapMsg::OverridePick(snap_type)),
         ));
     }
     cells.push(cell_icon(
         crate::ui::icons::mtp_icon(),
         t!("Mid Between 2 Points (M2P)").into_owned(),
-        Message::SnapOverrideMtp,
+        Message::Snap(SnapMsg::OverrideMtp),
     ));
     cells.push(cell_icon(
         crate::ui::icons::from_icon(),
         format!("{} (F)", t!("From")),
-        Message::SnapOverrideFrom,
+        Message::Snap(SnapMsg::OverrideFrom),
+    ));
+    cells.push(cell_icon(
+        crate::ui::icons::ST_OTRACK,
+        t!("Temporary track point (TT)").into_owned(),
+        Message::Snap(SnapMsg::OverrideTemporaryTracking),
+    ));
+    cells.push(cell_icon(
+        crate::ui::icons::tracking_icon(),
+        t!("Tracking (TK)").into_owned(),
+        Message::Snap(SnapMsg::OverrideTracking),
     ));
     let mut grid = column![].spacing(2);
     while !cells.is_empty() {
@@ -2341,8 +2872,8 @@ pub(super) fn snap_override_overlay(pos: iced::Point) -> Element<'static, Messag
             .width(Fill)
             .height(Fill),
     )
-    .on_press(Message::SnapOverrideClose)
-    .on_right_press(Message::SnapOverrideClose);
+    .on_press(Message::Snap(SnapMsg::OverrideClose))
+    .on_right_press(Message::Snap(SnapMsg::OverrideClose));
 
     stack![catcher, position_canvas_overlay(pos, panel.into())].into()
 }
@@ -2355,18 +2886,20 @@ const QSELECT_ANY_PROP: &str = "(Any property)";
 /// Quick Select uses the application's shared movable modal frame. Its form
 /// groups scope, filter, and result behavior while reusing the same compact
 /// field and button styles as the other workspace dialogs.
-pub(super) fn qselect_overlay<'a>(
+/// Quick Select's content in its tool window.
+pub(super) fn qselect_tool_content<'a>(
     state: &'a crate::app::QSelectState,
     transparent_for: Option<&'a str>,
-    types: &[(String, usize)],
-    properties: &[crate::app::QSelectPropertyChoice],
-    candidate_count: usize,
-    modal_offset: iced::Vector,
+    set_target: Option<crate::app::commands::SetTargetRow>,
     modal_resize: iced::Vector,
 ) -> Element<'a, Message> {
+    let types = &state.available_types;
+    let properties = &state.available_properties;
+    let candidate_count = state.candidate_count;
     let measurement = qselect_content(
         state,
         transparent_for,
+        set_target.clone(),
         types,
         properties,
         candidate_count,
@@ -2375,30 +2908,27 @@ pub(super) fn qselect_overlay<'a>(
     let content = qselect_content(
         state,
         transparent_for,
+        set_target,
         types,
         properties,
         candidate_count,
         crate::ui::modal::ModalSizing::FILL,
     );
     // Long imported values must not make the natural dialog span the viewport.
-    let content = crate::ui::modal::intrinsic(
+    crate::ui::modal::intrinsic(
         measurement,
         content,
         iced::Size::new(480.0, f32::INFINITY),
         modal_resize,
-    );
-
-    crate::ui::modal::modal(
-        Space::new().width(Fill).height(Fill),
-        match transparent_for {
-            Some(command) => crate::tf!("Quick Select · for {}", command),
-            None => t!("Quick Select"),
-        },
-        content,
-        Message::QSelectClose,
-        modal_offset,
-        crate::ui::modal::ModalOptions::STANDARD,
     )
+}
+
+/// Quick Select's window title: who it works for.
+pub(super) fn qselect_tool_title(transparent_for: Option<&str>) -> String {
+    match transparent_for {
+        Some(command) => crate::tf!("Quick Select · for {}", command).to_string(),
+        None => t!("Quick Select").into_owned(),
+    }
 }
 
 /// Object type label for the selection filter; INSERT reads as a block reference.
@@ -2413,6 +2943,7 @@ fn qselect_type_label(name: &str) -> String {
 fn qselect_content<'a>(
     state: &'a crate::app::QSelectState,
     transparent_for: Option<&'a str>,
+    set_target: Option<crate::app::commands::SetTargetRow>,
     types: &[(String, usize)],
     properties: &[crate::app::QSelectPropertyChoice],
     candidate_count: usize,
@@ -2478,7 +3009,7 @@ fn qselect_content<'a>(
                 .iter()
                 .map(|scope| {
                     (
-                        Message::QSelectSetScope(*scope),
+                        Message::QSelect(QSelectMsg::SetScope(*scope)),
                         match scope {
                             QSelectScope::CurrentSelection => t!("Selection"),
                             _ => std::borrow::Cow::Owned(scope.to_string()),
@@ -2488,7 +3019,7 @@ fn qselect_content<'a>(
                 })
                 // Window…: pick the objects to search in (#2611 mockup).
                 .chain(std::iter::once((
-                    Message::QSelectWindow,
+                    Message::QSelect(QSelectMsg::Window),
                     t!("Window…"),
                     false,
                 )))
@@ -2497,7 +3028,7 @@ fn qselect_content<'a>(
         if state.scope == QSelectScope::CurrentSelection {
             crate::ui::live_result::selection_note(
                 candidate_count,
-                Message::QSelectSetScope(QSelectScope::CurrentSpace),
+                Message::QSelect(QSelectMsg::SetScope(QSelectScope::CurrentSpace)),
             )
         } else {
             Element::from(Space::new().height(0))
@@ -2525,9 +3056,9 @@ fn qselect_content<'a>(
         })
         .on_select(|s: String| {
             if s == QSELECT_ANY_TYPE {
-                Message::QSelectSetType(None)
+                Message::QSelect(QSelectMsg::SetType(None))
             } else {
-                Message::QSelectSetType(Some(s))
+                Message::QSelect(QSelectMsg::SetType(Some(s)))
             }
         })
         .text_size(12)
@@ -2547,9 +3078,9 @@ fn qselect_content<'a>(
         })
         .on_select(|p: crate::app::QSelectPropertyChoice| {
             if p.field.is_empty() {
-                Message::QSelectSetProperty(None)
+                Message::QSelect(QSelectMsg::SetProperty(None))
             } else {
-                Message::QSelectSetProperty(Some(p))
+                Message::QSelect(QSelectMsg::SetProperty(Some(p)))
             }
         })
         .text_size(12)
@@ -2568,7 +3099,7 @@ fn qselect_content<'a>(
         crate::ui::dropdown_list::pick_list(Some(state.operator), op_options, |value| {
             value.to_string()
         })
-        .on_select(Message::QSelectSetOperator)
+        .on_select(|v0| Message::QSelect(QSelectMsg::SetOperator(v0)))
         .text_size(12)
         .width(iced::Length::Fixed(120.0));
 
@@ -2583,7 +3114,7 @@ fn qselect_content<'a>(
                     })
                     .width(field_width);
                 if value_enabled {
-                    picker.on_select(Message::QSelectSetValue).into()
+                    picker.on_select(|v0| Message::QSelect(QSelectMsg::SetValue(v0))).into()
                 } else {
                     picker.into()
                 }
@@ -2597,7 +3128,7 @@ fn qselect_content<'a>(
                 };
                 let mut input = text_input("", &state.value).size(12).width(width);
                 if value_enabled {
-                    input = input.on_input(Message::QSelectSetValue);
+                    input = input.on_input(|v0| Message::QSelect(QSelectMsg::InputValue(v0)));
                 }
                 input.into()
             }
@@ -2617,7 +3148,7 @@ fn qselect_content<'a>(
         for (value, count) in state.value_counts.iter().take(3) {
             shortcuts = shortcuts.push(
                 button(text(format!("{value}  ({count})")).size(11))
-                    .on_press(Message::QSelectSetValue(value.clone()))
+                    .on_press(Message::QSelect(QSelectMsg::SetValue(value.clone())))
                     .style(button_style(state.value == *value))
                     .padding([2, 8]),
             );
@@ -2629,7 +3160,7 @@ fn qselect_content<'a>(
         button(crate::ui::icons::themed(crate::ui::icons::EYEDROPPER, 13.0))
             .on_press_maybe(
                 (state.editing_condition.is_none() && state.sample.is_none())
-                    .then_some(Message::QSelectPickObject),
+                    .then_some(Message::QSelect(QSelectMsg::PickObject)),
             )
             .style(button::secondary)
             .padding([5, 7]),
@@ -2655,7 +3186,7 @@ fn qselect_content<'a>(
                 &state.value,
             )
             .is_none())
-        .then_some(Message::QSelectAddCondition),
+        .then_some(Message::QSelect(QSelectMsg::AddCondition)),
     )
     .style(button::secondary)
     .padding([5, 10]);
@@ -2717,7 +3248,7 @@ fn qselect_content<'a>(
                     .label(qselect_condition_summary(condition))
                     .text_size(12)
                     .size(14)
-                    .on_toggle(move |_| Message::QSelectSampleToggle(index)),
+                    .on_toggle(move |_| Message::QSelect(QSelectMsg::SampleToggle(index))),
             );
         }
         column![
@@ -2731,8 +3262,8 @@ fn qselect_content<'a>(
                 .width(sizing.width),
             Space::new().height(6),
             row![
-                dialog_button(t!("Add ticked conditions"), Message::QSelectSampleAdd, true),
-                dialog_button(t!("Cancel"), Message::QSelectSampleCancel, false),
+                dialog_button(t!("Add ticked conditions"), Message::QSelect(QSelectMsg::SampleAdd), true),
+                dialog_button(t!("Cancel"), Message::QSelect(QSelectMsg::SampleCancel), false),
             ]
             .spacing(6),
         ]
@@ -2800,11 +3331,11 @@ fn qselect_content<'a>(
                                 color: editing.then_some(theme.palette().primary.base.color),
                             }),
                         button(text(t!("Edit")).size(11))
-                            .on_press(Message::QSelectEditCondition(index))
+                            .on_press(Message::QSelect(QSelectMsg::EditCondition(index)))
                             .style(button::text)
                             .padding([2, 6]),
                         button(crate::ui::icons::themed(crate::ui::icons::TRASH, 12.0))
-                            .on_press(Message::QSelectRemoveCondition(index))
+                            .on_press(Message::QSelect(QSelectMsg::RemoveCondition(index)))
                             .style(button::text)
                             .padding([2, 6]),
                     ]
@@ -2819,7 +3350,7 @@ fn qselect_content<'a>(
         if state.editing_condition.is_some() {
             heading_row = heading_row.push(
                 button(text(t!("Cancel edit")).size(11))
-                    .on_press(Message::QSelectCancelEdit)
+                    .on_press(Message::QSelect(QSelectMsg::CancelEdit))
                     .style(button::text)
                     .padding([2, 6]),
             );
@@ -2827,7 +3358,7 @@ fn qselect_content<'a>(
         if !state.conditions.is_empty() {
             heading_row = heading_row.push(
                 button(text(t!("Clear")).size(11))
-                    .on_press(Message::QSelectClearConditions)
+                    .on_press(Message::QSelect(QSelectMsg::ClearConditions))
                     .style(button::text)
                     .padding([2, 6]),
             );
@@ -2883,7 +3414,7 @@ fn qselect_content<'a>(
             crate::ui::live_result::show_toggle(
                 state.show,
                 t!("Show").into_owned(),
-                Message::QSelectSetShow(!state.show),
+                Message::QSelect(QSelectMsg::SetShow(!state.show)),
             ),
         ]
         .align_y(iced::Alignment::Center)
@@ -2919,7 +3450,7 @@ fn qselect_content<'a>(
                 .into_iter()
                 .map(|(value, caption)| {
                     (
-                        Message::QSelectSetResult(value),
+                        Message::QSelect(QSelectMsg::SetResult(value)),
                         caption,
                         state.result == value,
                     )
@@ -2932,13 +3463,56 @@ fn qselect_content<'a>(
             .text_size(12)
             .size(14)
             .on_toggle(|on| {
-                Message::QSelectSetMode(if on {
+                Message::QSelect(QSelectMsg::SetMode(if on {
                     QSelectMode::Exclude
                 } else {
                     QSelectMode::Include
-                })
+                }))
             }),
     ];
+    // ── Target: the selection or a saved set ───────────────────────────
+    let result = match &set_target {
+        None => result,
+        Some(row_info) => {
+            use crate::app::QSelectTarget;
+            let mut result = result
+                .push(Space::new().height(10))
+                .push(heading(t!("Target")));
+            result = result.push(Space::new().height(5)).push(segmented(vec![
+                (
+                    Message::QSelect(QSelectMsg::SetTarget(QSelectTarget::Selection)),
+                    t!("Selection"),
+                    state.target == QSelectTarget::Selection,
+                ),
+                (
+                    Message::QSelect(QSelectMsg::SetTarget(QSelectTarget::Set)),
+                    t!("Selection set"),
+                    state.target == QSelectTarget::Set,
+                ),
+            ]));
+            if state.target == QSelectTarget::Set {
+                result = result.push(Space::new().height(5)).push(
+                    text_input(t!("Name of the set").as_ref(), &state.set_name)
+                        .on_input(|name| Message::QSelect(QSelectMsg::SetSetName(name)))
+                        .size(12)
+                        .width(field_width),
+                );
+                if !row_info.suggestions.is_empty() {
+                    let mut names = row![].spacing(4);
+                    for name in &row_info.suggestions {
+                        names = names.push(
+                            button(text(name.clone()).size(11))
+                                .on_press(Message::QSelect(QSelectMsg::SetSetName(name.clone())))
+                                .style(button_style(false))
+                                .padding([2, 8]),
+                        );
+                    }
+                    result = result.push(Space::new().height(4)).push(names);
+                }
+            }
+            result
+        }
+    };
 
     // ── Footer ─────────────────────────────────────────────────────────
     // A half-made draft beside finished conditions is no error: Add stays
@@ -2968,13 +3542,27 @@ fn qselect_content<'a>(
         && state.property.is_some()
         && state.value.is_empty()
         && !matches!(state.operator, QSelectOp::Any);
+    // With the Set target the button names the set, or says why it cannot.
+    let to_set = set_target
+        .as_ref()
+        .filter(|_| state.target == crate::app::QSelectTarget::Set);
+    let set_blocked = to_set.is_some_and(|row_info| row_info.problem.is_some());
     let select = dialog_button_styled_opt(
-        match transparent_for {
+        match (transparent_for, to_set) {
             _ if waiting_for_value => t!("Choose a value first"),
-            Some(command) => crate::tf!("Use {} in {}", state.live_count, command),
-            None => crate::tf!("Select {}", state.live_count),
+            (_, Some(row_info)) => {
+                std::borrow::Cow::Owned(row_info.problem.clone().unwrap_or_else(|| {
+                    crate::app::commands::set_target_caption(
+                        state.result,
+                        state.live_count,
+                        &state.set_name,
+                    )
+                }))
+            }
+            (Some(command), None) => crate::tf!("Use {} in {}", state.live_count, command),
+            (None, None) => crate::tf!("Select {}", state.live_count),
         },
-        can_select.then_some(Message::QSelectApply),
+        (can_select && !set_blocked).then_some(Message::QSelect(QSelectMsg::Apply)),
         button::primary,
     );
     // The same conditions in FILTER, with groups and NOT (#2611).
@@ -2986,13 +3574,13 @@ fn qselect_content<'a>(
         .spacing(5)
         .align_y(iced::Alignment::Center),
     )
-    .on_press_maybe(state.sample.is_none().then_some(Message::QSelectAdvanced))
+    .on_press_maybe(state.sample.is_none().then_some(Message::QSelect(QSelectMsg::Advanced)))
     .style(button::secondary)
     .padding([6, 12]);
     let footer = row![
         advanced,
         Space::new().width(flex_width),
-        dialog_button(t!("Cancel"), Message::QSelectClose, false),
+        dialog_button(t!("Cancel"), Message::QSelect(QSelectMsg::Close), false),
         Space::new().width(8),
         select,
     ]
@@ -3081,6 +3669,7 @@ fn qselect_condition_summary(condition: &crate::app::QSelectCondition) -> String
 
 #[cfg(test)]
 mod measurement_tests {
+    use crate::ui::messages::ViewportMsg;
     use super::*;
     #[test]
     fn measurement_overlay_passes_all_clicks_on_text() {
@@ -3089,9 +3678,9 @@ mod measurement_tests {
             grip_tip_overlay,
         ] {
             let underlay = mouse_area(Space::new().width(Fill).height(Fill))
-                .on_press(Message::ViewportLeftPress)
-                .on_right_press(Message::ViewportRightPress)
-                .on_middle_press(Message::ViewportMiddlePress);
+                .on_press(Message::Viewport(ViewportMsg::LeftPress))
+                .on_right_press(Message::Viewport(ViewportMsg::RightPress))
+                .on_middle_press(Message::Viewport(ViewportMsg::MiddlePress));
             let mut ui = iced_test::simulator(stack![
                 underlay,
                 make_overlay(
@@ -3118,13 +3707,13 @@ mod measurement_tests {
             let messages: Vec<_> = ui.into_messages().collect();
             assert!(messages
                 .iter()
-                .any(|m| matches!(m, Message::ViewportLeftPress)));
+                .any(|m| matches!(m, Message::Viewport(ViewportMsg::LeftPress))));
             assert!(messages
                 .iter()
-                .any(|m| matches!(m, Message::ViewportRightPress)));
+                .any(|m| matches!(m, Message::Viewport(ViewportMsg::RightPress))));
             assert!(messages
                 .iter()
-                .any(|m| matches!(m, Message::ViewportMiddlePress)));
+                .any(|m| matches!(m, Message::Viewport(ViewportMsg::MiddlePress))));
         }
     }
     #[test]
@@ -3193,6 +3782,7 @@ mod measurement_tests {
 
 #[cfg(test)]
 mod cell_editor_wheel_tests {
+    use crate::ui::messages::ViewportMsg;
     use super::*;
     #[test]
     fn wheel_over_the_typed_in_cell_still_zooms_the_drawing() {
@@ -3217,9 +3807,11 @@ mod cell_editor_wheel_tests {
                 p(100.0, 160.0),
             ],
             height: 60.0,
+            fill: None,
         };
         let editor = MTextPreview {
             segments: Vec::new(),
+            fills: Vec::new(),
             boxes: Vec::new(),
             sel: None,
             caret: 0,
@@ -3229,6 +3821,7 @@ mod cell_editor_wheel_tests {
             scale: 1.0,
             content_h: 600.0,
             ruler: None,
+            tabs: Vec::new(),
             rotation: (1.0, 0.0),
             cell: Some(cell),
             inplace,
@@ -3239,7 +3832,7 @@ mod cell_editor_wheel_tests {
             background: false,
         };
         let drawing =
-            mouse_area(Space::new().width(Fill).height(Fill)).on_scroll(Message::ViewportScroll);
+            mouse_area(Space::new().width(Fill).height(Fill)).on_scroll(|v0| Message::Viewport(ViewportMsg::Scroll(v0)));
         let mut ui = iced_test::simulator::Simulator::with_size(
             Default::default(),
             iced::Size::new(800.0, 600.0),
@@ -3254,12 +3847,13 @@ mod cell_editor_wheel_tests {
         })]);
         assert!(ui
             .into_messages()
-            .any(|m| matches!(m, Message::ViewportScroll(_))));
+            .any(|m| matches!(m, Message::Viewport(ViewportMsg::Scroll(_)))));
     }
 }
 
 #[cfg(test)]
 mod quad_view_tests {
+    use crate::ui::messages::ViewportMsg;
     use super::*;
     use crate::ui::popup::quad_menu::{QuadIcon, QuadItem, QuadMode};
 
@@ -3298,7 +3892,7 @@ mod quad_view_tests {
     /// a viewport with a passive click surface underneath.
     fn press_at(overlay: Element<'static, Message>, at: iced::Point) -> Vec<Message> {
         let underlay =
-            mouse_area(Space::new().width(Fill).height(Fill)).on_press(Message::ViewportLeftPress);
+            mouse_area(Space::new().width(Fill).height(Fill)).on_press(Message::Viewport(ViewportMsg::LeftPress));
         let mut ui = iced_test::simulator::Simulator::with_size(
             Default::default(),
             iced::Size::new(600.0, 450.0),
@@ -3364,7 +3958,7 @@ mod quad_view_tests {
         )));
         assert!(!messages
             .iter()
-            .any(|m| matches!(m, Message::ViewportLeftPress)));
+            .any(|m| matches!(m, Message::Viewport(ViewportMsg::LeftPress))));
     }
 
     #[test]
@@ -3457,6 +4051,135 @@ mod quad_view_tests {
         assert!(
             bounds.width < 300.0,
             "the card must not stretch across the viewport"
+        );
+    }
+}
+
+#[cfg(test)]
+mod placed_tests {
+    use super::*;
+    use crate::scene::pick::selection_state::SelectionMenu;
+
+    /// Top edge of a 100-wide `height`-tall popup anchored at (200, 420) in an
+    /// 800x600 drawing whose command line takes `inset` at the bottom.
+    fn popup_top(placed: &MenuPlacement, inset: f32, height: f32) -> f32 {
+        popup_bounds(placed, inset, height).y
+    }
+
+    /// The popup's bounds: a `height`-tall scrolling list of rows in a
+    /// 100-wide panel, as the right-click menu is built.
+    fn popup_bounds(placed: &MenuPlacement, inset: f32, height: f32) -> Rectangle {
+        use iced::futures::executor::block_on;
+        use iced_test::core::renderer::Headless;
+        let _guard = crate::headless_ui_lock();
+        let renderer = block_on(iced::Renderer::new(
+            iced_test::core::renderer::Settings::default(),
+            Some("tiny-skia"),
+        ))
+        .expect("headless renderer");
+        let mut popup = position_canvas_overlay_placed(
+            iced::Point::new(200.0, 420.0),
+            inset,
+            Vector::new(0.0, -20.0),
+            placed.clone(),
+            iced::widget::scrollable(Space::new().width(100.0).height(height))
+                .height(Length::Shrink)
+                .into(),
+        );
+        let mut tree = widget::Tree::new(&popup);
+        popup.as_widget_mut().diff(&mut tree);
+        let node = popup.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(800.0, 600.0)),
+        );
+        node.children()[0].bounds()
+    }
+
+    /// The right-click menu stays where it opened: when the notifications
+    /// above the command line fade (the inset shrinks) it does not drop, and
+    /// when a submenu opens (the menu grows) it does not flip above the
+    /// pointer; it moves only as far as it must to stay on screen.
+    #[test]
+    fn an_open_menu_keeps_its_place_when_the_inset_or_its_height_changes() {
+        let placed = MenuPlacement::default();
+        let first = popup_top(&placed, 88.0, 150.0);
+        assert_eq!(
+            first, 270.0,
+            "first fit: above the pointer, clear of the notifications"
+        );
+        assert_eq!(
+            popup_top(&placed, 34.0, 150.0),
+            first,
+            "notifications faded"
+        );
+        assert_eq!(popup_top(&placed, 34.0, 250.0), first, "submenu opened");
+        // Grown past the room below it: it keeps its top (the rows under
+        // the pointer stay) and is cut to the room, scrolling.
+        let grown = popup_bounds(&placed, 34.0, 400.0);
+        assert_eq!(grown.y, first, "too tall: the menu did not move");
+        assert_eq!(grown.height, 600.0 - 34.0 - 4.0 - first, "cut to the room below");
+
+        let mut menu = SelectionMenu::default();
+        menu.placed.set(Some(iced::Point::new(1.0, 2.0)));
+        menu.open(iced::Point::new(5.0, 5.0));
+        assert_eq!(menu.placed.get(), None, "a new menu is fitted afresh");
+        menu.placed.set(Some(iced::Point::new(1.0, 2.0)));
+        menu.close();
+        assert_eq!(menu.placed.get(), None);
+    }
+}
+
+#[cfg(test)]
+mod submenu_beside_tests {
+    use super::*;
+    use crate::ui::popup::context_menu::{build_context_menu, MenuContext, SubmenuId};
+    use iced_test::simulator::Simulator;
+
+    /// Bounds of the "From" row (a Snap Overrides entry) and of the menu's
+    /// first row, with Snap Overrides open, its entries inside the menu or
+    /// beside it.
+    fn rows(beside: bool) -> (Rectangle, Rectangle) {
+        let _guard = crate::headless_ui_lock();
+        let ctx = MenuContext::Command {
+            options: Vec::new(),
+            has_point_step: true,
+            recent_inputs: Vec::new(),
+        };
+        let closed = build_context_menu(&ctx, None);
+        let open = build_context_menu(&ctx, Some(SubmenuId::SnapOverrides));
+        let first = match &closed.rows[0] {
+            MenuRow::Item(item) => item.label.clone(),
+            MenuRow::Submenu { label, .. } => label.clone(),
+            MenuRow::Separator => unreachable!(),
+        };
+        let placed = MenuPlacement::default();
+        placed.set(Some(iced::Point::new(200.0, 100.0)));
+        let size = Size::new(1200.0, 900.0);
+        let view = viewport_context_menu_overlay(
+            iced::Point::new(200.0, 100.0),
+            34.0,
+            &open,
+            None,
+            placed,
+            beside,
+        );
+        let mut ui = Simulator::with_size(Default::default(), size, view);
+        let from = ui.find("From").expect("the From row").bounds();
+        let first = ui.find(first).expect("the first row").bounds();
+        (from, first)
+    }
+
+    /// Beside the menu, a submenu's entries open right of it and the menu
+    /// keeps its place; inside it, they are under their row.
+    #[test]
+    fn submenus_open_beside_the_menu_or_inside_it() {
+        let (from, first) = rows(true);
+        assert!(from.x > first.x + 100.0, "beside: From at {from:?}, menu at {first:?}");
+        let (from, first) = rows(false);
+        assert!(
+            (from.x - first.x).abs() < 40.0 && from.y > first.y,
+            "inside: From at {from:?}, menu at {first:?}"
         );
     }
 }

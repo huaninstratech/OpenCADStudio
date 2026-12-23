@@ -63,7 +63,7 @@ fn description(
 
 impl OpenCADStudio {
     pub(in crate::app) fn dynamic_grip_tip(&self, handle: Handle, id: usize) -> Option<String> {
-        if !self.block_editor_preferences.grip_tips {
+        if !self.prefs.block_editor.grip_tips {
             return None;
         }
         if crate::scene::assoc_array_grips::is_array_grip(id) {
@@ -75,7 +75,7 @@ impl OpenCADStudio {
             if tab.selected_authoring != Some(handle) {
                 return None;
             }
-            let item = edit::items(&tab.scene.document, definition)
+            let item = edit::items(&tab.scene.session.document, definition)
                 .into_iter()
                 .find(|item| item.handle == handle)?;
             let (part, _) = item.grips.get(index)?;
@@ -83,7 +83,7 @@ impl OpenCADStudio {
                 edit::Part::Label(index) => Some(*index),
                 _ => None,
             };
-            let help = description(&tab.scene.document, definition, handle, component)?;
+            let help = description(&tab.scene.session.document, definition, handle, component)?;
             return Some(format!("{}\n{help}", item.name));
         }
         let (source, definition) =
@@ -91,8 +91,8 @@ impl OpenCADStudio {
                 (test.baseline.as_ref(), test.definition)
             } else {
                 (
-                    &tab.scene.document,
-                    tab.scene.document.dynamic_definition_for_insert(handle)?,
+                    &tab.scene.session.document,
+                    tab.scene.session.document.dynamic_definition_for_insert(handle)?,
                 )
             };
         let mut component = None;
@@ -114,6 +114,11 @@ impl OpenCADStudio {
                 .filter(|grip| grip.insert_handle == handle)?;
             crate::scene::block_properties_table::table(source, definition).ok()??;
             None // No authored description field exists on the current table model.
+        } else if id == super::super::visibility::LOOKUP_GRIP_ID {
+            tab.lookup_grip
+                .as_ref()
+                .filter(|grip| grip.insert_handle == handle)?;
+            None // The tip shows the Lookup property's name and value.
         } else if let Some(alignment) = tab
             .scene
             .alignment_grips(handle)
@@ -144,13 +149,13 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn hovered_dynamic_grip_tip(&self) -> Option<(Point, String)> {
         let tab = &self.tabs[self.active_tab];
-        let hover = self.grip_hover.as_ref()?;
+        let hover = self.grip_edit.grip_hover.as_ref()?;
         if hover.document != tab.id
             || hover.started.elapsed().as_millis() < 500
             || tab.active_cmd.is_some()
             || tab.active_grip.is_some()
-            || self.grip_popup.is_some()
-            || self.visibility_popup.is_some()
+            || self.grip_edit.grip_popup.is_some()
+            || self.block_dialogs.visibility_popup.is_some()
             || !tab
                 .selected_grips
                 .iter()

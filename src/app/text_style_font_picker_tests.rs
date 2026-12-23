@@ -8,6 +8,8 @@ use crate::ui::font_picker::{
     catalogue, FaceStyle, FontChoice, FontPickerEvent, FontPickerState, Section,
 };
 use document::tables::TextStyle;
+use crate::ui::style::textstyle::TextStyleMsg;
+use crate::ui::messages::MTextMsg;
 
 fn style(name: &str, font_file: &str, family: &str) -> TextStyle {
     let mut style = TextStyle::new(name);
@@ -20,7 +22,7 @@ fn style(name: &str, font_file: &str, family: &str) -> TextStyle {
 fn app_with_styles(styles: Vec<TextStyle>) -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
-    let doc = &mut app.tabs[app.active_tab].scene.document;
+    let doc = &mut app.tabs[app.active_tab].scene.session.document;
     for mut style in styles {
         style.handle = doc.allocate_handle();
         doc.text_styles.add(style).unwrap();
@@ -29,8 +31,8 @@ fn app_with_styles(styles: Vec<TextStyle>) -> OpenCADStudio {
 }
 
 fn open_on(app: &mut OpenCADStudio, name: &str) {
-    let _ = app.update(Message::TextStyleDialogOpen);
-    let _ = app.update(Message::TextStyleDialogSelect(name.to_string()));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::DialogOpen));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::DialogSelect(name.to_string())));
 }
 
 #[test]
@@ -40,7 +42,7 @@ fn the_drawing_fonts_come_first_and_a_missing_one_is_marked() {
         style("Notes", "romans.shx", ""),
         style("Office", "nosuchfont.ttf", "No Such Family"),
     ]);
-    let doc = &app.tabs[app.active_tab].scene.document;
+    let doc = &app.tabs[app.active_tab].scene.session.document;
     let entries = catalogue(doc, false);
     let drawing: Vec<_> = entries
         .iter()
@@ -83,7 +85,7 @@ fn the_drawing_fonts_come_first_and_a_missing_one_is_marked() {
 #[test]
 fn the_search_finds_a_font_by_name_or_file_and_offers_what_it_lacks() {
     let app = app_with_styles(Vec::new());
-    let doc = &app.tabs[app.active_tab].scene.document;
+    let doc = &app.tabs[app.active_tab].scene.session.document;
     let mut picker = FontPickerState::default();
     let _ = picker.update(FontPickerEvent::Search("isocp".to_string()), doc, false);
     assert!(picker.open);
@@ -112,13 +114,13 @@ fn the_search_finds_a_font_by_name_or_file_and_offers_what_it_lacks() {
 fn a_pick_in_the_manager_writes_the_file_and_closes_the_list() {
     let mut app = app_with_styles(vec![style("Notes", "txt.shx", "")]);
     open_on(&mut app, "Notes");
-    let _ = app.update(Message::TextStyleFont(FontPickerEvent::Toggle));
-    assert!(app.textstyle_font_picker.open);
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Font(FontPickerEvent::Toggle)));
+    assert!(app.text_style_manager.textstyle_font_picker.open);
 
     let _ = app.update(pick(FontChoice::Stroke("isocp.shx".to_string())));
-    assert!(!app.textstyle_font_picker.open);
-    let _ = app.update(Message::TextStyleApply);
-    let doc = &app.tabs[app.active_tab].scene.document;
+    assert!(!app.text_style_manager.textstyle_font_picker.open);
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Apply));
+    let doc = &app.tabs[app.active_tab].scene.session.document;
     assert_eq!(doc.text_styles.get("Notes").unwrap().font_file, "isocp.shx");
 }
 
@@ -128,17 +130,17 @@ fn a_bigfont_pick_in_the_manager_writes_the_file_and_closes_the_list() {
     s.big_font_file = "chineset.shx".to_string();
     let mut app = app_with_styles(vec![s]);
     open_on(&mut app, "Notes");
-    assert!(app.textstyle_draft.big_font_on);
-    let _ = app.update(Message::TextStyleBigFont(FontPickerEvent::Toggle));
-    assert!(app.textstyle_bigfont_picker.open);
+    assert!(app.text_style_manager.textstyle_draft.big_font_on);
+    let _ = app.update(Message::TextStyle(TextStyleMsg::BigFont(FontPickerEvent::Toggle)));
+    assert!(app.text_style_manager.textstyle_bigfont_picker.open);
 
-    let _ = app.update(Message::TextStyleBigFont(FontPickerEvent::Pick(
+    let _ = app.update(Message::TextStyle(TextStyleMsg::BigFont(FontPickerEvent::Pick(
         FontChoice::Stroke("china1.shx".to_string()),
-    )));
-    assert!(!app.textstyle_bigfont_picker.open);
-    assert_eq!(app.textstyle_draft.style.big_font_file, "china1.shx");
-    let _ = app.update(Message::TextStyleApply);
-    let doc = &app.tabs[app.active_tab].scene.document;
+    ))));
+    assert!(!app.text_style_manager.textstyle_bigfont_picker.open);
+    assert_eq!(app.text_style_manager.textstyle_draft.style.big_font_file, "china1.shx");
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Apply));
+    let doc = &app.tabs[app.active_tab].scene.session.document;
     assert_eq!(
         doc.text_styles.get("Notes").unwrap().big_font_file,
         "china1.shx"
@@ -152,9 +154,9 @@ fn the_face_style_sets_bold_and_italic_and_keeps_the_other_bits() {
     notes.true_type_font_flags = CHARSET_PITCH | TTF_FLAG_BOLD;
     let mut app = app_with_styles(vec![notes]);
     open_on(&mut app, "Notes");
-    let _ = app.update(Message::TextStyleFaceStyle(FaceStyle::Italic));
-    let _ = app.update(Message::TextStyleApply);
-    let doc = &app.tabs[app.active_tab].scene.document;
+    let _ = app.update(Message::TextStyle(TextStyleMsg::FaceStyle(FaceStyle::Italic)));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Apply));
+    let doc = &app.tabs[app.active_tab].scene.session.document;
     assert_eq!(
         doc.text_styles.get("Notes").unwrap().true_type_font_flags,
         CHARSET_PITCH | TTF_FLAG_ITALIC
@@ -171,7 +173,7 @@ fn a_face_this_machine_lacks_stays_offered_when_the_style_has_it() {
 fn the_open_list_shows_its_sections_in_the_window() {
     let mut app = app_with_styles(vec![style("Notes", "txt.shx", "")]);
     open_on(&mut app, "Notes");
-    let _ = app.update(Message::TextStyleFont(FontPickerEvent::Toggle));
+    let _ = app.update(Message::TextStyle(TextStyleMsg::Font(FontPickerEvent::Toggle)));
     let mut simulator = iced_test::Simulator::with_size(
         iced::Settings::default(),
         iced::Size::new(1280.0, 800.0),
@@ -187,9 +189,9 @@ fn the_mtext_picker_writes_the_shx_file_the_style_would_store() {
     let mut app = OpenCADStudio::new_for_test();
     app.automation_op(r#"{"op":"new"}"#);
     app.open_mtext_editor(glam::DVec3::ZERO, None, "Text", 2.5, None);
-    let _ = app.update(Message::MTextFontPicker(FontPickerEvent::Pick(
+    let _ = app.update(Message::MText(MTextMsg::FontPicker(FontPickerEvent::Pick(
         FontChoice::Stroke("simplex.shx".to_string()),
-    )));
+    ))));
     let ed = app.mtext_editor.as_ref().unwrap();
     assert!(
         ed.content.text().contains("\\Fsimplex.shx;"),
@@ -198,9 +200,9 @@ fn the_mtext_picker_writes_the_shx_file_the_style_would_store() {
     );
     assert_eq!(FontChoice::of_name(&ed.font_field()).label(), "Simplex");
 
-    let _ = app.update(Message::MTextFontPicker(FontPickerEvent::Pick(
+    let _ = app.update(Message::MText(MTextMsg::FontPicker(FontPickerEvent::Pick(
         FontChoice::StyleDefault,
-    )));
+    ))));
     let ed = app.mtext_editor.as_ref().unwrap();
     assert!(!ed.content.text().contains("\\F"), "{}", ed.content.text());
 }
@@ -208,7 +210,7 @@ fn the_mtext_picker_writes_the_shx_file_the_style_would_store() {
 #[test]
 fn a_bare_stroke_name_in_the_drawing_is_listed_as_its_shx_file() {
     let app = app_with_styles(vec![style("Old", "txt", ""), style("Roman", "RomanS", "")]);
-    let doc = &app.tabs[app.active_tab].scene.document;
+    let doc = &app.tabs[app.active_tab].scene.session.document;
     let drawing: Vec<_> = catalogue(doc, false)
         .into_iter()
         .take_while(|entry| entry.section == Section::Drawing)

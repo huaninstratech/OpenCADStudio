@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::manifest::{EntityClasses, PluginManifest};
-use crate::ribbon::CadModule;
+use crate::ribbon::{CadModule, RibbonTab};
 
 // Re-export the document crate and the types that appear in the HostApi trait
 // so out-of-tree plugins can use them without adding their own document
@@ -34,12 +34,20 @@ pub use document::xdata::{ExtendedDataRecord, XDataValue};
 pub use document::{Document, EntityType, Handle};
 
 use crate::ipc::protocol::{PluginRequest, PluginResponse};
-use crate::scene::{PanelScene, PanelSurface, SceneRevision, SurfaceReject, SurfaceRejectCode};
+use crate::scene::{PanelScene, SceneRevision, SurfaceReject, SurfaceRejectCode};
 
 /// Thread-safe handle that can issue host requests from plugin worker threads.
 /// Out-of-process V4 plugins implement this; in-process hosts may return `None`.
 pub trait PluginRequestSender: Send + Sync {
     fn request(&self, req: PluginRequest) -> Result<PluginResponse, PluginRequestError>;
+
+    /// Send a request without waiting immediately for its response.
+    /// Ordering on the wire is still preserved when called from a single thread;
+    /// implementations may fall back to [`Self::request`] when pipelining is unavailable
+    /// or its in-flight window is full.
+    fn post(&self, req: PluginRequest) -> Result<(), PluginRequestError> {
+        self.request(req).map(|_| ())
+    }
 }
 
 /// One page of [`HostApi::query_entities`] (API v14).
@@ -109,6 +117,14 @@ pub enum SolidPrimitive {
         radius: f64,
         height: f64,
         sides: u32,
+    },
+    /// Right circular cone or frustum standing on the plane through
+    /// `center`; `top_radius` 0 gives a cone (API v40).
+    Cone {
+        center: [f64; 3],
+        base_radius: f64,
+        top_radius: f64,
+        height: f64,
     },
 }
 
@@ -327,6 +343,360 @@ pub enum TableOperation {
     /// not listed are kept. Names must be non-empty and distinct. One undo
     /// step; nothing is recorded when every value is already there.
     CustomPropertiesSet { properties: Vec<(String, String)> },
+    /// Per-viewport layer colour, as VPLAYER COLOR writes it, on many layers
+    /// and viewports in one step (API v35). `layers` is a comma-separated list
+    /// of name patterns read as the layer filters read them (`*` any run, `?`
+    /// one character, `#` one digit, ignoring case); at least one layer must
+    /// match. The targets are the floating viewports of `layout` (of every
+    /// paper-space layout when `None`), only those in `viewports` when it is
+    /// not empty, minus `except`. `color` is an index or a true colour. One
+    /// undo step; the result is a null handle.
+    LayerViewportColor {
+        layers: String,
+        layout: Option<String>,
+        viewports: Vec<Handle>,
+        except: Vec<Handle>,
+        color: document::types::Color,
+    },
+    /// Set the insertion units of a block definition (API v38), the INSUNITS
+    /// code an insert of it is scaled from (0 unitless .. 24, as the block
+    /// properties offer them). One undo step; the result is the block's handle.
+    BlockUnitsSet { name: String, units: i16 },
+    /// Set what DWGPROPS edits, in one undo step (API v38). Each `Some`
+    /// standard property is replaced; `custom`, when given, replaces the
+    /// whole custom property list (names non-empty and distinct), so a plugin
+    /// removes, renames or reorders properties with it. Setting the hyperlink
+    /// base sets the drawing's HYPERLINKBASE too, as DWGPROPS does. Nothing is
+    /// recorded when every value is already there; the result is a null handle.
+    DrawingPropertiesSet {
+        title: Option<String>,
+        subject: Option<String>,
+        author: Option<String>,
+        keywords: Option<String>,
+        comments: Option<String>,
+        revision_number: Option<String>,
+        hyperlink_base: Option<String>,
+        custom: Option<Vec<(String, String)>>,
+    },
+    /// Open the drawing at `path` in a tab, or switch to the tab already
+    /// showing it, then make `layout` current when given (API v39). Returns
+    /// once the drawing is the active one; the session then acts on it, and
+    /// `tab_id` names it. The result is the layout's handle, else null.
+    DrawingOpen { path: String, layout: Option<String> },
+    /// Add the linetypes a `.lin` source defines, complex ones with text and
+    /// shapes included (`*NAME,description` then `A,0.5,-0.2,["G",Standard,S=0.1,X=-0.05,Y=-0.05],-0.2`).
+    /// Refused when it defines none or a name the drawing already has. Returns
+    /// the first linetype's handle (API v40).
+    LinetypeLoad { definition: String },
+    /// Show visibility state `state` on the block reference `insert`, as its
+    /// Visibility property does: other references and the definition stay as
+    /// they are. Refused for a block without that state and on a locked layer
+    /// (API v41).
+    BlockVisibilitySet { insert: Handle, state: String },
+    /// Add a named group of the entities `members`, in that order (none is
+    /// allowed: an empty group). Refused for an empty name, a name a group
+    /// already has, or a handle that is not an entity. Returns the group's
+    /// handle (API v43).
+    GroupCreate { name: String, members: Vec<Handle> },
+    /// Append the entities `members` to the group called `name`; those already
+    /// in it are skipped. Refused for an unknown group or a handle that is not
+    /// an entity, with nothing appended. Returns the group's handle (API v43).
+    GroupAppend { name: String, members: Vec<Handle> },
+    /// Save the active drawing to `path`, which then is the drawing's file, as
+    /// SAVEAS does. A `.dxf` path writes DXF; a path without an extension gets
+    /// `.dwg`. An existing file is replaced. Returns a
+    /// null handle (API v43).
+    DrawingSaveAs { path: String },
+    /// Take the entities `members` out of the group called `name`; the group
+    /// stays, even when empty. Refused for an unknown group or a handle that is
+    /// not in it, with nothing removed. Returns the group's handle (API v44).
+    GroupRemove { name: String, members: Vec<Handle> },
+    /// Delete the group called `name`; its entities stay. Refused for an
+    /// unknown group. Returns the deleted group's handle (API v44).
+    GroupDelete { name: String },
+    /// Give the civil point group `object` its point style and point label
+    /// style, or the COGO point `object` its label style, as their properties
+    /// do. The styles are the handles of `AECC_POINT_STYLE` and
+    /// `AECC_LABEL_COLLECTOR_STYLE` objects; `None` keeps a group's style as
+    /// it is. A COGO point takes no point style (its group gives it). One
+    /// undo step; returns `object` (API v46).
+    CivilPointStylesSet {
+        object: Handle,
+        style: Option<Handle>,
+        label_style: Option<Handle>,
+    },
+    /// Set one dynamic property of the block reference `insert`, as its row
+    /// in the Properties palette does: `property` is the row's label (such as
+    /// a parameter's `Distance1` or its own label) or its control API field id
+    /// (`dyn_<parameter>_<component>`); `value` is a number or expression for
+    /// a length, angle or position, or the option's name for a flip state,
+    /// lookup or table row. One undo step; returns `insert`. Refused for an
+    /// unknown property, a value the parameter does not accept and on a
+    /// locked layer (API v49).
+    BlockParameterSet {
+        insert: Handle,
+        property: String,
+        value: String,
+    },
+    /// Set a layout's page setup from its PLOTSETTINGS DXF groups, as
+    /// `entmod` on a LAYOUT object and the IAcadLayout plot properties do
+    /// (API v53). `texts`: 1 page setup name, 2 plot device, 4 canonical
+    /// media name, 6 plot view name, 7 plot style table. `reals`: 40–43
+    /// margins (left, bottom, right, top, mm), 44/45 paper size (mm), 46/47
+    /// plot origin, 48/49 and 140/141 plot window corners, 142/143 custom
+    /// scale (paper units, drawing units), 147 scale factor, 148/149 paper
+    /// image origin. `ints`: 70 plot flags, 72 paper units (0–2), 73 rotation
+    /// (0–3), 74 plot type (0–5), 75 standard scale type, 76 shade plot
+    /// mode, 77 shade plot resolution. Refused for any other code or a value
+    /// out of range; one undo step, nothing recorded when every value is
+    /// already there.
+    LayoutSetPlotSettings {
+        name: String,
+        texts: Vec<(i16, String)>,
+        reals: Vec<(i16, f64)>,
+        ints: Vec<(i16, i16)>,
+    },
+    /// Give the civil profile view `view` the profile view style `style` (an
+    /// `AECC_PROFILE_VIEW_STYLE` object), as the style picker does: the
+    /// view's automatic range re-pads to the new style's grid and its title
+    /// and vertical scale follow the style. Refused for a view or style the
+    /// writer cannot rewrite exactly (a hand-set range, a style whose title
+    /// or axis titles differ). One undo step; returns `view` (API v68).
+    CivilProfileViewStyleSet { view: Handle, style: Handle },
+    /// Create a TIN surface from triangles the plugin already has, as
+    /// LANDXMLIMPORT creates one: the triangles are kept as given. Each
+    /// triangle is three indices into `vertices`, counter-clockwise in plan.
+    /// `hidden` is empty (every triangle shows) or one flag per triangle. A
+    /// name a surface already has is refused, as is a layer that does not
+    /// exist and anything the drawing's codec refuses, with its message. One
+    /// undo step; returns the surface's handle (API v72).
+    CivilTinSurfaceCreate {
+        name: String,
+        layer: String,
+        vertices: Vec<[f64; 3]>,
+        triangles: Vec<[u32; 3]>,
+        hidden: Vec<bool>,
+    },
+    /// Create a civil alignment through `vertices` (easting, northing), as
+    /// LANDXMLIMPORT creates one. `curves` says what happens at each inner
+    /// vertex, so it has two entries fewer than `vertices`. An alignment
+    /// that starts on an arc gives the middle of the arc from the first
+    /// vertex to the second as `first_arc`. `start_station` is the station
+    /// of the first vertex. A name an alignment already has is numbered, as
+    /// on import. Refused for a layer that does not exist and for anything
+    /// the drawing's codec refuses, with its message. One undo step; returns
+    /// the alignment's handle (API v73).
+    CivilAlignmentCreate {
+        name: String,
+        layer: String,
+        start_station: f64,
+        vertices: Vec<[f64; 2]>,
+        first_arc: Option<[f64; 2]>,
+        curves: Vec<CivilAlignmentCurve>,
+    },
+    /// Create a layout profile on the civil alignment `alignment`, as
+    /// LANDXMLIMPORT creates one. `pvis` are (station, elevation), the
+    /// stations counted as the alignment counts them from its start station.
+    /// `curves` says what happens at each inner PVI, so it has two entries
+    /// fewer than `pvis`. Refused for a handle that is not an alignment, a
+    /// layer that does not exist and anything the drawing's codec refuses,
+    /// with its message. One undo step; returns the profile's handle
+    /// (API v74).
+    CivilProfileCreate {
+        alignment: Handle,
+        name: String,
+        layer: String,
+        pvis: Vec<[f64; 2]>,
+        curves: Vec<CivilProfileCurve>,
+    },
+    /// Give the group called `name` the name `new_name`; an unnamed group
+    /// (`*A1`) given a name becomes a named one. Refused for an unknown
+    /// group, a name AutoCAD would not accept or one another group has.
+    /// Returns the group's handle (API v76).
+    GroupRename { name: String, new_name: String },
+    /// Give the civil surface `surface` (TIN, grid or volume) the surface
+    /// style `style` (an `AECC_SURFACE_STYLE` of the drawing). Its geometry,
+    /// definitions, analysis, name and layer stay. One undo step; returns
+    /// `surface` (API v77).
+    CivilSurfaceStyleSet { surface: Handle, style: Handle },
+    /// Set the minor and major contour intervals of the surface style
+    /// `style`; every surface with the style follows. The major interval is
+    /// a whole number of minor ones. One undo step; returns `style` (API v77).
+    CivilSurfaceContourIntervalsSet {
+        style: Handle,
+        minor: f64,
+        major: f64,
+    },
+    /// Show or hide components of the surface style `style` in plan, each
+    /// by its index in the plan list (0 points, 1 triangles, 2 border,
+    /// 3 major contours, 4 minor contours, 5 user contours, 6 gridded,
+    /// 7 directions, 8 elevations, 9 slopes, 10 slope arrows,
+    /// 11 watersheds). Their colours, layers and linetypes stay. One undo
+    /// step; returns `style` (API v77).
+    CivilSurfaceStyleComponentsSet {
+        style: Handle,
+        shown: Vec<(u16, bool)>,
+    },
+    /// Add a copy of the civil style `style` named `name` to its collection,
+    /// as Civil 3D's Copy does: alignment, profile, profile view, section
+    /// view, band set, code set, surface, corridor and assembly styles.
+    /// Refused for another kind, an empty name or one the collection has.
+    /// One undo step; returns the copy's handle (API v80).
+    CivilStyleDuplicate { style: Handle, name: String },
+    /// [`TableOperation::CivilAlignmentCreate`] with station equations
+    /// (#5341). Each equation stands at `along`, the length along the
+    /// alignment from its first vertex (not a station), and makes the
+    /// stations ahead of it count from `ahead`, up or down. `along` values
+    /// increase and lie inside the alignment, not at an end; the first
+    /// vertex keeps `start_station`. Refused as a whole, with nothing
+    /// written, when an equation cannot be placed. One undo step; returns
+    /// the alignment's handle (API v83).
+    CivilAlignmentCreateWithEquations {
+        name: String,
+        layer: String,
+        start_station: f64,
+        vertices: Vec<[f64; 2]>,
+        first_arc: Option<[f64; 2]>,
+        curves: Vec<CivilAlignmentCurve>,
+        equations: Vec<CivilStationEquation>,
+    },
+}
+
+/// A station equation of
+/// [`TableOperation::CivilAlignmentCreateWithEquations`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CivilStationEquation {
+    /// Length along the alignment from its first vertex.
+    pub along: f64,
+    /// The station the alignment counts from there on.
+    pub ahead: f64,
+    /// Whether the stations ahead go up (`true`) or down.
+    pub increasing: bool,
+}
+
+/// The vertical curve at an inner PVI, in
+/// [`TableOperation::CivilProfileCreate`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CivilProfileCurve {
+    /// The grades meet at the PVI.
+    None,
+    /// A symmetric parabola of this length.
+    Parabola { length: f64 },
+    /// A parabola of these lengths before and after the PVI.
+    Asymmetric { before: f64, after: f64 },
+    /// A circular curve of this radius.
+    Circular { radius: f64 },
+}
+
+/// What an alignment does at an inner vertex, in
+/// [`TableOperation::CivilAlignmentCreate`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CivilAlignmentCurve {
+    /// The straights meet at the vertex.
+    None,
+    /// An arc of this radius, tangent to the straights either side.
+    Arc { radius: f64 },
+    /// Clothoids of these lengths either side of an arc of this radius.
+    SpiralCurveSpiral {
+        spiral_in: f64,
+        radius: f64,
+        spiral_out: f64,
+    },
+    /// The segment from this vertex to the next is an arc through `mid`.
+    FixedArc { mid: [f64; 2] },
+}
+
+/// Write a layout's PLOTSETTINGS groups, as `TableOperation::LayoutSetPlotSettings`
+/// asks. Nothing is written unless every group is a known code with a value in
+/// range; a new paper size or rotation moves a paper-space sheet's limits.
+pub fn apply_layout_plot_settings(
+    layout: &mut document::objects::Layout,
+    texts: &[(i16, String)],
+    reals: &[(i16, f64)],
+    ints: &[(i16, i16)],
+) -> Result<(), String> {
+    let mut edited = layout.clone();
+    for (code, value) in texts {
+        let field = match code {
+            1 => &mut edited.plot_page_name,
+            2 => &mut edited.plot_printer_name,
+            4 => &mut edited.paper_size,
+            6 => &mut edited.plot_view_name,
+            7 => &mut edited.plot_style_sheet,
+            _ => return Err(format!("group {code} is not a page setup text")),
+        };
+        *field = value.clone();
+    }
+    for &(code, value) in reals {
+        if !value.is_finite() {
+            return Err(format!("group {code} must be a finite number"));
+        }
+        let field = match code {
+            40 => &mut edited.plot_margin_left,
+            41 => &mut edited.plot_margin_bottom,
+            42 => &mut edited.plot_margin_right,
+            43 => &mut edited.plot_margin_top,
+            44 => &mut edited.paper_width,
+            45 => &mut edited.paper_height,
+            46 => &mut edited.plot_origin_x,
+            47 => &mut edited.plot_origin_y,
+            48 => &mut edited.plot_window_min_x,
+            49 => &mut edited.plot_window_min_y,
+            140 => &mut edited.plot_window_max_x,
+            141 => &mut edited.plot_window_max_y,
+            142 => &mut edited.plot_scale_numerator,
+            143 => &mut edited.plot_scale_denominator,
+            147 => &mut edited.plot_scale_factor,
+            148 => &mut edited.paper_image_origin_x,
+            149 => &mut edited.paper_image_origin_y,
+            _ => return Err(format!("group {code} is not a page setup number")),
+        };
+        // A value sent back unchanged (an `entmod` list holds every group) is kept.
+        if *field == value {
+            continue;
+        }
+        let positive = matches!(code, 44 | 45 | 142 | 143 | 147);
+        if positive && value <= 0.0 || matches!(code, 40..=43) && value < 0.0 {
+            return Err(format!("group {code} is out of range: {value}"));
+        }
+        *field = value;
+    }
+    for &(code, value) in ints {
+        let (field, range) = match code {
+            70 => {
+                edited.plot_flags = document::objects::PlotFlags::from_bits(value.into());
+                continue;
+            }
+            72 => (&mut edited.plot_paper_units, 0..=2),
+            73 => (&mut edited.plot_rotation, 0..=3),
+            74 => (&mut edited.plot_type, 0..=5),
+            75 => (&mut edited.plot_scale_type, 0..=32),
+            76 => (&mut edited.shade_plot_mode, 0..=5),
+            77 => (&mut edited.shade_plot_resolution, -1..=5),
+            _ => return Err(format!("group {code} is not a page setup integer")),
+        };
+        if *field != value && !range.contains(&value) {
+            return Err(format!("group {code} is out of range: {value}"));
+        }
+        *field = value;
+    }
+    let sheet_moved = (edited.paper_width, edited.paper_height, edited.plot_rotation)
+        != (layout.paper_width, layout.paper_height, layout.plot_rotation);
+    // Model space keeps its own limits.
+    if sheet_moved && !edited.name.eq_ignore_ascii_case("Model") {
+        // The sheet's limits follow the paper as it lies, as LayoutSetPage keeps them.
+        let (x, y) = if edited.plot_rotation % 2 == 1 {
+            (edited.paper_height, edited.paper_width)
+        } else {
+            (edited.paper_width, edited.paper_height)
+        };
+        edited.min_limits = (0.0, 0.0);
+        edited.max_limits = (x, y);
+        edited.min_extents = (0.0, 0.0, 0.0);
+        edited.max_extents = (x, y, 0.0);
+    }
+    *layout = edited;
+    Ok(())
 }
 
 /// The style tables `TableOperation` can rename, delete or make current.
@@ -389,21 +759,27 @@ pub enum SolidOperation {
         layer: Option<String>,
         delete_source: bool,
     },
-    /// Combine two solids into a new one. Both operands are consumed unless
-    /// `keep_operands`; the result goes on `layer` or the first operand's
-    /// layer. The kernel refuses some cases (coincident faces, cuts it has no
-    /// closed form for); a refusal changes nothing. Curved operands can take a
-    /// second or two, and the host thread is busy meanwhile.
     /// Embed a picture file as an OLE frame whose bottom-left corner is at
     /// `origin`, `width` drawing units wide, keeping the picture's aspect.
     /// PNG, JPEG and BMP are stored as read; other formats are re-encoded as
     /// PNG. The frame goes on `layer` (layer `0` when `None`).
+    ///
+    /// Returns the handle of an empty placeholder frame at once; the host
+    /// reads and decodes the picture on a worker thread and fills the frame
+    /// (updating its height to match the picture's aspect unless its corners
+    /// were already edited) after the call returns. If reading fails, the
+    /// error is reported on the command line and the empty frame remains.
     EmbedPicture {
         path: String,
         origin: [f64; 3],
         width: f64,
         layer: Option<String>,
     },
+    /// Combine two solids into a new one. Both operands are consumed unless
+    /// `keep_operands`; the result goes on `layer` or the first operand's
+    /// layer. The kernel refuses some cases (coincident faces, cuts it has no
+    /// closed form for); a refusal changes nothing. Curved operands can take a
+    /// second or two, and the host thread is busy meanwhile.
     Boolean {
         first: Handle,
         second: Handle,
@@ -411,6 +787,41 @@ pub enum SolidOperation {
         layer: Option<String>,
         keep_operands: bool,
     },
+    /// Sweep a planar profile along a path entity (line, arc, circle,
+    /// polyline, 3D polyline, ellipse or spline), as the SWEEP command does
+    /// with its default options: a solid when the profile is closed, a
+    /// surface when it is open. The result goes on `layer`, or the profile's
+    /// layer when `None`; `delete_profile` erases the profile afterwards. The
+    /// path is kept (API v40).
+    Sweep {
+        profile: Handle,
+        path: Handle,
+        layer: Option<String>,
+        delete_profile: bool,
+    },
+}
+
+/// One reference the drawing attaches, as the External References palette
+/// lists it (API v42).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct XrefInfo {
+    /// The reference's name; a DWG xref's block name.
+    pub name: String,
+    /// `dwg_xref`, `image`, `pdf`, ... as the bridge's `xrefs` read names it.
+    pub kind: String,
+    /// `loaded`, `unloaded`, `not_found`, `failed`, `stale`, ...
+    pub status: String,
+    /// The path the drawing stores.
+    pub saved_path: String,
+    /// Where the host found the file, when it did.
+    pub resolved_path: Option<String>,
+    /// Attached inside another reference rather than to this drawing.
+    pub nested: bool,
+    /// The model-space block references placing a DWG xref.
+    pub inserts: Vec<Handle>,
+    /// The bounds of those references in this drawing's coordinates, while
+    /// the xref is loaded.
+    pub extents: Option<([f64; 3], [f64; 3])>,
 }
 
 /// Value of a host-managed drafting or document setting exposed to plugins.
@@ -588,6 +999,28 @@ pub enum HostNotification {
         sequence: u64,
         event: crate::scene::SurfaceEvent,
     },
+    /// v53 the entity the user double-clicked in the drawing and that took
+    /// none of the host's editors — the double-click started no command and
+    /// edited no table cell: the entity was activated, and the plugin opens
+    /// whatever edit surface it holds for it. `tab_id` is the tab of the
+    /// viewport the double-click happened in, `handle` names the entity and
+    /// `kind` is the kind id the host's registry assigns the object
+    /// (`"unknown"` when the registry holds no kind for it). Routed per
+    /// endpoint: only plugins whose manifest declares v53 receive it —
+    /// a v52 runner cannot decode tag 17 (`notification_api_version`
+    /// gate). Discriminant 17.
+    EntityActivated {
+        tab_id: u64,
+        handle: Handle,
+        kind: String,
+    },
+    /// v65: the drawing in front changed. The user switched tabs, opened or
+    /// closed one, or the host made a drawing in front. `tab_id` names the
+    /// tab in front now. Sent once per tab that comes in front, also for the
+    /// first one, at the message boundary that noticed the change. Routed
+    /// per endpoint to plugins that declare v65 (`notification_api_version`
+    /// gate). Discriminant 18.
+    TabActivated { tab_id: u64 },
     /// Fallback for notification variants added in future minor revisions.
     /// Carries the raw bincode payload so an older peer can ignore it without
     /// failing deserialization.
@@ -613,6 +1046,28 @@ pub struct DocumentDeltaSnapshot {
     /// Store-mapping generation; increments when the backing file is
     /// replaced (resize/reopen).
     pub generation: u64,
+}
+
+impl HostNotification {
+    /// The tab of the drawing a notification names; `None` for one that
+    /// concerns the application rather than one drawing (API v65). The ids
+    /// are the ones [`HostApi::tab_id`] names.
+    pub fn tab(&self) -> Option<u64> {
+        match self {
+            Self::DocumentChangedV4 { tab_id, .. }
+            | Self::DocumentTabClosed { tab_id, .. }
+            | Self::SelectionChangedV4 { tab_id, .. }
+            | Self::CommandStateChanged { tab_id, .. }
+            | Self::DrawingChanged { tab_id, .. }
+            | Self::DocumentOpened { tab_id, .. }
+            | Self::DocumentChangedRegions { tab_id, .. }
+            | Self::SelectionChangedDigest { tab_id, .. }
+            | Self::DocumentChangedDelta { tab_id, .. }
+            | Self::EntityActivated { tab_id, .. }
+            | Self::TabActivated { tab_id, .. } => Some(*tab_id),
+            _ => None,
+        }
+    }
 }
 
 impl Serialize for HostNotification {
@@ -748,6 +1203,16 @@ impl Serialize for HostNotification {
                 bincode::serialize_into(&mut bytes, event).map_err(serde::ser::Error::custom)?;
             }
             HostNotification::Unknown(raw) => bytes.extend_from_slice(raw),
+            HostNotification::TabActivated { tab_id } => {
+                bytes.push(18);
+                bincode::serialize_into(&mut bytes, tab_id).map_err(serde::ser::Error::custom)?;
+            }
+            HostNotification::EntityActivated { tab_id, handle, kind } => {
+                bytes.push(17);
+                bincode::serialize_into(&mut bytes, tab_id).map_err(serde::ser::Error::custom)?;
+                bincode::serialize_into(&mut bytes, handle).map_err(serde::ser::Error::custom)?;
+                bincode::serialize_into(&mut bytes, kind).map_err(serde::ser::Error::custom)?;
+            }
         }
         bytes.serialize(serializer)
     }
@@ -886,6 +1351,16 @@ impl<'de> Deserialize<'de> for HostNotification {
                         event,
                     },
                 )
+                .map_err(serde::de::Error::custom),
+            17 => bincode::deserialize(rest)
+                .map(|(tab_id, handle, kind)| HostNotification::EntityActivated {
+                    tab_id,
+                    handle,
+                    kind,
+                })
+                .map_err(serde::de::Error::custom),
+            18 => bincode::deserialize(rest)
+                .map(|tab_id| HostNotification::TabActivated { tab_id })
                 .map_err(serde::de::Error::custom),
             _ => Ok(HostNotification::Unknown(bytes)),
         }
@@ -1043,6 +1518,23 @@ pub trait BuiltinPlugin: Send + Sync {
     /// API major 4 or newer.
     fn on_notification(&mut self, _command_id: Option<u64>, _notification: HostNotification) {}
 
+    /// A host notification together with the request path of the drawing it
+    /// names (API v65). `host` reaches that drawing: a request made through
+    /// it is served there, whichever drawing is in front; for a notification
+    /// that names no drawing, in the drawing in front. The default ignores
+    /// `host`, so a plugin of an older API sees only `on_notification`. The
+    /// runner calls this for plugins that report API v65 or newer, and then
+    /// does not call [`Self::on_notification`].
+    fn on_notification_with_host(
+        &mut self,
+        host: &mut dyn HostApi,
+        command_id: Option<u64>,
+        notification: HostNotification,
+    ) {
+        let _ = host;
+        self.on_notification(command_id, notification);
+    }
+
     /// Lifecycle callback invoked once after the runner connects. The plugin
     /// receives the active document tab's `HostApi` so it can set up worker
     /// threads or cache `plugin_request_sender()` before any user command runs.
@@ -1148,6 +1640,157 @@ pub trait BuiltinPlugin: Send + Sync {
     ) -> Result<String, String> {
         Err(format!("unknown tool '{name}'"))
     }
+
+    /// More ribbon tabs beside [`Self::ribbon`] (API v31). A tab with
+    /// [`RibbonTab::contextual`] set is shown only while the selection holds
+    /// an entity its rule matches, the way a corridor or alignment gets its
+    /// own tab while it is selected.
+    ///
+    /// The runner only calls this for plugins whose exported
+    /// `ocs_plugin_api_version` symbol reports API major 31 or newer.
+    fn ribbon_tabs(&self) -> Vec<RibbonTab> {
+        Vec::new()
+    }
+
+    /// The plugin's declarations as JSON text (API v47, additive):
+    /// capabilities, record schemas and commands; later versions add kinds.
+    /// `None` for a plugin without declarations (the default).
+    ///
+    /// The text is data of the plugin binary, returned as text and not as a
+    /// struct so that a plugin compiled against an older API keeps loading
+    /// when the declarations grow. The runner calls this only for plugins
+    /// whose exported `ocs_plugin_api_version` reports API major 47 or
+    /// newer.
+    ///
+    /// Top-level keys the host reads today:
+    ///
+    /// - `record_schemas`: a list of `{ "app", "schema_version", "schema" }`,
+    ///   one per record app the plugin's manifest declares. `schema` is a
+    ///   JSON Schema of the record's JSON form; a schema for an app the
+    ///   manifest does not declare is ignored.
+    /// - `capabilities`: a list of names.
+    /// - `commands`: a list of `{ "id", "title", "kind", "op",
+    ///   "input_schema", "undo_label" }` (stage S07). `kind` is `Command`
+    ///   (the plugin carries the command out itself, through the existing
+    ///   dispatch) or `HostOp` (the host runs the operation `op` names,
+    ///   validating arguments against `input_schema` and opening the
+    ///   command's `undo_label` step). `Recipe` is refused in this stage.
+    ///   Commands are validated once when the plugin loads; an invalid one
+    ///   is dropped with an error line and never stops the others. These
+    ///   are the only keys read: a command that names any other key — the
+    ///   plan's `applies_to`, or a key of a later stage — is dropped with
+    ///   an error line naming the key. A declared command places nothing
+    ///   in a ribbon or a context menu yet; it is listed by the command
+    ///   reads and runs through the dispatch or the op it names.
+    /// - `context_menu` (API v53): a list of `{ "id", "label" }` entries.
+    ///   While the selection holds an entity carrying XDATA of one of the
+    ///   manifest's `xdata_apps`, the host shows them as their own group at
+    ///   the end of its right-click menu; picking one calls
+    ///   [`Self::on_context_menu`] with the entry's `id`.
+    /// - `region_decoders` (API v66): a list of `{ "name", "extensions" }`
+    ///   entries. Images of files with one of the extensions are drawn
+    ///   through [`Self::region_info`] and [`Self::decode_region`].
+    /// - `xdata_properties` (API v69): a list of `{ "app", "title",
+    ///   "separator", "rows": [{ "key", "label" }] }` entries, `app` one of the
+    ///   manifest's `xdata_apps`. While the plugin is loaded, the Properties
+    ///   window shows an entity's record under `app` as a read-only section
+    ///   `title` (default: the app), with one row per declared key the
+    ///   record holds as a `key<separator>value` string (separator default
+    ///   `=`), in declared order, named by its `label` (default: the key).
+    ///   Undeclared strings stay out, as does the record's raw row.
+    fn declarations(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// A double-click on `handle`, an entity carrying XDATA of one of this
+    /// plugin's manifest `xdata_apps` (API v53). `point` is the clicked
+    /// world point. Return `true` when the plugin handled it (opened its own
+    /// dialog or panel, say); `false` lets the host open its own editor, as
+    /// it does for any other entity.
+    ///
+    /// The host asks before its built-in editors, after its locked-layer
+    /// check, and wraps the call in one undo step: everything the plugin
+    /// writes from here undoes together. The host guards this call: a panic
+    /// or a transport error counts as `false`. The runner only calls this
+    /// for plugins whose exported `ocs_plugin_api_version` reports API
+    /// major 53 or newer.
+    fn on_double_click(
+        &mut self,
+        _host: &mut dyn HostApi,
+        _handle: Handle,
+        _point: [f64; 3],
+    ) -> bool {
+        false
+    }
+
+    /// A pick of the right-click menu entry `id`, one of this plugin's
+    /// declared `context_menu` entries (API v53). `handles` are the selected
+    /// entities carrying XDATA of one of the manifest's `xdata_apps`, in
+    /// selection order; there is at least one. Return `true` when the plugin
+    /// handled the pick.
+    ///
+    /// The host wraps the call in one undo step, as for
+    /// [`Self::on_double_click`], and guards it the same way: a panic or a
+    /// transport error counts as `false`. The runner only calls this for
+    /// plugins whose exported `ocs_plugin_api_version` reports API major 53
+    /// or newer.
+    fn on_context_menu(&mut self, _host: &mut dyn HostApi, _id: &str, _handles: &[Handle]) -> bool {
+        false
+    }
+
+    /// Size and georeference of the raster at `path`, for a plugin that
+    /// declares a region decoder (API v66): the `region_decoders` key of its
+    /// declarations lists the file extensions it reads, and the host asks
+    /// only for those. `None` when the plugin does not read this file; the
+    /// host then tries its other decoders.
+    ///
+    /// The host asks a second instance of the plugin that it starts for
+    /// decoding alone, the first time a file of a declared extension needs
+    /// it, from a worker or plot thread. That instance gets no notifications
+    /// and serves no document, so this method and [`Self::decode_region`]
+    /// must not rely on what a command or a panel set up. The runner only
+    /// calls this for plugins whose exported `ocs_plugin_api_version`
+    /// reports API major 66 or newer.
+    fn region_info(&mut self, _path: &str) -> Option<RegionRasterInfo> {
+        None
+    }
+
+    /// The source pixels `rect` (`[x, y, w, h]`, top-left origin, full
+    /// resolution, inside the raster) of `path` resampled to `out`
+    /// (`width, height`): exactly `out.0 × out.1` RGBA pixels, top row first
+    /// (API v66). The runner hands them to the host through shared memory.
+    /// Called from the decoding instance described at
+    /// [`Self::region_info`]; a view or a plot asks for the part it shows,
+    /// at the pixels it needs, so `out` is at most 4096 pixels along a side.
+    fn decode_region(
+        &mut self,
+        _path: &str,
+        _rect: [u32; 4],
+        _out: (u32, u32),
+    ) -> Result<Vec<u8>, String> {
+        Err("this plugin decodes no rasters".to_string())
+    }
+}
+
+/// What a plugin's region decoder knows of a raster before reading pixels
+/// (API v66): see [`BuiltinPlugin::region_info`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RegionRasterInfo {
+    /// Full-resolution size in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The placement the file carries in itself, when it has one.
+    pub georef: Option<RegionRasterGeoref>,
+}
+
+/// A raster's own placement (API v66): the affine map from the upper-left
+/// corners of its pixels to map coordinates (`x = t0 + t1·col + t2·row`,
+/// `y = t3 + t4·col + t5·row`, the GDAL order), and whether those
+/// coordinates are in metres.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RegionRasterGeoref {
+    pub transform: [f64; 6],
+    pub metres: bool,
 }
 
 /// One operation a plugin offers to AI clients (API v25): see
@@ -1175,6 +1818,22 @@ pub enum InteractiveInputKind {
     /// Free-form command-line text: preserves letter case, bypasses math
     /// evaluation, and keeps Space literal until Enter submits.
     FreeText,
+    /// A number of the given kind (API v50), submitted as a
+    /// [`InteractiveInputKind::SingleToken`] step is. The host reads the typed
+    /// text with its entry reader (arithmetic such as `=2*4`) and hands the
+    /// plugin the plain number; text that does not read as one, such as a
+    /// keyword, reaches the plugin as typed.
+    Number(NumberKind),
+}
+
+/// What an [`InteractiveInputKind::Number`] step reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "host", derive(serde::Serialize, serde::Deserialize))]
+pub enum NumberKind {
+    /// A real number with no unit.
+    Real,
+    /// A whole number.
+    Integer,
 }
 
 /// A point-driven interactive command a plugin starts via
@@ -1290,6 +1949,29 @@ pub trait InteractiveCommand: Send {
     /// Command-line text submitted while [`Self::input_kind`] awaits text (API v27).
     fn on_text_input(&mut self, _text: &str) -> CommandStep {
         CommandStep::NeedPoint
+    }
+
+    /// An object pick answered as a reference (API v52, additive): the same
+    /// pick [`Self::on_object_pick`] serves, with the registry kind of the
+    /// picked object and, where the host can name one from the pick point,
+    /// the zero-based slot of the picked element. The host sends this answer
+    /// only to plugins whose manifest declares v52 or newer, and only for an
+    /// object of a registered kind; every other pick stays on
+    /// [`Self::on_object_pick`]. The default declines, exactly like the
+    /// legacy pick default.
+    fn on_object_pick_ref(&mut self, _pick: ObjectPickRef) -> CommandStep {
+        CommandStep::Cancel
+    }
+    /// The point ortho, polar tracking and the Shift axis lock measure the
+    /// next point from (API v71, additive), in world coordinates. A command
+    /// that continues a run another command began (one segment written per
+    /// click, then [`HostApi::start_interactive`] again) names the end of
+    /// that run here, since the host keeps no last point across the restart.
+    /// The host reads it when the command starts and after each step; `None`
+    /// (the default) keeps the host's own last point. Only plugins whose
+    /// manifest declares v71 or newer are asked.
+    fn drafting_base(&self) -> Option<[f64; 3]> {
+        None
     }
 }
 
@@ -1424,6 +2106,91 @@ pub enum PluginGripShape {
     Square,
     Circle,
     Triangle,
+}
+
+/// The reference a grip is anchored to (API v52, additive): the object
+/// reference plus the field path — and, where the field decodes to a list,
+/// the slot in it — whose current value is the grip's position. The host
+/// computes the grip point from the object's record at declaration time
+/// through the same decode the bounded reads serve, so the grip sits where
+/// the record says instead of where a possibly stale absolute point said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginGripRef {
+    /// The registry kind of the anchored object (the kind `entity.resolve@1`
+    /// reports for the handle).
+    pub kind: String,
+    /// The anchored object's handle.
+    pub handle: Handle,
+    /// The field path under the kind's catalog (e.g.
+    /// `"/civil/geometry_points"`) whose value holds the grip position.
+    pub path: String,
+    /// The zero-based slot in the field's value when it decodes to a list
+    /// (an alignment geometry point, a surface point); `None` when the
+    /// field's value is itself a point.
+    #[serde(default)]
+    pub slot: Option<u32>,
+}
+
+/// One grip declaration of the v52 reference-anchored batch (API v52,
+/// additive; the payload of [`HostApi::set_plugin_grips_ref`]).
+///
+/// The declaration carries today's [`PluginGrip`] untouched — its id, its
+/// optional ownership anchor, its constraints and its shape — beside an
+/// optional reference anchor. `reference: Some` anchors the grip to a
+/// record value: the host computes the point from the object's record at
+/// declaration time and the computed point replaces `grip.point`; the
+/// existing axis and XY-plane constraints and every drag rule apply to the
+/// computed point exactly as to an absolute one. `reference: None` behaves
+/// exactly like the same grip in the v11 declaration.
+///
+/// The v11 [`PluginGrip`] struct keeps its exact shape: a bincode payload
+/// shorter than its struct is a decode error, so the struct must not grow —
+/// the anchor rides the new batch instead (the v51 `UpdatePanelValues`
+/// law: a new capability is a new tail variant, the old variant's bytes
+/// stay byte-identical).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginGripDecl {
+    /// The grip as it declares today.
+    pub grip: PluginGrip,
+    /// The reference anchor, when the grip is anchored to a record value
+    /// instead of an absolute point.
+    #[serde(default)]
+    pub reference: Option<PluginGripRef>,
+}
+
+/// One grip declaration of the v70 batch (API v70, additive; the payload of
+/// [`HostApi::set_plugin_grips_based`]): today's [`PluginGrip`] untouched,
+/// beside the point the drag's drafting aids measure from.
+///
+/// Ortho, polar tracking and the Shift axis lock measure a grip drag from
+/// the grip's own point. A grip that moves one end of a straight element
+/// names the element's other end here, so ortho keeps the element straight
+/// and polar tracking turns it to the tracked angle, whatever the grip's
+/// starting point. `None` keeps today's behaviour. The axis constraint, the
+/// snaps and every event rule are unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginGripBased {
+    /// The grip as it declares today.
+    pub grip: PluginGrip,
+    /// The absolute world point ortho, polar tracking and the axis lock
+    /// measure the drag from.
+    #[serde(default)]
+    pub drafting_base: Option<[f64; 3]>,
+}
+
+/// Where [`HostApi::set_draw_order`] puts entities in their space's draw
+/// order (API v81, additive).
+///
+/// `Front` and `Back` move them past every other entity of the space;
+/// `Above` and `Under` place them just above the topmost, or just under the
+/// lowest, of the named reference entities. The moved entities keep their
+/// order among themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrawOrderPlacement {
+    Front,
+    Back,
+    Above(Vec<Handle>),
+    Under(Vec<Handle>),
 }
 
 /// A plugin-declared custom grip point (API v11).
@@ -1676,7 +2443,9 @@ pub trait HostApi {
     fn read_record(&self, handle: Handle, app_name: &str) -> Option<&ExtendedDataRecord>;
     /// Attach `record` to entity `handle`, replacing any existing record for the
     /// same application and registering the APPID. Returns `false` if the entity
-    /// does not exist.
+    /// does not exist or is on a locked layer, or when the record is larger
+    /// than a DWG keeps for one application (32767 bytes encoded, about 16000
+    /// characters of text), which a save would otherwise drop silently.
     fn write_record(&mut self, handle: Handle, record: ExtendedDataRecord) -> bool;
     /// Remove the XDATA record for `app_name` from entity `handle`. Returns
     /// `true` if a record was removed.
@@ -1694,6 +2463,22 @@ pub trait HostApi {
     }
     /// Close the step [`HostApi::begin_undo_group`] opened.
     fn end_undo_group(&mut self) {}
+
+    /// Open the undo group the plugin `plugin_id` names with
+    /// [`HostApi::begin_undo_group`], binding the group to that plugin: a
+    /// write request the plugin joins later names this group, and another
+    /// plugin's join is refused. The host's dispatch knows the calling
+    /// plugin here; the default opens the group unbound.
+    fn begin_undo_group_for_plugin(&mut self, _plugin_id: &str, label: &str) {
+        self.begin_undo_group(label);
+    }
+
+    /// Close the undo group `plugin_id` still holds open on this session's
+    /// tab (teardown): the group lands as one step when something changed
+    /// in it and is discarded when nothing did. A host calls this when the
+    /// plugin's command ends, is cancelled, hits its deadline, or its
+    /// process disconnects or dies. The default does nothing.
+    fn close_plugin_undo_groups(&mut self, _plugin_id: &str) {}
 
     /// The entities matching `query`, one page at a time (API v14). `query`
     /// is the JSON of the control API's `query` operation, e.g.
@@ -1761,6 +2546,49 @@ pub trait HostApi {
         None
     }
 
+    /// Load the first page of every host-paged table of the panel `panel_id`
+    /// again (API v65), as registering the panel loaded it. A plugin whose
+    /// points changed, or whose drawing changed elsewhere, calls this
+    /// instead of registering its panel again. Answers whether the host holds
+    /// the panel for the caller and serves its tables.
+    fn refresh_table(&mut self, panel_id: &str) -> bool {
+        let _ = panel_id;
+        false
+    }
+
+    /// [`Self::refresh_table`] for a panel owned by the authenticated caller
+    /// only (API v65).
+    fn refresh_table_for_plugin(&mut self, _plugin_id: &str, panel_id: &str) -> bool {
+        self.refresh_table(panel_id)
+    }
+
+    /// Acquire the calling plugin's read grant for the drawing the call is
+    /// made for (API v65): `entity.read_grant@1` through [`Self::op_invoke`].
+    /// `Err` says why none came: the host refused, or did not run the frame.
+    fn acquire_read_grant(&mut self) -> Result<crate::ops::ReadGrant, String> {
+        let request = crate::ops::ReadGrant::request(
+            0,
+            crate::ops::READ_GRANT_MAX_ROWS,
+            crate::ops::READ_GRANT_MAX_BYTES,
+            crate::ops::READ_GRANT_MAX_WINDOW_MS,
+        )?;
+        let answer = self.op_invoke(&request)?;
+        crate::ops::ReadGrant::from_answer(&answer).map_err(|refusal| refusal.text())
+    }
+
+    /// Run a read under the calling plugin's read grant (API v65): a grant
+    /// is acquired when `grant` is `None`, it names the request's items, and
+    /// a read whose grant the host refuses runs once more under a grant
+    /// acquired afresh; `grant` is what the plugin holds afterwards.
+    /// `Err` says why no answer came.
+    fn read_with_grant(
+        &mut self,
+        grant: &mut Option<crate::ops::ReadGrant>,
+        request: &crate::ops::OpRequest,
+    ) -> Result<crate::ops::OpResponse, String> {
+        crate::ops::read_with_grant(|request| self.op_invoke(request), grant, request)
+    }
+
     /// Returns a thread-safe handle that can issue host requests from worker
     /// threads. Out-of-process V4 plugins implement this; in-process hosts may
     /// return `None`.
@@ -1770,7 +2598,10 @@ pub trait HostApi {
 
     // ── V4 tab/document identity (added for REPL; appended at the end) ───────
 
-    /// Stable tab identifier for the active document tab.
+    /// Stable tab identifier of the drawing this call is made for: the one in
+    /// front for a call of the host, the one a notification names for the
+    /// `host` of [`BuiltinPlugin::on_notification_with_host`]. The same ids
+    /// [`HostNotification::tab`] names.
     fn tab_id(&self) -> u64 {
         self.tab_index() as u64
     }
@@ -1810,7 +2641,12 @@ pub trait HostApi {
     /// Names are case-insensitive. Hosts may support only a subset.
     ///
     /// The desktop host reads `CLAYER`, `CTAB`, `CTEXTSTYLE`, `CELTYPE` and
-    /// `SNAPANG`, and the drawing's numeric and point variables (`INSUNITS`,
+    /// `SNAPANG`; the editing context: `TILEMODE` (1 on the Model tab),
+    /// `CVPORT` (1 on a layout's paper, else the `id` of the active
+    /// `Viewport` entity of the current layout; on the Model tab the current
+    /// tiled viewport, 2, 3, … in pane order), `CANNOSCALE` and
+    /// `CANNOSCALEVALUE` (paper units per drawing unit of the current
+    /// annotation scale); and the drawing's numeric and point variables (`INSUNITS`,
     /// `MEASUREMENT`, `LUNITS`, `LUPREC`, `LTSCALE`, `PDMODE`, `PDSIZE`,
     /// `EXTMIN`, `EXTMAX`, `LIMMIN`, `LIMMAX`, `INSBASE`, ...). A point comes
     /// back as text, `"x,y,z"`.
@@ -1820,6 +2656,11 @@ pub trait HostApi {
 
     /// Set a named host setting without re-entering command dispatch.
     /// Returns the effective value after validation and normalization.
+    ///
+    /// The desktop host sets `CLAYER`, `SNAPANG` (degrees) and what the next
+    /// `HATCH` starts with: `HPNAME` (a pattern name, refused when the pattern
+    /// file lacks it), `HPSCALE` (positive) and `HPANG` (degrees). All three
+    /// are read back by `system_variable` too.
     fn set_system_variable(
         &mut self,
         _name: &str,
@@ -2277,6 +3118,15 @@ pub trait HostApi {
         false
     }
 
+    /// A command name the plugin made available at runtime (a LISP `C:NAME`,
+    /// say), for the command line's autocomplete. API v48, additive; the
+    /// default does nothing, so a plugin on an older host keeps working.
+    fn register_command_name(&mut self, _name: &str) {}
+
+    /// Forget a name registered with [`HostApi::register_command_name`]
+    /// (API v48, additive): the command was undefined or its tab closed.
+    fn unregister_command_name(&mut self, _name: &str) {}
+
     /// Update control values in a persistent dockable side panel or an active
     /// modal dialog (API v7, additive).
     fn update_panel(
@@ -2354,8 +3204,11 @@ pub trait HostApi {
     /// it submits nothing, writes neither UI nor document state, and records no undo
     /// step. The returned [`crate::dialog::PanelSnapshot`] is UI input, not document
     /// authority or a document revision. An asynchronous
-    /// [`HostNotification::PanelAction`] is not a write window and carries no write
-    /// authority; it may only ask the plugin to enter ordinary command dispatch.
+    /// [`HostNotification::PanelAction`] carries no document write authority: a
+    /// handler may update the plugin's own panels through the host it gets in
+    /// [`BuiltinPlugin::on_notification_with_host`] (API v65; e.g. replace a
+    /// `ListBox`'s rows with [`crate::dialog::DialogValue::ChoiceOptions`]), and
+    /// enters ordinary command dispatch to change the drawing.
     ///
     /// Before any write based on a snapshot, the plugin must reject every snapshot
     /// whose `errors` is non-empty, re-read the authoritative document records, and
@@ -2589,6 +3442,257 @@ pub trait HostApi {
     ) -> Result<crate::tables::TableRevision, crate::tables::TableReject> {
         self.panel_surface_table_patch(panel_id, patch)
     }
+
+    /// The references the drawing attaches, a DWG xref with its model-space
+    /// block references and their bounds in this drawing's coordinates
+    /// (API v42).
+    fn xrefs(&mut self) -> Result<Vec<XrefInfo>, String> {
+        Err("this host does not list references".to_owned())
+    }
+
+    /// Grey a ribbon button out (`enabled` false) or enable it again, by its
+    /// tool id: a greyed button cannot be clicked. Returns `false` when no
+    /// ribbon button has that id (API v42).
+    fn set_ribbon_enabled(&mut self, _tool_id: &str, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Show `text` in the status bar under `slot`, replacing what the slot
+    /// showed, or remove the slot with `None`. Slots are shared by all
+    /// plugins, so start the name with your plugin id. Returns `false` when
+    /// the host has no status bar text (API v42).
+    fn set_status_text(&mut self, _slot: &str, _text: Option<&str>) -> bool {
+        false
+    }
+
+    // ---- Batched entity writes (API v45, additive; appended at ABI tail). ----
+
+    /// Replace several existing entities in one host pass, preserving each
+    /// entity's handle and owning block (API v45, additive). Returns one
+    /// outcome per input entity in request order (`false` for unknown handles,
+    /// locked layers, or rejected mutations). Unlike
+    /// [`HostApi::update_entities_transaction`], this does not open its own
+    /// undo step and applies valid items independently.
+    fn update_entities(&mut self, entities: Vec<EntityType>) -> Vec<bool> {
+        entities.into_iter().map(|e| self.update_entity(e)).collect()
+    }
+
+    /// Delete several entities in one host pass (API v45, additive). Returns
+    /// one outcome per input handle in request order (`true` when the entity
+    /// was removed, `false` when absent or on a locked layer).
+    fn remove_entities(&mut self, handles: Vec<Handle>) -> Vec<bool> {
+        handles.into_iter().map(|h| self.remove_entity(h)).collect()
+    }
+
+    // ---- Host operations (API v47, additive; appended at ABI tail). ----
+
+    /// Run a host operation of the host's registry and return the verdict
+    /// on every item (API v47, additive).
+    ///
+    /// The request names an op (the op [`crate::ops::OP_CATALOG`] lists the
+    /// registry) and carries JSON text arguments for each item. The host
+    /// checks the request against the op's caps and rules before the op runs,
+    /// and answers every item as applied or rejected with a reason. The
+    /// plugin receives no document record for an op.
+    ///
+    /// `Err` means the request was not run: its frame broke a rule, or the
+    /// host does not serve the op. The default serves the operations that
+    /// need no host state (today the catalog read) and refuses every other
+    /// op; a host overrides it with its registry.
+    ///
+    /// The undo settings in the request are accepted only for mutating ops.
+    /// A mutating request that applied an item opened exactly one undo step,
+    /// named in the response.
+    fn op_invoke(
+        &mut self,
+        request: &crate::ops::OpRequest,
+    ) -> Result<crate::ops::OpResponse, String> {
+        crate::ops::invoke_builtin(request)
+    }
+
+    /// Checks a plugin's write of an application record before it is stored
+    /// (API v47, additive). `caller_plugin_id` is the authenticated id of the
+    /// plugin that asked for the write, `app_name` the record's application
+    /// name and `record_json` the record in its JSON form
+    /// ([`crate::records::xdata_record_json`]).
+    ///
+    /// `Err` holds the reason the write is refused, for the caller's error
+    /// log. The default accepts every write; a host overrides it with its
+    /// registry of declared record schemas.
+    fn check_plugin_record_write(
+        &mut self,
+        _caller_plugin_id: &str,
+        _app_name: &str,
+        _record_json: &serde_json::Value,
+    ) -> Result<(), String> {
+        let _ = _caller_plugin_id;
+        let _ = _app_name;
+        let _ = _record_json;
+        Ok(())
+    }
+
+    /// [`HostApi::op_invoke`] with the calling plugin's authenticated
+    /// identity (API v47, additive; appended at ABI tail).
+    ///
+    /// `plugin_id` is the manifest id the transport authenticated for the
+    /// calling process — fixed by the connection, never carried on the wire.
+    /// The operations that need no identity answer exactly as
+    /// [`HostApi::op_invoke`] would; the ops that check the caller's rights
+    /// (today `entity.create@1`, which needs the capability
+    /// `entity.write.<kind>@1` in the caller's declarations) read them here.
+    /// The additive twin keeps every existing host and the trait's older
+    /// users unchanged: the default ignores the id and delegates.
+    fn op_invoke_for_plugin(
+        &mut self,
+        plugin_id: &str,
+        request: &crate::ops::OpRequest,
+    ) -> Result<crate::ops::OpResponse, String> {
+        let _ = plugin_id;
+        self.op_invoke(request)
+    }
+
+    /// Update a panel with the two optional direct-edit fields
+    /// (`cell_errors`, `kpis`) of API v51 beside the values (additive;
+    /// appended at the ABI tail). The default drops the two fields and
+    /// answers through [`Self::update_panel`]: a host that predates
+    /// the fields has no place to show them, and a plugin that does not
+    /// implement this call keeps compiling.
+    fn update_panel_values_extended(
+        &mut self,
+        panel_id: &str,
+        values: crate::dialog::UpdatePanelValues,
+    ) -> bool {
+        self.update_panel(panel_id, values.values)
+    }
+
+    /// [`Self::update_panel_values_extended`] for the transport's
+    /// authenticated owner. The default keeps the legacy values behavior —
+    /// through the authenticated legacy path — and drops the two fields.
+    fn update_panel_values_extended_for_plugin(
+        &mut self,
+        plugin_id: &str,
+        panel_id: &str,
+        values: crate::dialog::UpdatePanelValues,
+    ) -> bool {
+        self.update_panel_for_plugin(plugin_id, panel_id, values.values)
+    }
+
+    /// Declare (or clear, with an empty batch) the calling plugin's custom
+    /// grip points with the API v52 reference anchors (additive; appended
+    /// at the ABI tail). Each declaration is today's [`PluginGrip`] beside
+    /// an optional [`PluginGripRef`]; a reference anchor makes the host
+    /// compute the grip's point from the object's record at declaration
+    /// time — the same decode the bounded reads serve — and the existing
+    /// axis and XY-plane constraints and drag rules apply to the computed
+    /// point exactly as to an absolute one. A reference that reads nothing
+    /// point-shaped refuses the declaration with a reason.
+    ///
+    /// The v11 [`Self::set_plugin_grips`] keeps its exact payload, so an
+    /// older plugin's bytes decode unchanged; the new batch is its tail
+    /// twin. The default refuses with a reason, so a plugin that does not
+    /// implement this call keeps compiling.
+    fn set_plugin_grips_ref(
+        &mut self,
+        _plugin_id: &str,
+        _grips: Vec<PluginGripDecl>,
+    ) -> Result<(), String> {
+        Err("Reference-anchored grips are not supported by this host".to_owned())
+    }
+
+    /// The paper sizes the plot device `device` offers, as canonical media
+    /// names (`ISO_A4_(210.00_x_297.00_MM)`), the form a layout's
+    /// `CanonicalMediaName` stores (API v67, additive; appended at the ABI
+    /// tail). A printer lists the sheets it reported; PDF output, a plotter
+    /// configuration and a printer that could not be asked list the paper
+    /// catalogue.
+    fn plot_media_names(&mut self, _device: &str) -> Result<Vec<String>, String> {
+        Err("this host does not list plot media".to_owned())
+    }
+
+    /// Declare the calling plugin's custom grips, each with the point the
+    /// drag's drafting aids measure from (API v70, additive). The batch
+    /// follows the v11 law of [`Self::set_plugin_grips`]: it replaces the
+    /// plugin's grips in this drawing, with the same checks and caps.
+    ///
+    /// The v11 batch keeps its exact payload, so an older plugin's bytes
+    /// decode unchanged; this batch is its tail twin. The default refuses
+    /// with a reason, so a host that does not implement it keeps compiling.
+    fn set_plugin_grips_based(
+        &mut self,
+        _plugin_id: &str,
+        _grips: Vec<PluginGripBased>,
+    ) -> Result<(), String> {
+        Err("Grips with a drafting base are not supported by this host".to_owned())
+    }
+
+    /// Change where `handles` draw among the entities of their space (API
+    /// v81, additive), as the draw order command does: a plugin keeps a
+    /// symbol above the lines it sits on after it rewrites those lines.
+    ///
+    /// The order is written to the drawing, so it saves and reopens. A
+    /// change inside a plugin-opened `push_undo` scope joins it; a call with
+    /// no scope open is one undo step of its own. An unknown handle, or no
+    /// usable reference for `Above` / `Under`, is refused before anything
+    /// changes. The default refuses with a reason, so a host that does not
+    /// implement it keeps compiling.
+    fn set_draw_order(
+        &mut self,
+        _handles: &[Handle],
+        _placement: DrawOrderPlacement,
+    ) -> Result<(), String> {
+        Err("Draw order is not supported by this host".to_owned())
+    }
+
+    /// Show read-only `sections` in the Properties palette, under the rows of
+    /// the objects selected in the drawing `tab_id` (API v86). `revision` is
+    /// the one [`HostNotification::SelectionChangedDigest`] gave: rows for an
+    /// older selection are refused, and the next change of the selection
+    /// takes them away. Calling again replaces the plugin's rows; no sections
+    /// removes them. Nothing goes into the drawing. `false` when refused:
+    /// also for nothing selected, more than [`MAX_SELECTION_PROPERTY_ROWS`]
+    /// rows or a text over [`MAX_SELECTION_PROPERTY_TEXT`] bytes.
+    fn set_selection_properties(
+        &mut self,
+        _tab_id: u64,
+        _revision: u64,
+        _sections: Vec<PropertySection>,
+    ) -> bool {
+        false
+    }
+
+    /// [`Self::set_selection_properties`] for the transport's authenticated
+    /// `plugin_id`.
+    fn set_selection_properties_for_plugin(
+        &mut self,
+        _plugin_id: &str,
+        tab_id: u64,
+        revision: u64,
+        sections: Vec<PropertySection>,
+    ) -> bool {
+        self.set_selection_properties(tab_id, revision, sections)
+    }
+}
+
+/// The most rows one plugin may show for a selection
+/// ([`HostApi::set_selection_properties`]).
+pub const MAX_SELECTION_PROPERTY_ROWS: usize = 200;
+
+/// The longest title, label or value in such a row, in bytes.
+pub const MAX_SELECTION_PROPERTY_TEXT: usize = 4096;
+
+/// A titled group of rows a plugin shows in the Properties palette
+/// ([`HostApi::set_selection_properties`], API v86).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropertySection {
+    pub title: String,
+    pub rows: Vec<PropertyRow>,
+}
+
+/// One read-only row of a [`PropertySection`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropertyRow {
+    pub label: String,
+    pub value: String,
 }
 
 /// The answer of a host without surface support: `InvalidSurface` for an
@@ -3283,6 +4387,31 @@ mod repl {
 #[cfg(feature = "host")]
 pub use repl::{CommandSource, ExecutionResult, execute_code_guard};
 
+/// An object pick answered as a reference through the kind registry
+/// (API v52, additive; the carrier of
+/// [`InteractiveCommand::on_object_pick_ref`]).
+///
+/// The host computes both answer fields at pick time: `kind` is the registry
+/// kind of the picked object (the kind `entity.resolve@1` reports for the
+/// same handle), and `element` is the zero-based slot of the picked element
+/// in the kind's element collection where the host can name one from the
+/// pick point (an alignment element under the cursor, a surface triangle
+/// under it). `element` is `None` when the kind keeps no elements or the
+/// pick point names none of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectPickRef {
+    /// The picked object's handle — the same handle the legacy pick event
+    /// carries, so a plugin can key both answers the same way.
+    pub handle: Handle,
+    /// The pick point in world space.
+    pub pt: [f64; 3],
+    /// The registry kind of the picked object.
+    pub kind: String,
+    /// The picked element's zero-based slot in the kind's element
+    /// collection, where the host can name one from the pick point.
+    pub element: Option<u32>,
+}
+
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
@@ -3568,5 +4697,63 @@ mod tests {
                 bytes.len()
             );
         }
+    }
+
+    /// API v52 (stage S09): the reference-pick slot sits at the tail of
+    /// `InteractiveCommand`, and its default answers `Cancel` — the legacy
+    /// pick default — so an older plugin keeps compiling and behaving.
+    #[test]
+    fn object_pick_ref_tail_default_declines() {
+        struct Plain;
+        impl InteractiveCommand for Plain {
+            fn prompt(&self) -> String {
+                String::new()
+            }
+            fn on_point(&mut self, _pt: [f64; 3]) -> CommandStep {
+                CommandStep::Cancel
+            }
+        }
+        let mut command = Plain;
+        let step = command.on_object_pick_ref(ObjectPickRef {
+            handle: Handle::from(1),
+            pt: [0.0; 3],
+            kind: "alignment".to_owned(),
+            element: None,
+        });
+        assert!(matches!(step, CommandStep::Cancel));
+    }
+}
+
+#[cfg(test)]
+mod notification_tab_tests {
+    use super::HostNotification;
+
+    /// The notifications that concern one drawing name its tab; the ones
+    /// that concern the application name none.
+    /// The tab-activated notification is pinned at tag 18, after the entity
+    /// activated one's 17, and round-trips with its tab.
+    #[test]
+    fn the_tab_activated_notification_is_tag_eighteen() {
+        let notification = HostNotification::TabActivated { tab_id: 5 };
+        let bytes = bincode::serialize(&notification).expect("serialize");
+        // The frame is [u64 length][tag byte][fields].
+        assert_eq!(bytes[8], 18);
+        let back: HostNotification = bincode::deserialize(&bytes).expect("deserialize");
+        assert!(matches!(back, HostNotification::TabActivated { tab_id: 5 }));
+    }
+
+    #[test]
+    fn a_notification_names_the_tab_of_its_drawing() {
+        let activated = HostNotification::EntityActivated {
+            tab_id: 7,
+            handle: crate::host::Handle::from(0x2A),
+            kind: "cogo_point".to_owned(),
+        };
+        assert_eq!(activated.tab(), Some(7));
+        assert_eq!(HostNotification::DocumentOpened { tab_id: 3 }.tab(), Some(3));
+        assert_eq!(HostNotification::DocumentTabClosed { tab_id: 3 }.tab(), Some(3));
+        assert_eq!(HostNotification::TabActivated { tab_id: 5 }.tab(), Some(5));
+        assert_eq!(HostNotification::Cancel.tab(), None);
+        assert_eq!(HostNotification::InputLine { line: "LINE".to_owned() }.tab(), None);
     }
 }

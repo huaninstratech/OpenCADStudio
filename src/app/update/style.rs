@@ -17,6 +17,15 @@ use document::types::Color as AcadColor;
 use document::{EntityType as AcadEntityType, Handle};
 use iced::time::Instant;
 use iced::{mouse, Point, Task};
+use crate::ui::window::attribute_editor::AttrMsg;
+use crate::ui::window::options::OptionsMsg;
+use crate::ui::window::layer_state_manager::LayerStateMsg;
+use crate::ui::ribbon::RibbonMsg;
+use crate::ui::properties::PropMsg;
+use crate::ui::style::tablestyle::TableStyleMsg;
+use crate::ui::style::mleaderstyle::MLeaderMsg;
+use crate::ui::messages::MTextMsg;
+use crate::ui::messages::SnapMsg;
 
 impl OpenCADStudio {
     pub(in crate::app) fn mlstyle_mut(
@@ -24,10 +33,10 @@ impl OpenCADStudio {
         tab: usize,
     ) -> Option<&mut document::objects::MLineStyle> {
         use document::objects::ObjectType;
-        let name = self.mlstyle_selected.clone();
+        let name = self.style_dialogs.mlstyle_selected.clone();
         self.tabs[tab]
             .scene
-            .document
+            .session.document
             .objects
             .values_mut()
             .find_map(|object| match object {
@@ -38,10 +47,10 @@ impl OpenCADStudio {
 
     pub(in crate::app) fn load_mlstyle_bufs(&mut self, tab: usize) {
         use document::objects::ObjectType;
-        let name = self.mlstyle_selected.clone();
+        let name = self.style_dialogs.mlstyle_selected.clone();
         let Some((description, start_angle, end_angle, fill_color, elements)) = self.tabs[tab]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .find_map(|object| match object {
@@ -67,20 +76,22 @@ impl OpenCADStudio {
         else {
             return;
         };
-        self.mln_description = description;
-        self.mln_start_angle = format!("{start_angle:.4}");
-        self.mln_end_angle = format!("{end_angle:.4}");
-        self.mln_fill_color = fill_color.to_string();
-        self.mln_elements = elements;
+        self.mline_style_dialog.mln_description = description;
+        self.mline_style_dialog.mln_start_angle = format!("{start_angle:.4}");
+        self.mline_style_dialog.mln_end_angle = format!("{end_angle:.4}");
+        self.mline_style_dialog.mln_fill_color = fill_color.to_string();
+        self.mline_style_dialog.mln_elements = elements;
     }
 
     pub(in crate::app) fn stage_mlstyle_bufs(&mut self) {
         let tab = self.active_tab;
-        let description = self.mln_description.clone();
-        let start_angle = self.mln_start_angle.trim().parse::<f64>().ok();
-        let end_angle = self.mln_end_angle.trim().parse::<f64>().ok();
-        let fill_color = self.mln_fill_color.trim().parse::<i16>().ok();
-        let elements = self.mln_elements.clone();
+        let description = self.mline_style_dialog.mln_description.clone();
+        // The cap angles are in degrees; an element offset is a length.
+        use crate::ui::style::mlstyle::{read_angle, read_offset};
+        let start_angle = read_angle(&self.mline_style_dialog.mln_start_angle);
+        let end_angle = read_angle(&self.mline_style_dialog.mln_end_angle);
+        let fill_color = self.mline_style_dialog.mln_fill_color.trim().parse::<i16>().ok();
+        let elements = self.mline_style_dialog.mln_elements.clone();
         if let Some(style) = self.mlstyle_mut(tab) {
             style.description = description;
             if let Some(value) = start_angle {
@@ -93,7 +104,7 @@ impl OpenCADStudio {
                 style.fill_color = document::types::Color::from_index(value);
             }
             for (element, values) in style.elements.iter_mut().zip(elements) {
-                if let Ok(value) = values[0].trim().parse::<f64>() {
+                if let Some(value) = read_offset(&values[0]) {
                     element.offset = value;
                 }
                 if let Ok(value) = values[1].trim().parse::<i16>() {
@@ -109,30 +120,35 @@ impl OpenCADStudio {
         tab: usize,
     ) -> Option<&mut document::objects::TableStyle> {
         use document::objects::ObjectType;
-        let name = self.tablestyle_selected.clone();
-        self.tabs[tab]
+        let name = self.table_style_manager.tablestyle_selected.clone();
+        (self.tabs[tab]
             .scene
-            .document
+            .session.document
             .objects
             .values_mut()
             .find_map(|o| match o {
                 ObjectType::TableStyle(s) if s.name == name => Some(s),
                 _ => None,
-            })
+            })).map(|b| &mut **b)
     }
 
     /// Gives the selected table style its named cell styles (a style made
     /// here or read from an older file only has its three rows) and fills
     /// the editor buffers from the edited cell style.
     pub(in crate::app) fn load_tablestyle_bufs(&mut self, tab: usize) {
+        // The cell style list's own rename or delete question ends with the
+        // editor's values.
+        self.table_style_dialog.ts_cards.quick_rename = None;
+        self.table_style_dialog.ts_cards.quick_notice = None;
+        self.table_style_dialog.ts_cards.quick_delete = false;
         let text_styles: Vec<(String, document::Handle)> = self.tabs[tab]
             .scene
-            .document
+            .session.document
             .text_styles
             .iter()
             .map(|style| (style.name.clone(), style.handle))
             .collect();
-        let wanted = self.ts_cell.clone();
+        let wanted = self.table_style_dialog.ts_cell.clone();
         let Some(style) = self.tablestyle_mut(tab) else {
             return;
         };
@@ -158,22 +174,22 @@ impl OpenCADStudio {
             .cell_style(&wanted)
             .or_else(|| style.cell_style(document::objects::DATA_CELL_STYLE))
             .cloned();
-        self.ts_description = description;
+        self.table_style_dialog.ts_description = description;
         let Some(cell) = cell else {
             return;
         };
         let data = &cell.cell_style;
         let format = &data.content_format;
         use crate::ui::style::mleaderstyle::trim_number;
-        self.ts_cell = cell.name.clone();
-        self.ts_cell_height = trim_number(format.text_height);
-        self.ts_cell_angle = trim_number(format.rotation.to_degrees());
+        self.table_style_dialog.ts_cell = cell.name.clone();
+        self.table_style_dialog.ts_cell_height = trim_number(format.text_height);
+        self.table_style_dialog.ts_cell_angle = trim_number(format.rotation.to_degrees());
         let (horizontal, vertical) = data.margins().unwrap_or(margins);
-        self.ts_cell_hmargin = trim_number(horizontal);
-        self.ts_cell_vmargin = trim_number(vertical);
+        self.table_style_dialog.ts_cell_hmargin = trim_number(horizontal);
+        self.table_style_dialog.ts_cell_vmargin = trim_number(vertical);
         // The Borders page's line properties start over on every cell style,
         // their spacing a quarter of the data text height.
-        self.ts_border = crate::ui::style::tablestyle::BorderDraft::new(0.25 * data_height);
+        self.table_style_dialog.ts_border = crate::ui::style::tablestyle::BorderDraft::new(0.25 * data_height);
     }
 
     /// Edits the cell style the table style editor shows, then refreshes
@@ -183,7 +199,7 @@ impl OpenCADStudio {
         edit: impl FnOnce(&mut document::objects::NamedTableCellStyle),
     ) {
         let i = self.active_tab;
-        let name = self.ts_cell.clone();
+        let name = self.table_style_dialog.ts_cell.clone();
         if let Some(style) = self.tablestyle_mut(i) {
             if let Some(cell) = style.cell_style_mut(&name) {
                 edit(cell);
@@ -198,9 +214,9 @@ impl OpenCADStudio {
     /// made again. The window's transaction keeps them as they were.
     pub(in crate::app) fn drop_table_style_pictures(&mut self, tab: usize) {
         use document::objects::ObjectType;
-        let doc = &self.tabs[tab].scene.document;
+        let doc = &self.tabs[tab].scene.session.document;
         let Some(style) = doc.objects.iter().find_map(|(handle, object)| match object {
-            ObjectType::TableStyle(style) if style.name == self.tablestyle_selected => {
+            ObjectType::TableStyle(style) if style.name == self.table_style_manager.tablestyle_selected => {
                 Some(*handle)
             }
             _ => None,
@@ -222,7 +238,7 @@ impl OpenCADStudio {
         for handle in tables {
             self.style_stage_keep_entity(tab, handle);
             if let Some(document::EntityType::Table(table)) =
-                self.tabs[tab].scene.document.get_entity_mut(handle)
+                self.tabs[tab].scene.session.document.get_entity_mut(handle)
             {
                 table.block_record_handle = None;
             }
@@ -234,32 +250,32 @@ impl OpenCADStudio {
     pub(in crate::app) fn selected_textstyle_is_read_only(&self) -> bool {
         self.tabs[self.active_tab]
             .scene
-            .document
+            .session.document
             .text_styles
-            .get(&self.textstyle_selected)
+            .get(&self.text_style_manager.textstyle_selected)
             .is_none_or(|style| style.xref_dependent || style.name.contains('|'))
     }
 
     /// Load the selected text style into the editor's draft.
     pub(in crate::app) fn load_textstyle_draft(&mut self, tab: usize) {
-        let doc = &self.tabs[tab].scene.document;
+        let doc = &self.tabs[tab].scene.session.document;
         // One walk of the drawing gives the list's counts and the texts of
         // every style.
         let users = crate::app::text_style_users::users_by_style(doc);
-        self.textstyle_counts = users
+        self.text_style_manager.textstyle_counts = users
             .iter()
             .map(|(name, texts)| (name.clone(), texts.len()))
             .collect();
-        if let Some(s) = doc.text_styles.get(&self.textstyle_selected) {
+        if let Some(s) = doc.text_styles.get(&self.text_style_manager.textstyle_selected) {
             // The oblique angle shows the drawing's angular precision ("0").
             let places = doc.header.angular_unit_precision.clamp(0, 8) as usize;
             let orientation = crate::scene::annotative::text_style_orientation(doc, s.handle);
-            self.textstyle_draft =
+            self.text_style_manager.textstyle_draft =
                 crate::app::text_style_draft::TextStyleDraft::load_with(s, places, orientation);
         }
-        self.textstyle_font_picker.open = false;
-        self.textstyle_bigfont_picker.open = false;
-        self.textstyle_users = users;
+        self.text_style_manager.textstyle_font_picker.open = false;
+        self.text_style_manager.textstyle_bigfont_picker.open = false;
+        self.text_style_manager.textstyle_users = users;
     }
 
     /// What Apply would change now: every staged text style, with the draft
@@ -267,13 +283,13 @@ impl OpenCADStudio {
     pub(in crate::app) fn textstyle_pending_changes(
         &self,
     ) -> Vec<crate::app::text_style_users::StyleChange> {
-        let edited = self.textstyle_draft.resolved();
+        let edited = self.text_style_manager.textstyle_draft.resolved();
         let read_only = self.selected_textstyle_is_read_only();
         crate::app::text_style_users::pending_changes(
             |handle| self.text_style_baseline(handle),
             self.tabs[self.active_tab]
                 .scene
-                .document
+                .session.document
                 .text_styles
                 .iter()
                 .map(|s| {
@@ -283,7 +299,7 @@ impl OpenCADStudio {
                         s
                     }
                 }),
-            &self.textstyle_users,
+            &self.text_style_manager.textstyle_users,
         )
     }
 
@@ -291,8 +307,8 @@ impl OpenCADStudio {
     pub(in crate::app) fn selected_textstyle_users(
         &self,
     ) -> &[crate::app::text_style_users::TextUser] {
-        self.textstyle_users
-            .get(&self.textstyle_selected.to_ascii_lowercase())
+        self.text_style_manager.textstyle_users
+            .get(&self.text_style_manager.textstyle_selected.to_ascii_lowercase())
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
@@ -301,17 +317,17 @@ impl OpenCADStudio {
         let i = self.active_tab;
         let cur = self.tabs[i]
             .scene
-            .document
+            .session.document
             .header
             .current_text_style_name
             .clone();
-        let exists = self.tabs[i].scene.document.text_styles.get(&cur).is_some();
-        self.textstyle_selected = if exists {
+        let exists = self.tabs[i].scene.session.document.text_styles.get(&cur).is_some();
+        self.text_style_manager.textstyle_selected = if exists {
             cur
         } else {
             self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .text_styles
                 .iter()
                 .next()
@@ -320,19 +336,19 @@ impl OpenCADStudio {
         };
         self.load_textstyle_draft(i);
         // The head marks a missing font before the list is first opened.
-        self.textstyle_font_picker.open = false;
-        self.textstyle_font_picker
-            .refresh(&self.tabs[i].scene.document, false);
-        self.textstyle_bigfont_picker.open = false;
-        self.textstyle_bigfont_picker
-            .refresh_bigfont(&self.tabs[i].scene.document);
+        self.text_style_manager.textstyle_font_picker.open = false;
+        self.text_style_manager.textstyle_font_picker
+            .refresh(&self.tabs[i].scene.session.document, false);
+        self.text_style_manager.textstyle_bigfont_picker.open = false;
+        self.text_style_manager.textstyle_bigfont_picker
+            .refresh_bigfont(&self.tabs[i].scene.session.document);
         self.active_modal = Some(crate::app::ModalKind::TextStyle);
-        self.textstyle_card = None;
-        self.textstyle_context = None;
+        self.text_style_manager.textstyle_card = None;
+        self.text_style_manager.textstyle_context = None;
         self.style_stage_begin();
         // The window's session (Apply, New, Delete, Rename, Set Current) is
         // one undo step.
-        if let Some(stage) = self.style_stage.as_mut() {
+        if let Some(stage) = self.style_manager.style_stage.as_mut() {
             stage.one_step = true;
         }
         Task::none()
@@ -346,10 +362,10 @@ impl OpenCADStudio {
             return;
         }
         let i = self.active_tab;
-        let edited = self.textstyle_draft.resolved();
-        let orientation = edited.annotative && self.textstyle_draft.orientation;
-        let doc = &mut self.tabs[i].scene.document;
-        if let Some(s) = doc.text_styles.get_mut(&self.textstyle_selected) {
+        let edited = self.text_style_manager.textstyle_draft.resolved();
+        let orientation = edited.annotative && self.text_style_manager.textstyle_draft.orientation;
+        let doc = &mut self.tabs[i].scene.session.document;
+        if let Some(s) = doc.text_styles.get_mut(&self.text_style_manager.textstyle_selected) {
             if *s != edited {
                 *s = edited;
             }
@@ -363,10 +379,10 @@ impl OpenCADStudio {
         !self.selected_textstyle_is_read_only()
             && self.tabs[self.active_tab]
                 .scene
-                .document
+                .session.document
                 .text_styles
-                .get(&self.textstyle_selected)
-                .is_some_and(|stored| self.textstyle_draft.is_modified(stored))
+                .get(&self.text_style_manager.textstyle_selected)
+                .is_some_and(|stored| self.text_style_manager.textstyle_draft.is_modified(stored))
     }
 
     /// Leave the selected style for `pending`: with unwritten changes the
@@ -376,10 +392,10 @@ impl OpenCADStudio {
         pending: crate::ui::style::textstyle::Pending,
     ) -> Task<Message> {
         use crate::ui::style::textstyle::Pending;
-        self.textstyle_context = None;
+        self.text_style_manager.textstyle_context = None;
         // Delete and Rename go ahead with the change still pending.
         if self.textstyle_modified() && !matches!(pending, Pending::Delete | Pending::Rename(_)) {
-            self.textstyle_card = Some(crate::ui::style::textstyle::Card::Modified(pending));
+            self.text_style_manager.textstyle_card = Some(crate::ui::style::textstyle::Card::Modified(pending));
             return Task::none();
         }
         self.text_style_continue(pending)
@@ -393,20 +409,20 @@ impl OpenCADStudio {
         let i = self.active_tab;
         match pending {
             Pending::Select(name) => {
-                self.textstyle_selected = name;
+                self.text_style_manager.textstyle_selected = name;
                 self.load_textstyle_draft(i);
                 Task::none()
             }
             Pending::SetCurrent => {
                 if !self.selected_textstyle_is_read_only() {
-                    self.tabs[i].scene.document.header.current_text_style_name =
-                        self.textstyle_selected.clone();
+                    self.tabs[i].scene.session.document.header.current_text_style_name =
+                        self.text_style_manager.textstyle_selected.clone();
                     self.sync_ribbon_styles();
                 }
                 Task::none()
             }
             Pending::New => {
-                self.textstyle_card = Some(Card::New {
+                self.text_style_manager.textstyle_card = Some(Card::New {
                     name: self.text_style_new_name(),
                     notice: None,
                 });
@@ -418,14 +434,14 @@ impl OpenCADStudio {
             }
             Pending::Copy => self.style_copy(StyleKind::Text),
             Pending::Delete => {
-                let name = self.textstyle_selected.clone();
+                let name = self.text_style_manager.textstyle_selected.clone();
                 // Standard and the current style cannot be deleted at all.
                 if name.eq_ignore_ascii_case("Standard")
-                    || name == self.tabs[i].scene.document.header.current_text_style_name
+                    || name == self.tabs[i].scene.session.document.header.current_text_style_name
                 {
                     return Task::none();
                 }
-                self.textstyle_card = Some(if self.style_in_use(StyleKind::Text, &name) {
+                self.text_style_manager.textstyle_card = Some(if self.style_in_use(StyleKind::Text, &name) {
                     Card::InUse
                 } else {
                     Card::DeleteAsk(name)
@@ -463,42 +479,37 @@ impl OpenCADStudio {
         use crate::app::StyleKind;
         use crate::ui::style::textstyle::{Card, CardMsg};
         let i = self.active_tab;
+        let Some(message) =
+            crate::ui::style::textstyle::edit_card(&mut self.text_style_manager.textstyle_card, message)
+        else {
+            return Task::none();
+        };
         match message {
-            CardMsg::NewName(value) => {
-                if let Some(Card::New { name, .. }) = self.textstyle_card.as_mut() {
-                    *name = value;
-                }
-                Task::none()
-            }
-            CardMsg::NewCancel => {
-                self.textstyle_card = None;
-                Task::none()
-            }
             CardMsg::NewOk => {
-                let Some(Card::New { name, .. }) = self.textstyle_card.clone() else {
+                let Some(Card::New { name, .. }) = self.text_style_manager.textstyle_card.clone() else {
                     return Task::none();
                 };
                 let notice = crate::ui::style::textstyle::name_notice(&name, |trimmed| {
                     self.style_exists(StyleKind::Text, trimmed)
                 });
                 if let Some(notice) = notice {
-                    self.textstyle_card = Some(Card::New {
+                    self.text_style_manager.textstyle_card = Some(Card::New {
                         name,
                         notice: Some(notice),
                     });
                     return Task::none();
                 }
                 let name = name.trim().to_string();
-                let source = self.textstyle_selected.clone();
-                let handle = self.tabs[i].scene.document.allocate_handle();
+                let source = self.text_style_manager.textstyle_selected.clone();
+                let handle = self.tabs[i].scene.session.document.allocate_handle();
                 if !self.clone_style_as(StyleKind::Text, &source, &name, handle) {
                     return Task::none();
                 }
                 // The copy takes the values the window shows for the source,
                 // changes not yet applied included.
-                let mut copy = self.textstyle_draft.resolved();
-                let orientation = copy.annotative && self.textstyle_draft.orientation;
-                let doc = &mut self.tabs[i].scene.document;
+                let mut copy = self.text_style_manager.textstyle_draft.resolved();
+                let orientation = copy.annotative && self.text_style_manager.textstyle_draft.orientation;
+                let doc = &mut self.tabs[i].scene.session.document;
                 if let Some(style) = doc.text_styles.get_mut(&name) {
                     copy.name = style.name.clone();
                     copy.handle = style.handle;
@@ -509,32 +520,21 @@ impl OpenCADStudio {
                 crate::scene::annotative::set_text_style_orientation(doc, handle, orientation);
                 // A new style is the current one.
                 doc.header.current_text_style_name = name.clone();
-                self.textstyle_card = None;
-                self.textstyle_selected = name;
+                self.text_style_manager.textstyle_card = None;
+                self.text_style_manager.textstyle_selected = name;
                 self.load_textstyle_draft(i);
                 self.after_style_change(StyleKind::Text);
                 Task::none()
             }
-            CardMsg::NoticeClose => {
-                self.textstyle_card = match self.textstyle_card.take() {
-                    // A refused name goes back to the name being typed.
-                    Some(Card::New {
-                        name,
-                        notice: Some(_),
-                    }) => Some(Card::New { name, notice: None }),
-                    _ => None,
-                };
-                Task::none()
-            }
             CardMsg::DeleteAnswer(yes) => {
-                let card = self.textstyle_card.take();
+                let card = self.text_style_manager.textstyle_card.take();
                 if let (true, Some(Card::DeleteAsk(name))) = (yes, card) {
                     self.text_style_delete(&name);
                 }
                 Task::none()
             }
             CardMsg::ModifiedAnswer(yes) => {
-                let Some(Card::Modified(pending)) = self.textstyle_card.take() else {
+                let Some(Card::Modified(pending)) = self.text_style_manager.textstyle_card.take() else {
                     return Task::none();
                 };
                 if yes {
@@ -545,6 +545,8 @@ impl OpenCADStudio {
                 }
                 self.text_style_continue(pending)
             }
+            // `edit_card` applied the rest.
+            _ => Task::none(),
         }
     }
 
@@ -563,7 +565,7 @@ impl OpenCADStudio {
             .or_else(|| listed.last())
             .cloned()
             .unwrap_or_else(|| "Standard".to_string());
-        self.textstyle_selected = next;
+        self.text_style_manager.textstyle_selected = next;
         self.load_textstyle_draft(self.active_tab);
         self.after_style_change(StyleKind::Text);
     }
@@ -574,7 +576,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn textstyle_list(
         &self,
     ) -> (Vec<String>, Vec<crate::ui::style::style_manager::StyleRow>) {
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let current = &doc.header.current_text_style_name;
         let mut rows: Vec<(String, crate::ui::style::style_manager::StyleRow)> = doc
             .text_styles
@@ -582,7 +584,7 @@ impl OpenCADStudio {
             .filter(|s| !s.is_shape_file)
             .map(|s| {
                 let count = self
-                    .textstyle_counts
+                    .text_style_manager.textstyle_counts
                     .get(&s.name.to_ascii_lowercase())
                     .copied()
                     .unwrap_or(0);
@@ -594,11 +596,11 @@ impl OpenCADStudio {
                 (s.name.clone(), row)
             })
             .filter(|(name, row)| {
-                !self.textstyle_in_use_only
+                !self.text_style_manager.textstyle_in_use_only
                     || row.count > 0
                     || name.eq_ignore_ascii_case("Standard")
                     || name.eq_ignore_ascii_case(current)
-                    || name.eq_ignore_ascii_case(&self.textstyle_selected)
+                    || name.eq_ignore_ascii_case(&self.text_style_manager.textstyle_selected)
             })
             .collect();
         // The list is in name order, letter case aside.
@@ -613,7 +615,7 @@ impl OpenCADStudio {
         &self,
         edited: &document::tables::TextStyle,
     ) -> crate::ui::style::textstyle::Preview {
-        let doc = &self.tabs[self.active_tab].scene.document;
+        let doc = &self.tabs[self.active_tab].scene.session.document;
         let resolved = crate::entities::text_support::resolve_text_style_record(edited, doc);
         let ttf = !edited.true_type_font.trim().is_empty();
         let mut font_label = if ttf {
@@ -621,7 +623,7 @@ impl OpenCADStudio {
         } else {
             edited.font_file.clone()
         };
-        if self.textstyle_draft.big_font_on && !edited.big_font_file.trim().is_empty() {
+        if self.text_style_manager.textstyle_draft.big_font_on && !edited.big_font_file.trim().is_empty() {
             font_label = format!("{font_label} + {}", edited.big_font_file);
         }
         if edited.height > 0.0 {
@@ -643,11 +645,11 @@ impl OpenCADStudio {
             oblique: resolved.oblique_angle,
             upside_down: resolved.is_upside_down,
             vertical: resolved.is_vertical && !ttf,
-            text: if self.textstyle_sample.trim().is_empty() {
-                crate::ui::style::textstyle::default_sample(self.textstyle_draft.big_font_on)
+            text: if self.text_style_manager.textstyle_sample.trim().is_empty() {
+                crate::ui::style::textstyle::default_sample(self.text_style_manager.textstyle_draft.big_font_on)
                     .to_string()
             } else {
-                self.textstyle_sample.clone()
+                self.text_style_manager.textstyle_sample.clone()
             },
             caption: font_label,
         }
@@ -656,7 +658,7 @@ impl OpenCADStudio {
     pub(super) fn on_text_style_apply(&mut self) -> Task<Message> {
         // A field that cannot be applied keeps Apply off (the window says
         // which); nothing is written until it is fixed.
-        if self.textstyle_draft.invalid_fields() > 0 {
+        if self.text_style_manager.textstyle_draft.invalid_fields() > 0 {
             return Task::none();
         }
         self.flush_textstyle_draft();
@@ -673,12 +675,12 @@ impl OpenCADStudio {
     /// Whether a table of the selected style uses the named cell style.
     pub(in crate::app) fn table_cell_style_in_use(&self, tab: usize, name: &str) -> bool {
         use document::objects::ObjectType;
-        let document = &self.tabs[tab].scene.document;
+        let document = &self.tabs[tab].scene.session.document;
         let found = document
             .objects
             .iter()
             .find_map(|(handle, object)| match object {
-                ObjectType::TableStyle(style) if style.name == self.tablestyle_selected => style
+                ObjectType::TableStyle(style) if style.name == self.table_style_manager.tablestyle_selected => style
                     .cell_style(name)
                     .map(|cell| (*handle, cell.id, style.template())),
                 _ => None,
@@ -713,34 +715,35 @@ impl OpenCADStudio {
         field: &'static str,
         value: String,
     ) -> Task<Message> {
-        let number = || value.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        // The text height and the margins are lengths; the angle is in degrees.
+        use crate::entities::common::{parse_typed_degrees, parse_typed_length};
         match field {
             "height" => {
-                if let Some(height) = number().filter(|h| *h > 0.0) {
+                if let Some(height) = parse_typed_length(&value).filter(|h| *h > 0.0) {
                     self.edit_table_cell_style(|cell| {
                         cell.cell_style.content_format.text_height = height;
                     });
                 }
-                self.ts_cell_height = value;
+                self.table_style_dialog.ts_cell_height = value;
             }
             "angle" => {
                 // Kept within a turn: 400 reads as 40.
-                if let Some(angle) = number() {
+                if let Some(angle) = parse_typed_degrees(&value) {
                     self.edit_table_cell_style(|cell| {
                         cell.cell_style.content_format.rotation =
                             angle.rem_euclid(360.0).to_radians();
                     });
                 }
-                self.ts_cell_angle = value;
+                self.table_style_dialog.ts_cell_angle = value;
             }
             "hmargin" | "vmargin" => {
                 if field == "hmargin" {
-                    self.ts_cell_hmargin = value;
+                    self.table_style_dialog.ts_cell_hmargin = value;
                 } else {
-                    self.ts_cell_vmargin = value;
+                    self.table_style_dialog.ts_cell_vmargin = value;
                 }
-                let horizontal = self.ts_cell_hmargin.trim().parse::<f64>().ok();
-                let vertical = self.ts_cell_vmargin.trim().parse::<f64>().ok();
+                let horizontal = parse_typed_length(&self.table_style_dialog.ts_cell_hmargin);
+                let vertical = parse_typed_length(&self.table_style_dialog.ts_cell_vmargin);
                 if let (Some(h), Some(v)) = (horizontal, vertical) {
                     if h >= 0.0 && v >= 0.0 {
                         self.edit_table_cell_style(|cell| cell.cell_style.set_margins(h, v));
@@ -818,7 +821,7 @@ impl OpenCADStudio {
         self.tabs[i].scene.clear_preview_wire();
         let is_table = handle.is_some_and(|handle| {
             matches!(
-                self.tabs[i].scene.document.get_entity(handle),
+                self.tabs[i].scene.session.document.get_entity(handle),
                 Some(document::EntityType::Table(_))
             )
         });
@@ -837,14 +840,14 @@ impl OpenCADStudio {
         let i = self.active_tab;
         let picked =
             table.and_then(
-                |handle| match self.tabs[i].scene.document.get_entity(handle) {
+                |handle| match self.tabs[i].scene.session.document.get_entity(handle) {
                     Some(document::EntityType::Table(table)) => Some(table.as_ref().clone()),
                     _ => None,
                 },
             );
-        let selected = self.tablestyle_selected.clone();
+        let selected = self.table_style_manager.tablestyle_selected.clone();
         if let Some(mut template) = picked {
-            let document = &mut self.tabs[i].scene.document;
+            let document = &mut self.tabs[i].scene.session.document;
             let style_handle = document
                 .objects
                 .iter()
@@ -865,7 +868,7 @@ impl OpenCADStudio {
                 template.insertion_point = document::types::Vector3::ZERO;
                 document
                     .objects
-                    .insert(handle, ObjectType::TableTemplate(template));
+                    .insert(handle, ObjectType::TableTemplate(Box::new(template)));
                 let old = match document.objects.get_mut(&style_handle) {
                     Some(ObjectType::TableStyle(style)) => {
                         let old = style.template();
@@ -893,7 +896,7 @@ impl OpenCADStudio {
             old
         });
         if let Some(old) = old {
-            self.tabs[i].scene.document.objects.remove(&old);
+            self.tabs[i].scene.session.document.objects.remove(&old);
         }
         Task::none()
     }
@@ -901,19 +904,19 @@ impl OpenCADStudio {
     pub(super) fn on_ml_style_dialog_open(&mut self) -> Task<Message> {
         use document::objects::ObjectType;
         let i = self.active_tab;
-        let cur = self.tabs[i].scene.document.header.multiline_style.clone();
+        let cur = self.tabs[i].scene.session.document.header.multiline_style.clone();
         let exists = self.tabs[i]
             .scene
-            .document
+            .session.document
             .objects
             .values()
             .any(|o| matches!(o, ObjectType::MLineStyle(s) if s.name == cur));
-        self.mlstyle_selected = if exists {
+        self.style_dialogs.mlstyle_selected = if exists {
             cur
         } else {
             self.tabs[i]
                 .scene
-                .document
+                .session.document
                 .objects
                 .values()
                 .find_map(|o| {
@@ -931,17 +934,55 @@ impl OpenCADStudio {
         Task::none()
     }
 
+    /// Store a colour picked for a highlight or grip: an index colour as its
+    /// ACI number (what the system variables read back), any other as a true
+    /// colour. `false` when `target` is not one of these.
+    pub(crate) fn set_highlight_color(
+        &mut self,
+        target: crate::app::UiColor,
+        color: document::types::Color,
+    ) -> bool {
+        use crate::app::UiColor;
+        let (aci, rgb) = match color {
+            document::types::Color::Index(index @ 1..=255) => (index, None),
+            other => match crate::ui::color_select::math::color_rgb(other) {
+                Some((r, g, b)) => (0, Some([r, g, b])),
+                None => return true,
+            },
+        };
+        let ms = &mut self.theme.model_space;
+        let (aci_field, rgb_field) = match target {
+            UiColor::SelectionHighlight => {
+                (&mut ms.selection_highlight_color, &mut ms.selection_highlight_rgb)
+            }
+            UiColor::HoverHighlight => (&mut ms.hover_highlight_color, &mut ms.hover_highlight_rgb),
+            UiColor::TrimHighlight => (&mut ms.trim_highlight_color, &mut ms.trim_highlight_rgb),
+            UiColor::Grip => (&mut ms.grip_color, &mut ms.grip_rgb),
+            UiColor::GripHot => (&mut ms.grip_hot, &mut ms.grip_hot_rgb),
+            UiColor::GripHover => (&mut ms.grip_hover, &mut ms.grip_hover_rgb),
+            _ => return false,
+        };
+        *aci_field = aci;
+        *rgb_field = rgb;
+        self.sync_model_space_theme(false);
+        self.persist_settings_if_changed();
+        true
+    }
+
     pub(super) fn on_color_window_pick(
         &mut self,
         color: document::types::Color,
         name: Option<String>,
     ) -> Task<Message> {
         if let Some(crate::app::ColorPickTarget::Interface(target)) = self
-            .color_picker
+            .colors.color_picker
             .as_ref()
             .map(|picker| picker.target.clone())
         {
-            self.color_picker = None;
+            self.colors.color_picker = None;
+            if self.set_highlight_color(target, color) {
+                return Task::none();
+            }
             let Some((r, g, b)) = crate::ui::color_select::math::color_rgb(color) else {
                 return Task::none();
             };
@@ -951,29 +992,43 @@ impl OpenCADStudio {
             let hex = crate::app::config::rgb_to_hex([r, g, b]);
             use crate::app::UiColor;
             return Task::done(match target {
-                UiColor::ModelBackground => Message::ModelSpaceBgChanged(hex),
-                UiColor::PaperBackground => Message::PaperSpaceBgChanged(hex),
-                UiColor::DeskBackground => Message::DeskSpaceBgChanged(hex),
-                UiColor::Theme(index) => Message::OptionsThemeColorChanged(index, hex),
-                UiColor::Crosshair => Message::CrosshairColorChanged(hex),
-                UiColor::SnapMarker => Message::SnapMarkerColorChanged(hex),
-                UiColor::CommandText => Message::CommandTextColorChanged(hex),
+                UiColor::ModelBackground => Message::Options(OptionsMsg::ModelSpaceBgChanged(hex)),
+                UiColor::PaperBackground => Message::Options(OptionsMsg::PaperSpaceBgChanged(hex)),
+                UiColor::DeskBackground => Message::Options(OptionsMsg::DeskSpaceBgChanged(hex)),
+                UiColor::Theme(index) => {
+                    Message::Options(OptionsMsg::ThemeColorChanged(index, hex))
+                }
+                UiColor::Crosshair => Message::Options(OptionsMsg::CrosshairColorChanged(hex)),
+                UiColor::SnapMarker => Message::Snap(SnapMsg::MarkerColorChanged(hex)),
+                UiColor::CommandText => Message::Options(OptionsMsg::CommandTextColorChanged(hex)),
+                // Handled by set_highlight_color above.
+                UiColor::SelectionHighlight
+                | UiColor::HoverHighlight
+                | UiColor::TrimHighlight
+                | UiColor::Grip
+                | UiColor::GripHot
+                | UiColor::GripHover => return Task::none(),
             });
         }
         if matches!(
-            self.color_picker.as_ref().map(|picker| &picker.target),
+            self.colors.color_picker.as_ref().map(|picker| &picker.target),
             Some(crate::app::ColorPickTarget::PlotStyle)
         ) {
-            self.color_picker = None;
+            self.colors.color_picker = None;
 
+            // White/black (index 7) plots on white paper, so it is black.
+            let color = match color {
+                document::types::Color::Index(7) => document::types::Color::Rgb { r: 0, g: 0, b: 0 },
+                color => color,
+            };
             if let Some((r, g, b)) = crate::ui::color_select::math::color_rgb(color) {
-                self.ps_color_buf = crate::ui::color_select::math::hex_string(r, g, b);
+                self.plot_style_panel.ps_color_buf = crate::ui::color_select::math::hex_string(r, g, b);
             }
 
             return self.on_plot_style_panel_apply();
         }
         let s = crate::ui::color_select::color_to_aci_string(color);
-        let edit = match self.color_picker.take().map(|picker| picker.target) {
+        let edit = match self.colors.color_picker.take().map(|picker| picker.target) {
             Some(crate::app::ColorPickTarget::Gradient(index)) => {
                 Some(Message::GraphicAttributes(GraphicAttributesMsg::Gradient(
                     crate::ui::window::gradient_editor::GradientMsg::Color(index, color),
@@ -987,6 +1042,13 @@ impl OpenCADStudio {
                     ))
                 })
             }
+            Some(crate::app::ColorPickTarget::PluginControl { panel, id }) => {
+                Some(plugin_color_pick(
+                    panel,
+                    id,
+                    crate::ui::window::plugin_dialog::cad_color(color),
+                ))
+            }
             Some(crate::app::ColorPickTarget::GraphicAttributesLine) => Some(
                 Message::GraphicAttributes(GraphicAttributesMsg::LineColor(color)),
             ),
@@ -997,44 +1059,44 @@ impl OpenCADStudio {
                 crate::ui::style::dimstyle::DsMsg::Color(f, color),
             )),
             Some(crate::app::ColorPickTarget::MLeader(f)) => {
-                Some(Message::MLeaderStyleEdit { field: f, value: s })
+                Some(Message::MLeader(MLeaderMsg::StyleEdit { field: f, value: s }))
             }
             Some(crate::app::ColorPickTarget::Table("edgecolor")) => Some(
                 Message::TableStyleCells(crate::ui::style::tablestyle::TsCellMsg::BorderColor(color)),
             ),
-            Some(crate::app::ColorPickTarget::Table(f)) => Some(Message::TableStyleCellEdit {
+            Some(crate::app::ColorPickTarget::Table(f)) => Some(Message::TableStyle(TableStyleMsg::CellEdit {
                 field: f,
                 value: crate::ui::style::tablestyle::color_code(color),
-            }),
+            })),
             Some(crate::app::ColorPickTarget::Properties) => {
                 return self.set_property_color(color, name);
             }
             Some(crate::app::ColorPickTarget::PropertiesBg) => {
-                Some(Message::PropBgColorChanged(color))
+                Some(Message::Prop(PropMsg::BgColorChanged(color)))
             }
             Some(crate::app::ColorPickTarget::PropertiesField(field)) => {
-                Some(Message::PropColorFieldChanged { field, color })
+                Some(Message::Prop(PropMsg::ColorFieldChanged { field, color }))
             }
             Some(crate::app::ColorPickTarget::GraphPort(port)) => Some(Message::Graph(
                 crate::ui::node_graph::GraphMsg::Set(port, crate::app::control::color_value(color)),
             )),
-            Some(crate::app::ColorPickTarget::MText) => Some(Message::MTextColorChanged(color)),
+            Some(crate::app::ColorPickTarget::MText) => Some(Message::MText(MTextMsg::ColorChanged(color))),
             Some(crate::app::ColorPickTarget::AttrEditor) => {
-                Some(Message::AttrEditorColorValue(color))
+                Some(Message::Attr(AttrMsg::EditorColorValue(color)))
             }
             Some(crate::app::ColorPickTarget::MTextMask) => {
                 // Picked from the Background Mask window: its draft takes it.
                 if let Some(crate::ui::window::mtext_dialogs::MTextDialog::Mask(draft)) =
-                    self.mtext_dialog.as_mut()
+                    self.mtext_ui.mtext_dialog.as_mut()
                 {
                     draft.color = color;
                     None
                 } else {
-                    Some(Message::MTextMaskColor(Some(color)))
+                    Some(Message::MText(MTextMsg::MaskColor(Some(color))))
                 }
             }
             Some(crate::app::ColorPickTarget::Ribbon) => {
-                let task = self.update(Message::RibbonColorChanged(color));
+                let task = self.update(Message::Ribbon(RibbonMsg::ColorChanged(color)));
                 self.ribbon.active_color_book = name.map(|name| (color, name));
                 return task;
             }
@@ -1056,7 +1118,7 @@ impl OpenCADStudio {
                 None
             }
             Some(crate::app::ColorPickTarget::LayerState(idx)) => {
-                Some(Message::LayerStateEditorLayerColor(idx, color))
+                Some(Message::LayerState(LayerStateMsg::EditorLayerColor(idx, color)))
             }
             // Handled before this match.
             Some(
@@ -1072,3 +1134,17 @@ impl OpenCADStudio {
     }
 }
 
+/// The message a colour picked in the full colour window sends back to a
+/// plugin window's drawing colour field (api v61).
+fn plugin_color_pick(
+    panel: Option<String>,
+    id: String,
+    color: ocs_plugin_api::dialog::CadColor,
+) -> Message {
+    use crate::ui::window::plugin_dialog::PluginDialogMsg;
+    use crate::ui::window::plugin_panel::PluginPanelMsg;
+    match panel {
+        Some(panel) => Message::PluginPanel(PluginPanelMsg::CadColorPick(panel, id, color)),
+        None => Message::PluginDialog(PluginDialogMsg::CadColorPick(id, color)),
+    }
+}

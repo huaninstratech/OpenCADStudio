@@ -26,28 +26,11 @@
 //! executes over the live editor's envelope queue (`app::control::http_bridge`),
 //! so both `--http` modes serve the identical surface.
 
-use crate::app::OpenCADStudio;
-use crate::io::line_read::{is_line_too_long, read_line_capped};
+use ocs_io::http::{IDLE_TIMEOUT, MAX_BODY};
 use serde_json::{json, Value};
-use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-
-const MAX_BODY: usize = 16 * 1024 * 1024;
-
-/// Per-line cap for the request line and each header line. `BufRead::read_line`
-/// grows its `String` by doubling, so a client streaming `X: AAAA…` with no
-/// CRLF could otherwise push a single line to gigabytes until the allocation
-/// aborts the process — which is not a catchable panic. 8 KiB matches the
-/// usual reverse-proxy header-line allowance.
-const MAX_LINE: usize = 8 * 1024;
-
-/// Cap on the whole header block: every individual line may sit under
-/// [`MAX_LINE`] while their count is infinite. 64 KiB matches common
-/// reverse-proxy header-buffer budgets.
-const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Serial for request ids stamped onto `POST /api/v1/{op}` passthroughs that
 /// arrive without one — the protocol-1 envelope requires a unique id, and
@@ -55,49 +38,22 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 static PASSTHROUGH_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Connections served at once. A client that connects and stalls pins one
-/// thread until its idle timeout, not the whole listener.
-const MAX_CONNECTIONS: usize = 8;
+/// thread until its deadline, not the whole listener.
+const MAX_CONNECTIONS: usize = 16;
 
-/// How long one connection may sit between bytes before the server gives up
-/// on it (a client that opened a socket and never sent the request). Bounded
-/// so a stuck client cannot pin a thread forever.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// What the REST server needs from the drawing session it serves: the
+/// automation dispatcher and the plugin pump the window's timer would run.
+/// The application implements it; the GUI-hosted bridge serves the same
+/// plans over the live editor's envelope queue.
+pub trait RestHost {
+    fn automation_op(&mut self, request: &str) -> Value;
+    fn pump_plugin_requests(&mut self);
+}
 
-/// Ops that go through the protocol-1 control envelope when posted via the
-/// generic `POST /api/v1/{op}` passthrough. Everything else runs legacy.
-const ENVELOPE_OPS: &[&str] = &[
-    "entities_create",
-    "entities_set",
-    "xref_reload",
-    "xref_unload",
-    "xref_detach",
-    "xref_bind",
-    "xref_set_path",
-    "xref_set_type",
-    "entities_delete",
-    "entities_transform",
-    "node_graph",
-    "block_define",
-    "block_delete",
-    "file_identity",
-    "xdata_set",
-    "view_focus",
-    "wblock",
-    "plot",
-    "capture",
-    "embed_image",
-    "dgn_import",
-    "set_properties",
-    "property",
-    "activate",
-    "get_selection",
-    "getpoint",
-    "layout_create",
-    "layout_rename",
-    "layout_activate",
-    "layout_delete",
-    "page_setup_set",
-];
+/// Headless REST channel: serves `host` on loopback until the process ends.
+pub fn serve<H: RestHost>(host: H, port: u16) {
+    listen(host, port, Arc::new(AtomicU16::new(0)));
+}
 
 /// The port the loopback REST channel serves when `--http` is omitted: plain
 /// launches (desktop shortcut, double-clicked drawing) still expose the API
@@ -105,19 +61,9 @@ const ENVELOPE_OPS: &[&str] = &[
 /// carries the live port and token. An explicit `--http PORT` always wins.
 pub const DEFAULT_HTTP_PORT: u16 = 7931;
 
-/// Loopback REST channel hosted by the GUI process: `OpenCADStudio.exe
-/// "<file>" --http <port>` boots the editor with a bridge that forwards
-/// requests into the live app (see `app::control::http_bridge`), so a client
-/// can read what the person at the screen selected. `--http` without files
-/// keeps the headless server above. Without `--http` the GUI hosts the same
-/// bridge on [`DEFAULT_HTTP_PORT`].
-pub fn set_gui_http_port(port: u16) {
-    crate::app::control::http_bridge::set_gui_http_port(port);
-}
-
 /// Hosts the GUI bridge on [`DEFAULT_HTTP_PORT`] and marks the channel as the
 /// built-in default, so a busy port reads as "another editor owns it" rather
-/// than a launch mistake.
+/// than a launch mistake. Called from `main` before the GUI boots.
 pub fn set_gui_http_default_port() {
     crate::app::control::http_bridge::set_gui_http_default_port(DEFAULT_HTTP_PORT);
 }
@@ -130,14 +76,6 @@ pub(crate) const RETRYABLE: &[&str] = &[
     "stale_state",
     "session_changed",
 ];
-
-pub fn serve(port: u16, read_only: bool) {
-    listen(
-        OpenCADStudio::new_headless(read_only),
-        port,
-        Arc::new(AtomicU16::new(0)),
-    );
-}
 
 /// The secret every TCP automation client presents: `OCS_API_TOKEN` when the
 /// launcher set one (so a script knows it in advance), otherwise 32 random
@@ -169,18 +107,16 @@ pub(crate) fn announce_token() {
     }
 }
 
+/// Constant-time equality comparison for shared tokens and proofs.
+pub(crate) use crate::sys::constant_time_eq;
+
 /// Whether `presented` is the session's token, compared in constant time.
 pub(crate) fn token_matches(presented: Option<&str>) -> bool {
     let expected = api_token().as_bytes();
     let Some(presented) = presented.map(str::as_bytes) else {
         return false;
     };
-    presented.len() == expected.len()
-        && presented
-            .iter()
-            .zip(expected)
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
+    constant_time_eq(presented, expected)
 }
 
 /// The answer to a request without the session's token.
@@ -215,8 +151,11 @@ impl HttpRequest {
         self.param(key).and_then(|v| v.parse::<u64>().ok())
     }
 
-    pub(crate) fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    pub(crate) fn parse_json(&self) -> Result<Value, String> {
+        if self.body.is_empty() || self.body.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&self.body).map_err(|e| e.to_string())
     }
 
     pub(crate) fn authorized(&self) -> bool {
@@ -235,7 +174,7 @@ struct Job {
     reply: std::sync::mpsc::Sender<(u16, Value)>,
 }
 
-fn listen(mut app: OpenCADStudio, port: u16, bound_port: Arc<AtomicU16>) {
+fn listen<H: RestHost>(mut app: H, port: u16, bound_port: Arc<AtomicU16>) {
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(listener) => listener,
         Err(error) => {
@@ -313,89 +252,100 @@ fn serve_connection(mut stream: TcpStream, jobs: std::sync::mpsc::Sender<Job>) {
     }
 }
 
-/// Answer a peer whose request line or header block blew a size cap — RFC
-/// 9110's `431` — then hand the caller `Ok(None)` so it closes without
-/// dispatching. Writing the refusal from here keeps the headless `--http`
-/// server and the GUI-hosted bridge (`app::control::http_bridge`), which both
-/// call `read_request`, answering identically.
-fn refuse_oversized(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
+fn refuse_error(
+    stream: &mut TcpStream,
+    status: u16,
+    code: &str,
+    message: &str,
+) -> std::io::Result<Option<HttpRequest>> {
     let body = json!({
         "ok": false,
-        "code": "header_too_large",
-        "error": "Request line or headers exceed the size limit.",
+        "code": code,
+        "error": message,
     });
-    let _ = write_response(stream, 431, &body);
+    let _ = write_response(stream, status, &body);
     Ok(None)
 }
 
 /// Parse one HTTP/1.1 request. `Ok(None)` = the peer hung up cleanly, or the
-/// request blew a size cap (a `431` has already been written in that case).
+/// request failed validation / auth (the corresponding HTTP error response has
+/// already been written).
 pub(crate) fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    match read_line_capped(&mut reader, &mut line, MAX_LINE) {
-        Ok(0) => return Ok(None),
-        Ok(_) => {}
-        Err(error) if is_line_too_long(&error) => return refuse_oversized(stream),
-        Err(error) => return Err(error),
-    }
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_ascii_uppercase();
-    let target = parts.next().unwrap_or("/").to_string();
-    let (path, query) = match target.split_once('?') {
-        Some((path, query)) => (path.to_string(), parse_query(query)),
-        None => (target, Vec::new()),
+    use ocs_io::http::HeadError;
+    let (head, mut reader) = match ocs_io::http::read_head(stream) {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok(None),
+        Err(HeadError::Io(error)) => return Err(error),
+        Err(error) => {
+            let (status, code, message) = match error {
+                HeadError::MalformedRequestLine => {
+                    (400, "malformed_request", "Missing HTTP method or target")
+                }
+                HeadError::MalformedHeader => {
+                    (400, "malformed_header", "Malformed HTTP header line")
+                }
+                HeadError::InvalidContentLength => {
+                    (400, "invalid_content_length", "Invalid Content-Length header")
+                }
+                HeadError::ConflictingContentLength => (
+                    400,
+                    "conflicting_content_length",
+                    "Conflicting Content-Length headers",
+                ),
+                HeadError::TooLarge => (
+                    431,
+                    "header_too_large",
+                    "Request line or headers exceed the size limit.",
+                ),
+                HeadError::Io(_) => unreachable!(),
+            };
+            return refuse_error(stream, status, code, message);
+        }
     };
-
-    let mut content_length = 0usize;
-    let mut header_bytes = 0usize;
+    if !head.values("transfer-encoding").is_empty() {
+        return refuse_error(
+            stream,
+            501,
+            "unsupported_transfer_encoding",
+            "Transfer-Encoding is not supported; send a bounded Content-Length instead",
+        );
+    }
     let mut bearer = None;
-    loop {
-        let mut header = String::new();
-        match read_line_capped(&mut reader, &mut header, MAX_LINE) {
-            Ok(0) => return Ok(None),
-            Ok(_) => {}
-            Err(error) if is_line_too_long(&error) => return refuse_oversized(stream),
-            Err(error) => return Err(error),
-        }
-        header_bytes += header.len();
-        if header_bytes > MAX_HEADER_BYTES {
-            return refuse_oversized(stream);
-        }
-        let header = header.trim();
-        if header.is_empty() {
-            break;
-        }
-        if let Some(value) = header
-            .strip_prefix("Content-Length:")
-            .or_else(|| header.strip_prefix("content-length:"))
+    for value in head.values("authorization") {
+        if value
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
         {
-            content_length = value.trim().parse().unwrap_or(0);
-        }
-        if let Some((name, value)) = header.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("authorization") {
-                bearer = value
-                    .trim()
-                    .strip_prefix("Bearer ")
-                    .map(|token| token.trim().to_owned());
-            }
+            bearer = Some(value[7..].trim().to_owned());
         }
     }
-    if content_length > MAX_BODY {
-        return Ok(Some(HttpRequest {
-            method,
-            path,
-            query,
-            body: Vec::new(),
-            bearer,
-        }));
+    let (path, raw_query) = match head.target.split_once('?') {
+        Some((path, query)) => (path.to_string(), Some(query.to_string())),
+        None => (head.target, None),
+    };
+    if !token_matches(bearer.as_deref()) {
+        let _ = write_response(stream, 401, &unauthorized());
+        return Ok(None);
     }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
+    let query = match raw_query {
+        Some(raw) => match parse_query_strict(&raw) {
+            Ok(query) => query,
+            Err(error) => return refuse_error(stream, 400, "invalid_uri", &error),
+        },
+        None => Vec::new(),
+    };
+    let len = head.content_length.unwrap_or(0);
+    if len > MAX_BODY {
+        return refuse_error(
+            stream,
+            413,
+            "payload_too_large",
+            &format!("Request body exceeds {MAX_BODY} byte limit"),
+        );
     }
+    let body = ocs_io::http::read_body(&mut reader, len)?;
     Ok(Some(HttpRequest {
-        method,
+        method: head.method,
         path,
         query,
         body,
@@ -403,35 +353,44 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Htt
     }))
 }
 
-fn parse_query(raw: &str) -> Vec<(String, String)> {
-    raw.split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| match pair.split_once('=') {
-            Some((key, value)) => (percent_decode(key), percent_decode(value)),
-            None => (percent_decode(pair), String::new()),
-        })
-        .collect()
+fn parse_query_strict(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        match pair.split_once('=') {
+            Some((key, value)) => out.push((
+                percent_decode_strict(key, true)?,
+                percent_decode_strict(value, true)?,
+            )),
+            None => out.push((percent_decode_strict(pair, true)?, String::new())),
+        }
+    }
+    Ok(out)
 }
 
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.replace('+', " ").into_bytes();
+fn percent_decode_strict(raw: &str, plus_as_space: bool) -> Result<String, String> {
+    let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
-            if hex.len() == 2 {
-                if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                    out.push(byte);
-                    index += 3;
-                    continue;
-                }
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(format!("truncated percent-encoding in `{raw}`"));
             }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3])
+                .map_err(|_| format!("invalid percent-encoding in `{raw}`"))?;
+            let byte = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid hex escape `%{hex}` in `{raw}`"))?;
+            out.push(byte);
+            index += 3;
+        } else if plus_as_space && bytes[index] == b'+' {
+            out.push(b' ');
+            index += 1;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
         }
-        out.push(bytes[index]);
-        index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_| format!("non-UTF-8 percent-encoded sequence in `{raw}`"))
 }
 
 pub(crate) fn write_response(
@@ -444,29 +403,7 @@ pub(crate) fn write_response(
     } else {
         serde_json::to_vec(body).unwrap_or_default()
     };
-    let reason = match status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        431 => "Request Header Fields Too Large",
-        503 => "Service Unavailable",
-        _ => "OK",
-    };
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    if !body.is_empty() {
-        stream.write_all(&body)?;
-    }
-    stream.flush()
+    ocs_io::http::write_response(stream, status, &[], &body)
 }
 
 /// One resolved REST call, shared by the two `--http` transports: this
@@ -505,13 +442,37 @@ impl Plan {
     }
 }
 
+fn decode_segment(raw: &str) -> Result<String, Plan> {
+    percent_decode_strict(raw, false).map_err(|error| {
+        Plan::Local(
+            400,
+            json!({"ok": false, "code": "invalid_encoding", "error": error}),
+        )
+    })
+}
+
 /// The whole REST surface: map (method, path) to the automation request it
 /// runs. The caller splits `/api/v1` off already; the remaining segments
 /// select the arm.
 pub(crate) fn plan(method: &str, rest: &[&str], request: &HttpRequest) -> Plan {
-    let raw = request.json();
-    let body = if raw.is_object() { raw } else { json!({}) };
-    match (method, rest) {
+    match plan_inner(method, rest, request) {
+        Ok(planned) | Err(planned) => planned,
+    }
+}
+
+fn plan_inner(method: &str, rest: &[&str], request: &HttpRequest) -> Result<Plan, Plan> {
+    let raw = request.parse_json().map_err(|error| {
+        Plan::Local(
+            400,
+            json!({"ok": false, "code": "invalid_json", "error": format!("invalid JSON body: {error}")}),
+        )
+    })?;
+    let body = if raw.is_object() {
+        raw.clone()
+    } else {
+        json!({})
+    };
+    Ok(match (method, rest) {
         ("GET", ["ready"]) | ("GET", []) | ("GET", [""]) => Plan::Ready,
         ("GET", ["capabilities"]) => Plan::Run {
             request: json!({"op":"capabilities"}),
@@ -591,26 +552,26 @@ pub(crate) fn plan(method: &str, rest: &[&str], request: &HttpRequest) -> Plan {
         },
         ("PATCH", ["layouts", name]) => Plan::Mutate {
             op: "layout_rename".into(),
-            fields: json!({"name": percent_decode(name), "new_name": body["new_name"]}),
+            fields: json!({"name": decode_segment(name)?, "new_name": body["new_name"]}),
             created: 200,
         },
         ("DELETE", ["layouts", name]) => Plan::Mutate {
             op: "layout_delete".into(),
-            fields: json!({"name": percent_decode(name)}),
+            fields: json!({"name": decode_segment(name)?}),
             created: 200,
         },
         ("POST", ["layouts", name, "activate"]) => Plan::Mutate {
             op: "layout_activate".into(),
-            fields: json!({"name": percent_decode(name)}),
+            fields: json!({"name": decode_segment(name)?}),
             created: 200,
         },
         ("GET", ["layouts", layout, "page-setup"]) => Plan::Run {
-            request: json!({"op":"page_setup_get","layout":percent_decode(layout)}),
+            request: json!({"op":"page_setup_get","layout":decode_segment(layout)?}),
             created: 200,
         },
         ("PUT", ["layouts", layout, "page-setup"]) => {
             let mut fields = body;
-            fields["layout"] = json!(percent_decode(layout));
+            fields["layout"] = json!(decode_segment(layout)?);
             Plan::Mutate {
                 op: "page_setup_set".into(),
                 fields,
@@ -638,7 +599,7 @@ pub(crate) fn plan(method: &str, rest: &[&str], request: &HttpRequest) -> Plan {
                 .is_some_and(|v| v == "true" || v == "1");
             Plan::Mutate {
                 op: "selection_set_load".into(),
-                fields: json!({"name": name, "select": select}),
+                fields: json!({"name": decode_segment(name)?, "select": select}),
                 created: 200,
             }
         }
@@ -689,10 +650,10 @@ pub(crate) fn plan(method: &str, rest: &[&str], request: &HttpRequest) -> Plan {
                 match serde_json::from_str::<Value>(v) {
                     Ok(filters) => request_json["where"] = filters,
                     Err(error) => {
-                        return Plan::Local(
+                        return Ok(Plan::Local(
                             400,
                             json!({"ok": false, "code": "invalid_where", "error": format!("where must be a JSON array: {error}")}),
-                        )
+                        ))
                     }
                 }
             }
@@ -737,17 +698,16 @@ pub(crate) fn plan(method: &str, rest: &[&str], request: &HttpRequest) -> Plan {
             }
         }
         ("PUT", ["entities", handle, "xdata", app_name]) => {
-            let data = request.json();
-            let data = if data.is_null() { json!([]) } else { data };
+            let data = if raw.is_null() { json!([]) } else { raw };
             Plan::Mutate {
                 op: "xdata_set".into(),
-                fields: json!({"handles":[handle], "app": app_name, "data": data}),
+                fields: json!({"handles":[handle], "app": decode_segment(app_name)?, "data": data}),
                 created: 200,
             }
         }
         ("DELETE", ["entities", handle, "xdata", app_name]) => Plan::Mutate {
             op: "xdata_set".into(),
-            fields: json!({"handles":[handle], "app": app_name, "data": []}),
+            fields: json!({"handles":[handle], "app": decode_segment(app_name)?, "data": []}),
             created: 200,
         },
         ("POST", ["blocks"]) => Plan::Mutate {
@@ -758,7 +718,7 @@ pub(crate) fn plan(method: &str, rest: &[&str], request: &HttpRequest) -> Plan {
         ("DELETE", ["blocks", name]) => {
             // `?force=true` mirrors the control op: it erases the referencing
             // inserts instead of refusing a referenced definition.
-            let mut fields = json!({"name": name});
+            let mut fields = json!({"name": decode_segment(name)?});
             if request
                 .param("force")
                 .is_some_and(|value| value == "true" || value == "1")
@@ -871,8 +831,8 @@ pub(crate) fn plan(method: &str, rest: &[&str], request: &HttpRequest) -> Plan {
             200,
             serde_json::from_str(include_str!("rest_openapi.json")).unwrap_or(json!({})),
         ),
-        ("POST", [op]) if ENVELOPE_OPS.contains(op) => Plan::Mutate {
-            op: op.to_string(),
+        ("POST", [op]) if crate::mcp_ops::is_rest_envelope_op(op) => Plan::Mutate {
+            op: (*op).to_string(),
             fields: body,
             created: 200,
         },
@@ -909,13 +869,13 @@ pub(crate) fn plan(method: &str, rest: &[&str], request: &HttpRequest) -> Plan {
             405,
             json!({"ok": false, "code": "method_not_allowed", "error": format!("{method} not supported here")}),
         ),
-    }
+    })
 }
 
 /// The headless executor: run a resolved plan against this server's private
 /// app. The GUI-hosted bridge runs the same plans over its envelope queue.
-fn route(
-    app: &mut OpenCADStudio,
+fn route<H: RestHost>(
+    app: &mut H,
     request: &HttpRequest,
     document_id: &mut Option<u64>,
     counter: &mut u64,
@@ -945,8 +905,49 @@ fn route(
                 }),
             )
         }
-        Plan::Run { request, created } => {
-            let response = app.automation_op(&request.to_string());
+        Plan::Run {
+            mut request,
+            created,
+        } => {
+            if let Some(obj) = request.as_object_mut() {
+                obj.insert("protocol".into(), json!(1));
+                if obj
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    *counter += 1;
+                    obj.insert(
+                        "request_id".into(),
+                        json!(format!("http-{}-{}", std::process::id(), *counter)),
+                    );
+                }
+            }
+            let op = request["op"].as_str().unwrap_or("").to_owned();
+            let needs_doc = matches!(op.as_str(), "run" | "undo" | "redo")
+                && request.get("document_id").is_none();
+            if needs_doc && document_id.is_none() {
+                if let Some(id) = fetch_state(app) {
+                    *document_id = Some(id);
+                }
+            }
+            if needs_doc {
+                if let Some(id) = *document_id {
+                    request["document_id"] = json!(id);
+                }
+            }
+            let mut response = app.automation_op(&request.to_string());
+            let code = response["code"].as_str().unwrap_or("");
+            if needs_doc && response["ok"] == false && RETRYABLE.contains(&code) {
+                if let Some(id) = fetch_state(app) {
+                    *document_id = Some(id);
+                    *counter += 1;
+                    request["document_id"] = json!(id);
+                    request["request_id"] =
+                        json!(format!("http-{}-{}", std::process::id(), *counter));
+                    response = app.automation_op(&request.to_string());
+                }
+            }
             harvest(document_id, &response);
             (map_status(response.clone(), created == 201), response)
         }
@@ -973,15 +974,15 @@ fn harvest(document_id: &mut Option<u64>, response: &Value) {
 /// Wrap an operation in the protocol-1 envelope with a server-generated
 /// request_id, address the active document, and — when the dispatcher
 /// refuses because our cached state is behind — refresh once and retry.
-fn run_mutation(
-    app: &mut OpenCADStudio,
+fn run_mutation<H: RestHost>(
+    app: &mut H,
     op: &str,
     mut fields: Value,
     document_id: &mut Option<u64>,
     counter: &mut u64,
     created: u16,
 ) -> (u16, Value) {
-    let mut attempt = |app: &mut OpenCADStudio, id: u64, document_id: &mut Option<u64>| -> Value {
+    let mut attempt = |app: &mut H, id: u64, document_id: &mut Option<u64>| -> Value {
         *counter += 1;
         let cached = *document_id;
         let mut envelope = json!({
@@ -1030,7 +1031,7 @@ fn compact(response: Value) -> Value {
     response
 }
 
-fn fetch_state(app: &mut OpenCADStudio) -> Option<u64> {
+fn fetch_state<H: RestHost>(app: &mut H) -> Option<u64> {
     let state = app.automation_op(r#"{"protocol":1,"op":"state"}"#);
     state["document_id"].as_u64()
 }
@@ -1043,6 +1044,7 @@ pub(crate) fn map_status(response: Value, created: bool) -> u16 {
         return if created { 201 } else { 200 };
     }
     match response["code"].as_str().unwrap_or("") {
+        "disabled" => 403,
         "entity_absent" | "layout_missing" | "xref_missing" | "unknown_route" => 404,
         "stale_state" | "session_changed" | "document_not_active" | "gui_required" => 409,
         "busy" => 503,
@@ -1054,7 +1056,8 @@ pub(crate) fn map_status(response: Value, created: bool) -> u16 {
 mod tests {
     use super::*;
     use crate::app::OpenCADStudio;
-    use std::io::BufRead;
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::Duration;
 
     fn request(method: &str, path: &str, body: &str) -> HttpRequest {
         HttpRequest {
@@ -1068,9 +1071,21 @@ mod tests {
 
     #[test]
     fn percent_decode_handles_escaped_and_plus_spaces() {
-        assert_eq!(percent_decode("Walls%20and%2BFloors"), "Walls and+Floors");
-        assert_eq!(percent_decode("plain"), "plain");
-        assert_eq!(percent_decode("bad%2"), "bad%2");
+        assert_eq!(
+            percent_decode_strict("Walls%20and%2BFloors", true).as_deref(),
+            Ok("Walls and+Floors")
+        );
+        assert_eq!(
+            percent_decode_strict("A+B", true).as_deref(),
+            Ok("A B")
+        );
+        assert_eq!(
+            percent_decode_strict("A+B", false).as_deref(),
+            Ok("A+B")
+        );
+        assert_eq!(percent_decode_strict("plain", false).as_deref(), Ok("plain"));
+        assert!(percent_decode_strict("bad%2", false).is_err());
+        assert!(percent_decode_strict("%FF", false).is_err());
     }
 
     #[test]
@@ -1936,5 +1951,166 @@ mod tests {
         assert!(status.contains("431"), "expected 431, got: {status:?}");
         drop(server);
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn stopped_automation_blocks_mutating_rest_run_routes() {
+        let mut app = OpenCADStudio::new_for_test();
+        app.automation_op(r#"{"op":"new"}"#);
+        let mut document_id = None;
+        let mut counter = 0;
+        let _ = route(
+            &mut app,
+            &request("GET", "/api/v1/state", ""),
+            &mut document_id,
+            &mut counter,
+        );
+        let (stop_status, stop_body) = route(
+            &mut app,
+            &request("POST", "/api/v1/stop", "{}"),
+            &mut document_id,
+            &mut counter,
+        );
+        assert_eq!(stop_status, 200, "{stop_body}");
+
+        let (status, body) = route(
+            &mut app,
+            &request("POST", "/api/v1/commands", r#"{"cmd":"LINE 0,0 1,1"}"#),
+            &mut document_id,
+            &mut counter,
+        );
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(body["code"], "disabled", "{body}");
+
+        for (method, path, payload) in [
+            ("POST", "/api/v1/undo", "{}"),
+            ("POST", "/api/v1/redo", "{}"),
+            ("POST", "/api/v1/documents", r#"{"path":"nope.dwg"}"#),
+        ] {
+            let (status, body) = route(
+                &mut app,
+                &request(method, path, payload),
+                &mut document_id,
+                &mut counter,
+            );
+            assert_eq!(status, 403, "{path}: {body}");
+            assert_eq!(body["code"], "disabled", "{path}: {body}");
+        }
+
+        // Read-only queries continue to work when automation is stopped.
+        let (status, body) = route(
+            &mut app,
+            &request("GET", "/api/v1/layouts", ""),
+            &mut document_id,
+            &mut counter,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true, "{body}");
+    }
+
+    #[test]
+    fn read_request_enforces_headers_auth_and_payload_limits() {
+        let auth = format!("Authorization: bearer {}\r\n", api_token());
+
+        // Mixed-case Content-Length succeeds when authorized.
+        let (client, mut server) = loopback_pair();
+        let writer = spawn_writer(
+            &client,
+            format!("POST /api/v1/state HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}CONTENT-LENGTH: 2\r\n\r\n{{}}")
+                .into_bytes(),
+        );
+        let parsed = read_request(&mut server).unwrap().expect("valid request");
+        assert_eq!(parsed.body, b"{}");
+        drop(server);
+        writer.join().unwrap();
+
+        // Invalid Content-Length returns 400.
+        let (client, mut server) = loopback_pair();
+        let writer = spawn_writer(
+            &client,
+            format!("POST /api/v1/state HTTP/1.1\r\n{auth}Content-Length: abc\r\n\r\n")
+                .into_bytes(),
+        );
+        assert!(read_request(&mut server).unwrap().is_none());
+        assert!(read_status(client).contains("400"));
+        drop(server);
+        writer.join().unwrap();
+
+        // Conflicting Content-Length returns 400.
+        let (client, mut server) = loopback_pair();
+        let writer = spawn_writer(
+            &client,
+            format!("POST /api/v1/state HTTP/1.1\r\n{auth}Content-Length: 2\r\nContent-Length: 4\r\n\r\n")
+                .into_bytes(),
+        );
+        assert!(read_request(&mut server).unwrap().is_none());
+        assert!(read_status(client).contains("400"));
+        drop(server);
+        writer.join().unwrap();
+
+        // Transfer-Encoding returns 501.
+        let (client, mut server) = loopback_pair();
+        let writer = spawn_writer(
+            &client,
+            format!("POST /api/v1/state HTTP/1.1\r\n{auth}Transfer-Encoding: chunked\r\n\r\n")
+                .into_bytes(),
+        );
+        assert!(read_request(&mut server).unwrap().is_none());
+        assert!(read_status(client).contains("501"));
+        drop(server);
+        writer.join().unwrap();
+
+        // Authorized Content-Length > MAX_BODY returns 413 without dispatching.
+        let (client, mut server) = loopback_pair();
+        let writer = spawn_writer(
+            &client,
+            format!(
+                "POST /api/v1/state HTTP/1.1\r\n{auth}Content-Length: {}\r\n\r\n",
+                MAX_BODY + 1
+            )
+            .into_bytes(),
+        );
+        assert!(read_request(&mut server).unwrap().is_none());
+        assert!(read_status(client).contains("413"));
+        drop(server);
+        writer.join().unwrap();
+
+        // Unauthorized large Content-Length returns 401 without reading body.
+        let (client, mut server) = loopback_pair();
+        let writer = spawn_writer(
+            &client,
+            format!(
+                "POST /api/v1/state HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                MAX_BODY
+            )
+            .into_bytes(),
+        );
+        assert!(read_request(&mut server).unwrap().is_none());
+        assert!(read_status(client).contains("401"));
+        drop(server);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn plan_rejects_invalid_utf8_and_covers_all_envelope_ops() {
+        match plan("GET", &["layouts", "%FF", "page-setup"], &request("GET", "/api/v1/layouts/%FF/page-setup", "")) {
+            Plan::Local(status, body) => {
+                assert_eq!(status, 400);
+                assert_eq!(body["code"], "invalid_encoding");
+            }
+            _ => panic!("invalid UTF-8 layout must return 400"),
+        }
+        match plan("POST", &["entities_create"], &request("POST", "/api/v1/entities_create", r#"{"entities":[]}"#)) {
+            Plan::Mutate { op, .. } => assert_eq!(op, "entities_create"),
+            _ => panic!("entities_create must route through Plan::Mutate"),
+        }
+        // Non-envelope ops like `run` must stay on Plan::Run so `state` is preserved.
+        let mut app = OpenCADStudio::new();
+        app.automation_op(r#"{"op":"new"}"#);
+        let mut doc_id = None;
+        let mut seq = 0;
+        let (status, body) = route(&mut app, &request("POST", "/api/v1/run", r#"{"cmd":"CIRCLE 0,0 5"}"#), &mut doc_id, &mut seq);
+        assert_eq!(status, 200, "{body}");
+        assert!(body["state"].is_object(), "POST /api/v1/run must retain state: {body}");
     }
 }

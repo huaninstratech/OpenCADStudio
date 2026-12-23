@@ -15,7 +15,7 @@ impl OpenCADStudio {
             .current_path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .or_else(|| self.tabs[i].scene.document.source_path.clone())
+            .or_else(|| self.tabs[i].scene.session.document.source_path.clone())
     }
 
     /// PDFSHXTEXT: a pre-selection converts at once; otherwise the objects are
@@ -26,8 +26,9 @@ impl OpenCADStudio {
         if settings.show_settings {
             settings.show_settings = false;
             shx::set_settings(settings);
+            self.prefs.pdf_shx_text = shx::settings();
             self.save_config();
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
             self.open_pdf_shx_settings(i);
             return;
         }
@@ -35,7 +36,7 @@ impl OpenCADStudio {
         if !preselected.is_empty() {
             self.command_line
                 .push_output(&format!("{} found", preselected.len()));
-            self.tabs[i].scene.deselect_all();
+            self.tabs[i].scene.session.deselect_all();
             self.convert_pdf_shx_text(i, preselected);
             return;
         }
@@ -46,7 +47,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn start_pdf_shx_gather(&mut self, i: usize) {
         use crate::command::CadCommand;
         use crate::modules::draw::select::SelectObjectsCommand;
-        self.tabs[i].scene.deselect_all();
+        self.tabs[i].scene.session.deselect_all();
         let command = SelectObjectsCommand::with_settings(
             "PDFSHXTEXT",
             APPLY,
@@ -61,7 +62,7 @@ impl OpenCADStudio {
     pub(in crate::app) fn open_pdf_shx_settings(&mut self, i: usize) {
         if crate::sys::file_dia() {
             let sample = crate::tr!("pdf-shx", "sample");
-            self.pdf_shx_dialog = Some(ShxSettingsState::new(
+            self.pdf_dialogs.pdf_shx_dialog = Some(ShxSettingsState::new(
                 shx::settings(),
                 self.drawing_path(i),
                 sample,
@@ -80,7 +81,7 @@ impl OpenCADStudio {
     }
 
     pub(in crate::app) fn update_pdf_shx_dialog(&mut self, message: ShxDialogMsg) -> Task<Message> {
-        let Some(state) = self.pdf_shx_dialog.as_mut() else {
+        let Some(state) = self.pdf_dialogs.pdf_shx_dialog.as_mut() else {
             return Task::none();
         };
         if !matches!(
@@ -205,10 +206,11 @@ impl OpenCADStudio {
                 self.command_line.push_info(&crate::tr!("pdf-shx", "help"));
             }
             ShxDialogMsg::Apply => {
-                let Some(state) = self.pdf_shx_dialog.take() else {
+                let Some(state) = self.pdf_dialogs.pdf_shx_dialog.take() else {
                     return Task::none();
                 };
                 shx::set_settings(state.settings);
+                self.prefs.pdf_shx_text = shx::settings();
                 self.save_config();
                 self.close_active_modal();
                 let i = self.active_tab;
@@ -225,7 +227,7 @@ impl OpenCADStudio {
         i: usize,
         handles: Vec<document::Handle>,
     ) {
-        let document = &self.tabs[i].scene.document;
+        let document = &self.tabs[i].scene.session.document;
         let mut strokes = Vec::new();
         for handle in handles {
             let Some(entity) = document.get_entity(handle) else {
@@ -279,7 +281,7 @@ impl OpenCADStudio {
 
         self.push_undo_snapshot(i, "PDFSHXTEXT");
         let current_layer = {
-            let header = &self.tabs[i].scene.document.header;
+            let header = &self.tabs[i].scene.session.document.header;
             if header.current_layer_name.is_empty() {
                 self.tabs[i].active_layer.clone()
             } else {
@@ -290,15 +292,15 @@ impl OpenCADStudio {
         let mut erase: Vec<document::Handle> = Vec::new();
         for line in result.lines {
             // A style named after the font, made when the drawing lacks it.
-            if !scene.document.text_styles.contains(&line.font) {
+            if !scene.session.document.text_styles.contains(&line.font) {
                 let mut style = document::tables::TextStyle::new(line.font.as_str());
-                style.handle = scene.document.allocate_handle();
+                style.handle = scene.session.document.allocate_handle();
                 style.font_file = if line.font_spec.to_ascii_lowercase().ends_with(".shx") {
                     line.font_spec.clone()
                 } else {
                     format!("{}.shx", line.font)
                 };
-                let _ = scene.document.text_styles.add(style);
+                let _ = scene.session.document.text_styles.add(style);
             }
             let mut mtext = document::entities::MText::new();
             mtext.value = line.value;
@@ -331,12 +333,14 @@ impl OpenCADStudio {
             "PDFSHXTEXT" => self.start_pdf_shx_text(i),
             APPLY => {
                 let handles = self.tabs[i].scene.selected_handles_in_order();
-                self.tabs[i].scene.deselect_all();
+                self.tabs[i].scene.session.deselect_all();
                 self.convert_pdf_shx_text(i, handles);
             }
             OPEN_SETTINGS => self.open_pdf_shx_settings(i),
             shx::RESUME => self.start_pdf_shx_gather(i),
             shx::SAVE_SETTINGS => {
+                // The command changed its settings; the profile keeps them.
+                self.prefs.pdf_shx_text = shx::settings();
                 self.save_config();
                 self.start_pdf_shx_settings_prompt(i);
             }
@@ -345,3 +349,18 @@ impl OpenCADStudio {
         true
     }
 }
+
+/// PDFSHXTEXT and the steps its settings and selection prompts send back.
+fn start_pdf_shx_text_step(app: &mut OpenCADStudio, command_text: &str, i: usize) -> Option<Task<Message>> {
+    app.dispatch_pdf_shx_text(command_text, i)
+        .then(|| app.finish_dispatch(command_text))
+}
+
+inventory::submit!(crate::app::commands::AppCommandStart::new(
+    &["PDFSHXTEXT"],
+    start_pdf_shx_text_step
+));
+inventory::submit!(crate::app::commands::AppCommandStart::internal(
+    &[APPLY, OPEN_SETTINGS, shx::RESUME, shx::SAVE_SETTINGS],
+    start_pdf_shx_text_step
+));

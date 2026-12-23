@@ -18,8 +18,77 @@ struct Uniforms {
     highlight_widen:          f32,
     eye_low:          vec3<f32>,
     edge_rgb:         f32,
+    // The shared Uniforms up to `view_tone`, whose w turns line smoothing
+    // off (LINESMOOTHING 0).
+    light_position_type: array<vec4<f32>, 4>,
+    light_direction_intensity: array<vec4<f32>, 4>,
+    light_color_hotspot: array<vec4<f32>, 4>,
+    light_attenuation: array<vec4<f32>, 4>,
+    lighting: vec4<f32>,
+    visual_style: vec4<f32>,
+    visual_style_color: vec4<f32>,
+    viewport_background: vec4<f32>,
+    view_tone: vec4<f32>,
+    // The shared Uniforms from `background_top` to `light_web_rotation`
+    // (33 vec4s), then the device pixel scale.
+    _shared_tail: array<vec4<f32>, 33>,
+    pixel_scale: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: Uniforms;
+
+// Pixels of `viewport_size` per device pixel's worth: a hairline and the
+// anti-aliased edge are one device pixel, not one logical pixel, wide.
+fn device_px() -> f32 {
+    return 1.0 / max(u.pixel_scale.x, 1e-3);
+}
+
+// The view's background as packed by `pack_adapt_bg` in view_tone.z
+// (1 + 0xRRGGBB, 0 for none), and a colour resolved against it by its
+// background rule: 1 swaps pure white and black by the background's
+// luminance, 2 paints the background, bits 8-15 fade toward it, bits 16-20
+// name a screen palette entry. One GPU copy of a wire set then draws
+// right under the Model and the sheet background alike.
+fn resolve_bg(color: vec4<f32>, rule_value: f32) -> vec4<f32> {
+    let rule = u32(rule_value);
+    if rule == 0u {
+        return color;
+    }
+    var rgb = color.rgb;
+    let packed = u32(u.view_tone.z);
+    if packed != 0u {
+        let p = packed - 1u;
+        let bg = vec3<f32>(f32((p >> 16u) & 255u), f32((p >> 8u) & 255u), f32(p & 255u)) / 255.0;
+        if (rule & 2u) != 0u {
+            return vec4<f32>(bg, 1.0);
+        }
+        if (rule & 1u) != 0u {
+            let luminance = dot(bg, vec3<f32>(0.299, 0.587, 0.114));
+            if all(rgb == vec3<f32>(1.0)) && luminance > 0.5 {
+                rgb = vec3<f32>(0.0);
+            } else if all(rgb == vec3<f32>(0.0)) && luminance <= 0.5 {
+                rgb = vec3<f32>(1.0);
+            }
+            // Bits 16-20: the screen palette entry of an index colour the
+            // background changes, 0 for none.
+            rgb = palette_for_entry((rule >> 16u) & 31u, rgb, luminance);
+        }
+        // Bits 8-15: percent faded toward the background after adapting
+        // (locked layers, references), as `block_cache::fade` does.
+        let fade = f32(min((rule >> 8u) & 255u, 90u)) / 100.0;
+        rgb = mix(rgb, bg, fade);
+    }
+    // Bit 4: a shaded 3-D face, dimmed after adapting.
+    if (rule & 4u) != 0u {
+        rgb = rgb * 0.45;
+    }
+    return vec4<f32>(rgb, color.a);
+}
+
+// LINESMOOTHING off: a pixel is in the stroke or out of it, so a thin line
+// is one sharp pixel wide instead of shading its neighbours.
+fn line_coverage(c: f32) -> f32 {
+    return select(c, step(0.5, c), u.view_tone.w > 0.5);
+}
 
 // Edge colour of the filled-with-edges modes: 0x01RRGGBB in the bits of
 // `edge_rgb` picks that colour, anything else black.
@@ -43,7 +112,7 @@ struct WireConst {
     half_width:     f32,
     pattern_length: f32,
     draw_depth:     f32,
-    _reserved:      f32,
+    bg_rule:        f32,
     align_total:    f32,
     world_half_width: f32,
     is_tapered:     f32,
@@ -93,6 +162,8 @@ struct VertexOut {
     @location(9) @interpolate(flat) cap_ends:       vec3<f32>,
     // Dot half-width and signed across distance, both in world units.
     @location(10)                   dot:            vec2<f32>,
+    // Clip z and w before the draw order moved them (draw_order.wgsl).
+    @location(11) raw_depth: vec2<f32>,
 }
 
 // Half-width of one segment end: a tapered band's own end width wins, then a
@@ -101,16 +172,16 @@ struct VertexOut {
 // The selection pass widens highlighted lines by `highlight_widen` pixels;
 // every other pass uploads zero.
 fn resolve_hw(taper_ratio: f32, world_hw: f32, px_hw: f32) -> f32 {
-    return resolve_hw_base(taper_ratio, world_hw, px_hw) + u.highlight_widen * 0.5;
+    return resolve_hw_base(taper_ratio, world_hw, px_hw) + highlight_widen_px() * 0.5;
 }
 
 fn resolve_hw_base(taper_ratio: f32, world_hw: f32, px_hw: f32) -> f32 {
     if taper_ratio > 0.0 {
-        return max((taper_ratio * world_hw) / u.world_per_pixel, 0.5);
+        return max((taper_ratio * world_hw) / u.world_per_pixel, 0.5 * device_px());
     }
-    if world_hw > 0.0 { return max(world_hw / u.world_per_pixel, 0.5); }
-    if world_hw < 0.0 { return max(-world_hw, 0.5); }
-    var display_hw = max(px_hw * u.lineweight_scale, 0.5);
+    if world_hw > 0.0 { return max(world_hw / u.world_per_pixel, 0.5 * device_px()); }
+    if world_hw < 0.0 { return max(-world_hw, 0.5 * device_px()); }
+    var display_hw = max(px_hw * u.lineweight_scale, 0.5 * device_px());
     if u.lineweight_scale < 0.0 {
         let scale = -u.lineweight_scale;
         let base_hw = select(
@@ -118,9 +189,9 @@ fn resolve_hw_base(taper_ratio: f32, world_hw: f32, px_hw: f32) -> f32 {
             0.5,
             px_hw <= 0.5,
         );
-        display_hw = max(base_hw * scale, 0.5);
+        display_hw = max(base_hw * scale, 0.5 * device_px());
     }
-    return select(0.5, display_hw, u.lwdisplay_enable > 0.5);
+    return select(0.5 * device_px(), display_hw, u.lwdisplay_enable > 0.5);
 }
 
 fn marker_relative(position_high: vec3<f32>, position_low: vec3<f32>, c: WireConst) -> vec3<f32> {
@@ -189,7 +260,28 @@ fn view_span(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
     return vec2<f32>(lo, hi);
 }
 
+// Pixels the selection pass draws a solid's highlighted edges in front of
+// where they lie (`wire_selection_pipeline`, `block_wire_selection_pipeline`);
+// 0 in every other pass. The highlight then wins over the same edge as the
+// visual style draws it, and over its own faces where the outline is thinned
+// and its chords cut inside a curve by up to half a pixel.
+override selection_pull: f32 = 0.0;
+
+// `clip` moved `selection_pull` pixels toward the eye. Orthographic views
+// only: a perspective view outlines solids in full and keeps its depth.
+fn pulled_to_front(clip: vec4<f32>) -> vec4<f32> {
+    let perspective = vec3<f32>(u.view_rot[0].w, u.view_rot[1].w, u.view_rot[2].w);
+    if selection_pull <= 0.0 || any(perspective != vec3<f32>(0.0)) {
+        return clip;
+    }
+    // Clip depth per unit along the view, over the size of a pixel.
+    let depth = length(vec3<f32>(u.view_rot[0].z, u.view_rot[1].z, u.view_rot[2].z));
+    let pull = selection_pull * u.world_per_pixel * depth;
+    return vec4<f32>(clip.xy, clip.z - pull * clip.w, clip.w);
+}
+
 @vertex fn vs_main(@builtin(vertex_index) vid: u32, in: InstanceIn) -> VertexOut {
+    var raw_depth = vec2<f32>(0.0, 1.0);
     let c = wire_consts[in.wire_id];
 
     let which_end_arr = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0);
@@ -251,12 +343,13 @@ fn view_span(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
         let pos_rel = mix(rel_a, rel_b, which_end);
         let world_pos = pos_rel + perp_world * (eff_hw * side) + world_dir * along;
         var clip_pos = u.view_rot * vec4<f32>(world_pos, 1.0);
+        raw_depth = clip_pos.zw;
         clip_pos = apply_draw_order(clip_pos, c.draw_depth);
 
         final_clip = clip_pos;
         out_dist = mix(in.distance_a, in.distance_b, which_end) + along * (in.distance_b - in.distance_a) / max(world_len, 1e-6);
         out_cap = vec2<f32>(which_end * world_len, eff_hw * side);
-        out_cap_ends = vec3<f32>(world_len, world_hw_a + 0.5 * u.world_per_pixel, world_hw_b + 0.5 * u.world_per_pixel);
+        out_cap_ends = vec3<f32>(world_len, world_hw_a + 0.5 * device_px() * u.world_per_pixel, world_hw_b + 0.5 * device_px() * u.world_per_pixel);
         out_dot = vec2<f32>(max(cur_world_hw, 0.75 * u.world_per_pixel), eff_hw * side);
     } else {
         // Thin wires expand in screen pixels facing the camera with rounded end caps / joints.
@@ -297,6 +390,7 @@ fn view_span(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
         let offset_px = perp * qhw * side + dir * qhw * ext;
         let ndc_offset = offset_px / (u.viewport_size * 0.5);
         var clip_pos_out = clip_pos + vec4<f32>(ndc_offset * clip_pos.w, 0.0, 0.0);
+        raw_depth = clip_pos_out.zw;
         clip_pos_out = apply_draw_order(clip_pos_out, c.draw_depth);
 
         final_clip = clip_pos_out;
@@ -320,8 +414,9 @@ fn view_span(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
     }
 
     var out: VertexOut;
-    out.clip_pos       = final_clip;
-    out.color          = c.color;
+    out.clip_pos       = pulled_to_front(final_clip);
+    out.raw_depth = pulled_to_front(vec4<f32>(0.0, 0.0, raw_depth)).zw;
+    out.color          = resolve_bg(c.color, c.bg_rule);
     out.distance       = out_dist;
     out.cap            = out_cap;
     out.cap_ends       = out_cap_ends;
@@ -346,7 +441,35 @@ fn view_span(a: vec4<f32>, b: vec4<f32>) -> vec2<f32> {
     return out;
 }
 
+
+// The selection pass draws the halo mask: `highlight_widen` comes negative
+// there, -(widen + 1), and the mask draws dashed lines solid so the halo
+// runs on under their gaps. Every other pass uploads zero.
+fn halo_mask() -> bool {
+    return u.highlight_widen < 0.0;
+}
+
+fn highlight_widen_px() -> f32 {
+    return select(u.highlight_widen, -u.highlight_widen - 1.0, halo_mask());
+}
+
+// The halo mask's colour factor for the last fragment `in_dash` saw: a gap
+// of a dashed line comes at half its highlight colour, so the halo pass tells
+// it from a dash and paints over it (the base frame shows the background
+// there) in the same colour.
+var<private> halo_gap: f32 = 1.0;
+const HALO_GAP_ALPHA: f32 = 0.5;
+
 fn in_dash(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>, align_end: f32, align_total: f32, dot: vec2<f32>) -> bool {
+    let inside = in_dash_pattern(dist, pat_len, p0, p1, align_end, align_total, dot);
+    if halo_mask() {
+        halo_gap = select(HALO_GAP_ALPHA, 1.0, inside);
+        return true;
+    }
+    return inside;
+}
+
+fn in_dash_pattern(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>, align_end: f32, align_total: f32, dot: vec2<f32>) -> bool {
     let elems = array<f32, 8>(p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w);
     var count = 0u;
     for (var i = 0u; i < 8u; i++) {
@@ -399,8 +522,11 @@ fn in_dash(dist: f32, pat_len: f32, p0: vec4<f32>, p1: vec4<f32>, align_end: f32
 // (round joints / end caps outside the segment span) against the stroke
 // radius, in device pixels via the screen gradient of `cap.y`. 0 = outside
 // (discard), 1 = inside, a one-pixel ramp across the edge.
-fn edge_coverage(cap: vec2<f32>, cap_ends: vec3<f32>, px: f32) -> f32 {
-    var d = abs(cap.y);
+fn edge_coverage(cap: vec2<f32>, cap_ends: vec3<f32>, px: vec2<f32>) -> f32 {
+    // LINESMOOTHING off measures the stroke along the screen axis across
+    // it, as a stepped line is drawn: one pixel per column (or row) of a
+    // slanted line instead of one or two by the slanted distance (#4325).
+    var d = abs(cap.y) / select(1.0, px.y, u.view_tone.w > 0.5);
     var r = mix(cap_ends.y, cap_ends.z, clamp(cap.x / max(cap_ends.x, 1e-6), 0.0, 1.0));
     if cap.x < 0.0 {
         d = length(cap);
@@ -409,16 +535,23 @@ fn edge_coverage(cap: vec2<f32>, cap_ends: vec3<f32>, px: f32) -> f32 {
         d = length(vec2<f32>(cap.x - cap_ends.x, cap.y));
         r = cap_ends.z;
     }
-    return clamp(0.5 + (r - d) / px, 0.0, 1.0);
+    return line_coverage(clamp(0.5 + (r - d) / px.x, 0.0, 1.0));
 }
 
 // Size of one device pixel in `cap` units. Called first in the fragment
 // entry points (derivatives need uniform control flow, before any discard).
-fn cap_pixel(cap: vec2<f32>) -> f32 {
-    return max(length(vec2<f32>(dpdx(cap.y), dpdy(cap.y))), 1e-6);
+// With it, the share of that size the steeper screen axis carries (1 for
+// an axis-aligned stroke, 0.707 at 45 degrees).
+fn cap_pixel(cap: vec2<f32>) -> vec2<f32> {
+    let g = vec2<f32>(dpdx(cap.y), dpdy(cap.y));
+    let len = max(length(g), 1e-6);
+    return vec2<f32>(len, max(max(abs(g.x), abs(g.y)) / len, 0.5));
 }
 
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    if behind_meshes(in.clip_pos, in.raw_depth) {
+        discard;
+    }
     // Negative pattern length is the persistent-arena tombstone sentinel.
     // Discard before cap/alpha work so deleted slabs cannot write color/depth.
     let px = cap_pixel(in.cap);
@@ -437,13 +570,16 @@ fn cap_pixel(cap: vec2<f32>) -> f32 {
         }
     }
     let alpha = select(1.0, in.color.a, u.transparency_enable > 0.5) * cov;
-    return vec4<f32>(in.color.rgb, alpha);
+    return vec4<f32>(in.color.rgb * halo_gap, alpha);
 }
 
 // Black variant: used for 3D mesh outline edges in filled render modes so the
 // mesh reads as a shaded surface framed by black edges. Keeps the dash/LOD
 // logic identical to `fs_main`; only the RGB is forced to the edge colour.
 @fragment fn fs_black(in: VertexOut) -> @location(0) vec4<f32> {
+    if behind_meshes(in.clip_pos, in.raw_depth) {
+        discard;
+    }
     let px = cap_pixel(in.cap);
     if in.pattern_length < 0.0 {
         discard;

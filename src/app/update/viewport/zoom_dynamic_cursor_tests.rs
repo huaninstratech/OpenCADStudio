@@ -3,6 +3,8 @@ use super::*;
 use super::*;
 use crate::app::OpenCADStudio;
 use crate::ui::overlay::NavCursor;
+use crate::ui::messages::ViewportMsg;
+use crate::ui::command_line::CommandLineMsg;
 
 fn zoom_armed_app() -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
@@ -13,7 +15,7 @@ fn zoom_armed_app() -> OpenCADStudio {
 }
 
 fn drag_to(app: &mut OpenCADStudio, y: f32) {
-    let _ = app.update(Message::ViewportMove(Point::new(400.0, y)));
+    let _ = app.update(Message::Viewport(ViewportMsg::Move(Point::new(400.0, y))));
 }
 
 fn zoom_dir_out(app: &OpenCADStudio) -> bool {
@@ -27,7 +29,7 @@ fn the_magnifier_follows_the_drag_direction() {
     let mut app = zoom_armed_app();
     assert!(app.tabs[0].zoom_dynamic_mode);
     drag_to(&mut app, 300.0);
-    let _ = app.update(Message::ViewportLeftPress);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPress));
     // A fresh drag starts neutral — "+" until told otherwise.
     assert!(!zoom_dir_out(&app));
 
@@ -41,7 +43,7 @@ fn the_magnifier_follows_the_drag_direction() {
     assert!(!zoom_dir_out(&app), "dragging up again zooms in");
 
     // Releasing disarms the direction, so the next hover shows "+".
-    let _ = app.update(Message::ViewportLeftRelease);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
     assert!(!zoom_dir_out(&app));
 }
 
@@ -50,7 +52,7 @@ fn the_magnifier_follows_the_drag_direction() {
 fn jitter_below_the_dead_zone_does_not_flip_the_glyph() {
     let mut app = zoom_armed_app();
     drag_to(&mut app, 300.0);
-    let _ = app.update(Message::ViewportLeftPress);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPress));
     drag_to(&mut app, 400.0);
     assert!(zoom_dir_out(&app));
 
@@ -76,7 +78,7 @@ fn each_navigation_tool_reports_its_own_mode() {
             want,
             "{command} must have its own cursor"
         );
-        let _ = app.update(Message::CommandEscape);
+        let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
         assert_eq!(
             crate::app::view::nav_cursor(&app.tabs[0]),
             NavCursor::None,

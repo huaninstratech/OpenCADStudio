@@ -164,6 +164,66 @@ def coverage_by_layer(cur, prev, history):
     return out + [""]
 
 
+def crate_readiness(cur, commit):
+    """What blocks each crate planned in docs/architecture/TARGET.md
+    (scripts/arch_check.py readiness). Nothing when the release has no data."""
+    r = cur["details"].get("crate_readiness")
+    if not r:
+        return []
+
+    def status(found, mods):
+        files = len({f for fs in found.values() for f in fs})
+        return "no modules yet" if not mods else "ready" if not files else f"{files:,} file{'' if files == 1 else 's'}"
+
+    out = ["## Crate readiness", "",
+           f"The crates planned in [TARGET.md]({BLOB}/main/docs/architecture/TARGET.md), lowest first. A crate can "
+           "move out of the root package when its modules use nothing that is neither in the crate nor in a crate "
+           "below it. Test code is counted apart: the tests move with their crate. Unlike the upward dependencies, "
+           "this also counts `ui` using `app::Message`, items in the crate root and the exported macros.", "",
+           "| Crate | Modules | Production code | Test code |", "| --- | --- | --- | --- |"]
+    for c in r["crates"]:
+        mods = ", ".join(f"`{m}`" for m in c["modules"]) or "—"
+        out.append(f"| `{c['crate']}` | {mods} | {status(c['uses'], c['modules'])} | {status(c['test_uses'], c['modules'])} |")
+    out.append("")
+    for c in r["crates"]:
+        rows = [(pair, fs, kind) for kind in ("uses", "test_uses")
+                for pair, fs in sorted(c[kind].items(), key=lambda kv: (-len(kv[1]), kv[0]))]
+        if not rows:
+            continue
+        out += [f"**What blocks `{c['crate']}`**", ""]
+        for pair, fs, kind in rows:
+            (f, line), = list(fs.items())[:1]
+            where = "in test code, " if kind == "test_uses" else ""
+            out.append(f"- `{pair}`: {where}{len(fs):,} file{'' if len(fs) == 1 else 's'}, "
+                       f"for example {link(f, commit, line)}")
+        out.append("")
+    if r.get("unplaced"):
+        out += ["Not in a planned crate yet: " + ", ".join(f"`{m}`" for m in r["unplaced"])
+                + " (`CRATES` in `scripts/arch_check.py`).", ""]
+    return out
+
+
+def process_state(cur, commit):
+    """The process-wide state of each top-level module (TARGET.md, step 3),
+    most first. Nothing when the release has no data or no state."""
+    d = cur["details"]
+    state = d.get("process_state")
+    if not state:
+        return []
+    first = {}
+    for x in d.get("process_statics", []) + d.get("thread_local_blocks", []):
+        first.setdefault(x["module"], x)
+    out = ["## Process-wide state", "",
+           "State held for the whole process, by module: statics whose value can change after start (atomics, "
+           "mutexes, `OnceLock`, cells) and `thread_local!` blocks. Step 3 of "
+           f"[TARGET.md]({BLOB}/main/docs/architecture/TARGET.md) moves it into the session or the app state.", "",
+           "| Module | Mutable statics | `thread_local!` blocks | For example |", "| --- | ---: | ---: | --- |"]
+    for mod, n in state.items():
+        x = first.get(mod)
+        out.append(f"| `{mod}` | {n['statics']:,} | {n['thread_local_blocks']:,} | {link(x['file'], commit, x['line']) if x else '—'} |")
+    return out + [""]
+
+
 def cleanup_tasks(cur, commit):
     d = cur["details"]
     out = []
@@ -180,10 +240,10 @@ def cleanup_tasks(cur, commit):
         out += ["### Remove a whole upward dependency", "",
                 "Each of these is the only use of a higher module by a lower one. Moving the item to a lower "
                 "module (or passing it in) removes the dependency. Pure moves are easiest to review.", ""] + small + [""]
-    io_panics = [x for x in d.get("panic_sites", []) if x["file"].startswith("src/io/")]
+    io_panics = d.get("panic_sites_file_load", [])
     if io_panics:
         out += ["### Replace a panic in file import or export", "",
-                f"{len(io_panics)} {'place' if len(io_panics) == 1 else 'places'} in `src/io` "
+                f"{len(io_panics)} {'place' if len(io_panics) == 1 else 'places'} in the `io` module "
                 f"{'stops' if len(io_panics) == 1 else 'stop'} the app if "
                 "their assumption fails. Where the value comes "
                 "from a file, return an error instead and add a test with a file that triggers it. "
@@ -191,6 +251,26 @@ def cleanup_tasks(cur, commit):
         out += [f"- {link(x['file'], commit, x['line'])}" for x in io_panics[:10]]
         if len(io_panics) > 10:
             out.append(f"- …and {len(io_panics) - 10} more (`python3 scripts/health.py measure` lists them all)")
+        out.append("")
+    reads = d.get("direct_file_reads", [])
+    if reads:
+        by_file = {}
+        for x in reads:
+            by_file.setdefault(x["file"], []).append(x["line"])
+        out += ["### Move a file read to a worker", "",
+                f"{len(reads):,} direct file {'read' if len(reads) == 1 else 'reads'} in production code. A read on "
+                "the UI thread stops the window while it reads, and a panic in it closes the app. Find where the "
+                "read runs: if it reads a user's file on the UI thread, move it to `background_task` "
+                "(`src/app/update/file/mod.rs`) and add a test. A read that already runs on a worker, or reads a "
+                "small file once at start, can stay. *Size: one read and its result message.*", ""]
+        # By file, most reads first: a contributor moves one file's reads in one pull request.
+        ranked = sorted(by_file.items(), key=lambda kv: -len(kv[1]))
+        for f, lines in ranked[:10]:
+            out.append(f"- {link(f, commit, lines[0])}: {len(lines)} {'read' if len(lines) == 1 else 'reads'}")
+        if len(ranked) > 10:
+            rest = len(ranked) - 10
+            out.append(f"- …and {rest} more {'file' if rest == 1 else 'files'} "
+                       "(`python3 scripts/health.py measure` lists them all)")
         out.append("")
     unsafe = d.get("unsafe_undocumented", [])
     if unsafe:
@@ -213,9 +293,20 @@ def cleanup_tasks(cur, commit):
     out += test_tasks(cur, commit)
     long_fns = d.get("long_functions", [])
     if long_fns:
-        out += ["### Discuss splitting a long function", "",
-                "Larger work: propose a split in a discussion first.", ""]
-        out += [f"- `{x['name']}` in {link(x['file'], commit, x['line'])}: {x['lines']:,} lines" for x in long_fns[:5]]
+        out += ["### Discuss splitting a long function", ""]
+        if any(x.get("landings_28d") is not None for x in long_fns):
+            # Ranked by traffic, not size: a split saves the most conflicts and
+            # review time where changes land most often (discussion #2874).
+            # The list comes longest first and the sort is stable, so equal
+            # counts stay in size order.
+            long_fns = sorted(long_fns, key=lambda x: -(x.get("landings_28d") or 0))
+            out += ["The long functions that changed most often in the last 28 days: a split here saves the most "
+                    "merge conflicts and review time. Larger work: propose a split in a discussion first.", ""]
+            out += [f"- `{x['name']}` in {link(x['file'], commit, x['line'])}: {x['lines']:,} lines, "
+                    f"{x.get('landings_28d') or 0:,} changes in 28 days" for x in long_fns[:5]]
+        else:
+            out += ["Larger work: propose a split in a discussion first.", ""]
+            out += [f"- `{x['name']}` in {link(x['file'], commit, x['line'])}: {x['lines']:,} lines" for x in long_fns[:5]]
         out.append("")
     return out
 
@@ -289,6 +380,8 @@ def render(cur, goals, history, credits, release):
                          f"| {fmt(g['target']) if g['target'] is not None else ('lower' if g['direction'] == 'down' else 'higher')} |")
         lines.append("")
     lines += coverage_by_layer(cur, prev, history)
+    lines += crate_readiness(cur, commit)
+    lines += process_state(cur, commit)
     lines += ["## Thanks", "", "Contributors whose merged work improved a measure in this release, in alphabetical order:", ""] + thanks(credits)
     lines += ["## Pick up a cleanup", ""] + cleanup_tasks(cur, commit)
     recent = history[-6:][::-1]

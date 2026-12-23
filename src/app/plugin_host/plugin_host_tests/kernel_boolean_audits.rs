@@ -244,6 +244,8 @@ fn audit_python_solid3d_lifecycle_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {
@@ -563,18 +565,18 @@ fn audit_python_solid3d_lifecycle_over_real_ipc() {
     // Steps after creation: 3 moves, 2 re-edits of reopened copies, 1 delete.
     app.undo_steps(1);
     assert!(
-        app.tabs[0].scene.document.get_entity(box_handle).is_some(),
+        app.tabs[0].scene.session.document.get_entity(box_handle).is_some(),
         "undo restores the deleted solid"
     );
     app.undo_steps(5);
     assert_eq!(
-        app.tabs[0].scene.document.get_entity(box_handle),
+        app.tabs[0].scene.session.document.get_entity(box_handle),
         Some(&before),
         "undoing every move restores the original solid exactly"
     );
     app.redo_steps(6);
     assert!(
-        app.tabs[0].scene.document.get_entity(box_handle).is_none(),
+        app.tabs[0].scene.session.document.get_entity(box_handle).is_none(),
         "redo replays the moves and the delete"
     );
 }
@@ -599,6 +601,8 @@ fn audit_python_body_transform_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {
@@ -685,6 +689,8 @@ fn audit_python_region_lifecycle_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {
@@ -935,13 +941,13 @@ fn audit_python_region_lifecycle_over_real_ipc() {
     app.finish_pending_history(0);
     app.undo_steps(1);
     assert!(
-        app.tabs[0].scene.document.get_entity(list[2]).is_some(),
+        app.tabs[0].scene.session.document.get_entity(list[2]).is_some(),
         "undo restores the deleted region"
     );
     // Two re-edits of reopened copies, then the move of the first region.
     app.undo_steps(3);
     assert_eq!(
-        app.tabs[0].scene.document.get_entity(list[0]),
+        app.tabs[0].scene.session.document.get_entity(list[0]),
         Some(&before),
         "undoing the move restores the region exactly"
     );
@@ -963,6 +969,8 @@ fn audit_python_surface_lifecycle_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {
@@ -1328,13 +1336,13 @@ fn audit_python_surface_lifecycle_over_real_ipc() {
     app.finish_pending_history(0);
     app.undo_steps(1);
     assert!(
-        app.tabs[0].scene.document.get_entity(surfaces[1]).is_some(),
+        app.tabs[0].scene.session.document.get_entity(surfaces[1]).is_some(),
         "undo restores the deleted surface"
     );
     // Two re-edits of reopened copies, two moves, and the isoline edit come before.
     app.undo_steps(2 + 2 + 1);
     assert_eq!(
-        app.tabs[0].scene.document.get_entity(plane),
+        app.tabs[0].scene.session.document.get_entity(plane),
         Some(&plane_before),
         "undoing the edits restores the surface exactly"
     );
@@ -1355,6 +1363,8 @@ fn audit_python_boolean_lifecycle_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {
@@ -1641,23 +1651,23 @@ fn audit_python_boolean_lifecycle_over_real_ipc() {
     app.finish_pending_history(0);
     app.undo_steps(1);
     assert!(
-        app.tabs[0].scene.document.get_entity(drilled).is_some(),
+        app.tabs[0].scene.session.document.get_entity(drilled).is_some(),
         "undo restores the deleted result"
     );
     // Two re-edits, the far box, the drilling subtract and the hole box, then the consuming subtract.
     app.undo_steps(2 + 1 + 1 + 1 + 1);
     assert_eq!(
-        app.tabs[0].scene.document.get_entity(a),
+        app.tabs[0].scene.session.document.get_entity(a),
         Some(&before_consume.0),
         "undo restores operand A exactly"
     );
     assert_eq!(
-        app.tabs[0].scene.document.get_entity(b),
+        app.tabs[0].scene.session.document.get_entity(b),
         Some(&before_consume.1),
         "undo restores operand B exactly"
     );
     assert!(
-        app.tabs[0].scene.document.get_entity(cut).is_none(),
+        app.tabs[0].scene.session.document.get_entity(cut).is_none(),
         "undo removes the boolean result"
     );
 }
@@ -1679,6 +1689,8 @@ fn audit_python_boolean_kernel_refusal_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {
@@ -1810,6 +1822,8 @@ fn audit_python_section_symbol_references_over_real_ipc() {
         &mut host,
         crate::plugin::v4_support::notification_handler(),
         None,
+        &crate::plugin::external::plugin_kind_check,
+        &crate::plugin::external::plugin_field_catalog,
     )
     .unwrap();
     let dispatch = |host: &mut HostSession<'_>, command: &str| {

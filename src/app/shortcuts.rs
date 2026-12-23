@@ -3,8 +3,23 @@
 use super::{Message, OpenCADStudio};
 use iced::Task;
 use rustc_hash::FxHashMap;
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use crate::ui::window::shortcuts::ShortcutMsg;
+use crate::ui::command_line::CommandHistoryMsg;
+use crate::ui::messages::MTextMsg;
+use crate::ui::messages::SpaceMouseMsg;
+use crate::ui::messages::LayoutMsg;
+use crate::ui::messages::ViewCubeMsg;
+use crate::ui::messages::TabMsg;
+use crate::ui::messages::StatusBarMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::ClipboardMsg;
+use crate::ui::messages::HistoryMsg;
+use crate::ui::messages::SpaceMsg;
+use crate::ui::messages::SelectionEditMsg;
 
 /// True when the live `SPACE` binding resolves to something other than
 /// `COMMANDSPACE`. The view's key-dispatch closure must stay a non-capturing fn
@@ -27,89 +42,10 @@ pub(crate) fn space_rebound_off_commandspace(bindings: &FxHashMap<String, String
     matches!(bindings.get("SPACE"), Some(cmd) if cmd != "COMMANDSPACE")
 }
 
-#[cfg(target_os = "macos")]
-const ACCEL: &str = "CMD";
-#[cfg(not(target_os = "macos"))]
-const ACCEL: &str = "CTRL";
+pub(super) use ocs_prefs::shortcuts::ACCEL;
 
-/// Every active binding shipped with a fresh configuration. Values are command
-/// names where possible; the small set of input actions is resolved below.
-pub(super) fn default_bindings() -> BTreeMap<String, String> {
-    [
-        ("F1".to_string(), "HELP"),
-        ("F2".to_string(), "COMMANDHISTORY"),
-        ("F3".to_string(), "TOGGLEOSNAP"),
-        ("F4".to_string(), "TOGGLE3DOSNAP"),
-        ("F5".to_string(), "ISOPLANE"),
-        ("F6".to_string(), "TOGGLEDUCS"),
-        ("F7".to_string(), "GRID"),
-        ("F8".to_string(), "ORTHO"),
-        ("F9".to_string(), "SNAP"),
-        ("F10".to_string(), "POLAR"),
-        ("F11".to_string(), "OTRACK"),
-        ("F12".to_string(), "DYNINPUT"),
-        // F12 itself is Dynamic Input (as in the commercial solutions this
-        // application mirrors), so the quad's master toggle rides the
-        // nearest free seat beside it: Shift+F12.
-        ("SHIFT+F12".to_string(), "QUADTOGGLE"),
-        // The next and the previous open drawing.
-        ("CTRL+TAB".to_string(), "NEXTDRAWING"),
-        ("CTRL+SHIFT+TAB".to_string(), "PREVDRAWING"),
-        // The next and the previous layout tab of the drawing.
-        (format!("{ACCEL}+PAGEDOWN"), "NEXTLAYOUT"),
-        (format!("{ACCEL}+PAGEUP"), "PREVLAYOUT"),
-        (format!("{ACCEL}+0"), "CLEANSCREEN"),
-        (format!("{ACCEL}+9"), "COMMANDLINETOGGLE"),
-        (format!("{ACCEL}+1"), "PROPERTIES"),
-        (format!("{ACCEL}+K"), "HYPERLINK"),
-        (format!("{ACCEL}+N"), "NEW"),
-        (format!("{ACCEL}+O"), "OPEN"),
-        (format!("{ACCEL}+P"), "PLOT"),
-        (format!("{ACCEL}+W"), "TOGGLESELECTIONCYCLING"),
-        (format!("{ACCEL}+R"), "NEXTVIEWPORT"),
-        (format!("{ACCEL}+Q"), "QUIT"),
-        (format!("{ACCEL}+S"), "SAVE"),
-        (format!("{ACCEL}+SHIFT+S"), "SAVEAS"),
-        (format!("{ACCEL}+Z"), "UNDO"),
-        (format!("{ACCEL}+SHIFT+Z"), "REDO"),
-        (format!("{ACCEL}+Y"), "REDO"),
-        (format!("{ACCEL}+F"), "FIND"),
-        (format!("{ACCEL}+A"), "SELECTALL"),
-        (format!("{ACCEL}+C"), "COPYCLIP"),
-        (format!("{ACCEL}+SHIFT+C"), "COPYBASE"),
-        (format!("{ACCEL}+X"), "CUTCLIP"),
-        (format!("{ACCEL}+V"), "PASTECLIP"),
-        (format!("{ACCEL}+SHIFT+V"), "PASTEBLOCK"),
-        // Group selection on and off (PICKSTYLE bit 1), as in AutoCAD.
-        (format!("{ACCEL}+SHIFT+A"), "TOGGLEGROUPS"),
-        (format!("{ACCEL}+H"), "TOGGLEGROUPS"),
-        ("ENTER".to_string(), "FINALIZE"),
-        ("SPACE".to_string(), "COMMANDSPACE"),
-        ("ESCAPE".to_string(), "CANCEL"),
-        ("DELETE".to_string(), "DELETESELECTED"),
-        ("BACKSPACE".to_string(), "BACKSPACE"),
-        ("TAB".to_string(), "DYNTAB"),
-        ("SHIFT+TAB".to_string(), "DYNTABPREV"),
-        ("UP".to_string(), "HISTORYPREV"),
-        ("DOWN".to_string(), "HISTORYNEXT"),
-        ("LEFT".to_string(), "CARETLEFT"),
-        ("RIGHT".to_string(), "CARETRIGHT"),
-    ]
-    .into_iter()
-    .chain(
-        PLATFORM_BINDINGS
-            .iter()
-            .map(|(key, action)| (key.to_string(), *action)),
-    )
-    .map(|(key, action)| (key, action.to_string()))
-    .collect()
-}
+pub(super) use ocs_prefs::shortcuts::default_bindings;
 
-/// Bindings a platform expects of every application.
-#[cfg(target_os = "macos")]
-pub(super) const PLATFORM_BINDINGS: &[(&str, &str)] = &[("CMD+,", "OPTIONS")];
-#[cfg(not(target_os = "macos"))]
-pub(super) const PLATFORM_BINDINGS: &[(&str, &str)] = &[];
 
 /// Split one leading CSV field off `text`: either a quoted field (with `""`
 /// as an escaped quote) or a bare one running to the next comma. Returns the
@@ -267,54 +203,7 @@ pub(super) fn merge_shortcut_rows(
     }
 }
 
-/// Canonical form used by the editor, command interface, config and key event
-/// resolver. Modifier order is stable so equivalent user input shares one row.
-pub(super) fn normalize_key(value: &str) -> String {
-    let mut ctrl = false;
-    let mut cmd = false;
-    let mut alt = false;
-    let mut shift = false;
-    let mut key = String::new();
-
-    for part in value
-        .split('+')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
-        match part.to_uppercase().as_str() {
-            "CTRL" | "CONTROL" => ctrl = true,
-            "CMD" | "COMMAND" | "META" | "SUPER" => cmd = true,
-            "ALT" | "OPTION" => alt = true,
-            "SHIFT" => shift = true,
-            "ESC" => key = "ESCAPE".to_string(),
-            "RETURN" => key = "ENTER".to_string(),
-            "ARROWUP" => key = "UP".to_string(),
-            "ARROWDOWN" => key = "DOWN".to_string(),
-            "ARROWLEFT" => key = "LEFT".to_string(),
-            "ARROWRIGHT" => key = "RIGHT".to_string(),
-            other => key = other.to_string(),
-        }
-    }
-
-    let mut parts = Vec::with_capacity(5);
-    if ctrl {
-        parts.push("CTRL");
-    }
-    if cmd {
-        parts.push("CMD");
-    }
-    if alt {
-        parts.push("ALT");
-    }
-    if shift {
-        parts.push("SHIFT");
-    }
-    if !key.is_empty() {
-        parts.push(&key);
-    }
-    parts.join("+")
-}
-
+pub(super) use crate::ui::window::shortcuts::normalize_key;
 /// Keys that used to bypass focused widgets. Clipboard and selection commands
 /// intentionally stay out so text fields retain their native shortcuts.
 pub(super) fn is_global_key(key: &str) -> bool {
@@ -326,7 +215,7 @@ pub(super) fn is_global_key(key: &str) -> bool {
             && !matches!(key.rsplit('+').next(), Some("A" | "C" | "V" | "X")))
 }
 
-fn is_named_key(key: &str) -> bool {
+pub(super) fn is_named_key(key: &str) -> bool {
     matches!(
         key,
         "ENTER"
@@ -373,12 +262,15 @@ pub(super) const INPUT_ACTIONS: &[&str] = &[
     "OTRACK",
     "DYNINPUT",
     "TOGGLESELECTIONCYCLING",
+    "SELECTIONCYCLE",
+    "QPTOGGLE",
     "TOGGLEGROUPS",
     "NEXTVIEWPORT",
     "SELECTALL",
     "PASTECLIP",
     // The quad cursor menu's master toggle (docs/quad-menu.md §3.6).
     "QUADTOGGLE",
+    "SNAPMENU",
     "NEXTDRAWING",
     "PREVDRAWING",
     "NEXTLAYOUT",
@@ -386,24 +278,100 @@ pub(super) const INPUT_ACTIONS: &[&str] = &[
 ];
 
 impl OpenCADStudio {
+    /// Objects overlap under the cursor, or a vertex is in its reach: Tab,
+    /// Shift+Tab and Shift+Space have something to cycle.
+    fn can_cycle_selection(&self) -> bool {
+        let tab = &self.tabs[self.active_tab];
+        // The steps outlive the hover that found them: a command, a grip or a
+        // cursor elsewhere has nothing to do with those objects.
+        let selecting = tab.active_grip.is_none()
+            && tab.active_cmd.as_ref().is_none_or(|cmd| {
+                cmd.selection_gathering()
+                    .is_some_and(|cap| cap.is_selection_gathering())
+            });
+        let cursor = tab.scene.selection.borrow().input.last_move_pos;
+        let reach = crate::ui::overlay::pick_box_aperture_px(self.prefs.pick_box);
+        let steps = self.selection_cycle_steps(self.active_tab);
+        // A plain click takes an object that is alone, but not a vertex.
+        let something = steps.len() >= 2 || steps.iter().any(|(_, vertex)| vertex.is_some());
+        selecting
+            && something
+            && self.status_ui.cycle_point.is_some_and(|(id, point)| {
+                id == tab.id && cursor.is_some_and(|cursor| cursor.distance(point) <= reach)
+            })
+    }
+
+    /// Tab and Shift+Tab step through the objects and vertices only where they
+    /// have no other job: nothing is typed, and no dynamic input field and no
+    /// object snap shows.
+    pub(in crate::app) fn tab_cycles_selection(&self) -> bool {
+        self.command_line.input.is_empty()
+            && self.tabs[self.active_tab].dyn_fields.is_empty()
+            && self.snap_to_cycle().is_none()
+            && self.can_cycle_selection()
+    }
+
+    /// Light the next of the objects overlapping under the cursor and of the
+    /// vertices after them, or the one before; a click there then picks it
+    /// instead of the object on top.
+    pub(in crate::app) fn cycle_selection_highlight(&mut self, forward: bool) {
+        let i = self.active_tab;
+        let Some((id, point)) = self.status_ui.cycle_point.filter(|(id, _)| *id == self.tabs[i].id)
+        else {
+            return;
+        };
+        let steps = self.selection_cycle_steps(i);
+        if steps.is_empty() {
+            return;
+        }
+        let key = |vertex: Option<crate::app::CycleVertex>| vertex.map(|vertex| vertex.grip_id);
+        let lit = self.selection_ui.lit_cycle.and_then(|lit| {
+            steps.iter().position(|(handle, vertex)| {
+                *handle == lit.handle && key(*vertex) == key(lit.vertex)
+            })
+        });
+        // The top object is what a plain click takes, so the first press
+        // moves on to the second step, or back to the last. With no object
+        // under the cursor the first vertex is still to be lit.
+        let last = steps.len() - 1;
+        let next = match (lit, forward) {
+            (Some(at), true) => (at + 1) % steps.len(),
+            (Some(at), false) => at.checked_sub(1).unwrap_or(last),
+            (None, true) if self.status_ui.cycle_hits.is_empty() => 0,
+            (None, true) => 1.min(last),
+            (None, false) => last,
+        };
+        let (handle, vertex) = steps[next];
+        let scene = &mut self.tabs[i].scene;
+        self.selection_ui.lit_cycle = Some(crate::app::LitCycle {
+            tab_id: id,
+            point,
+            handle,
+            vertex,
+            camera_generation: scene.epochs.camera_generation,
+            geometry_epoch: scene.epochs.geometry_epoch,
+        });
+        scene.set_hover_highlight(Some(handle));
+    }
+
     /// Commit the working rows to the live bindings, discarding an
     /// unfinished draft and reporting duplicates. Shared by Apply and
     /// Apply-and-Exit.
     pub(super) fn finish_shortcut_editor(&mut self) {
         // An add must end in a complete shortcut or a cancellation;
         // applying with a half-filled draft discards the draft.
-        if self.shortcut_pending_add {
-            self.shortcut_editor_rows.remove(0);
-            self.shortcut_pending_add = false;
+        if self.shortcut_editor.shortcut_pending_add {
+            self.shortcut_editor.shortcut_editor_rows.remove(0);
+            self.shortcut_editor.shortcut_pending_add = false;
             self.command_line
                 .push_error(crate::tf!("Incomplete shortcut row discarded.").as_ref());
         }
-        self.shortcut_capture_row = None;
+        self.shortcut_editor.shortcut_capture_row = None;
         // Rows normalizing to the same key silently overwrite each other in
         // the binding map — surface the conflict instead.
         let mut seen = rustc_hash::FxHashSet::default();
         let mut duplicates = Vec::new();
-        for (key, _) in &self.shortcut_editor_rows {
+        for (key, _) in &self.shortcut_editor.shortcut_editor_rows {
             let key = normalize_key(key);
             if key.is_empty() {
                 continue;
@@ -423,7 +391,7 @@ impl OpenCADStudio {
         }
         self.apply_shortcut_editor_rows();
         self.command_line.push_info(
-            crate::tf!("{} shortcut(s) applied.", self.shortcut_bindings.len()).as_ref(),
+            crate::tf!("{} shortcut(s) applied.", self.shortcut_editor.shortcut_bindings.len()).as_ref(),
         );
     }
 
@@ -431,10 +399,10 @@ impl OpenCADStudio {
     pub(super) fn reset_shortcuts_to_defaults(&mut self) {
         let mut rows: Vec<(String, String)> = default_bindings().into_iter().collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
-        self.shortcut_editor_rows = rows;
-        self.shortcut_pending_add = false;
-        self.shortcut_capture_row = None;
-        self.shortcut_reset_confirm = false;
+        self.shortcut_editor.shortcut_editor_rows = rows;
+        self.shortcut_editor.shortcut_pending_add = false;
+        self.shortcut_editor.shortcut_capture_row = None;
+        self.shortcut_editor.shortcut_reset_confirm = false;
         self.apply_shortcut_editor_rows();
     }
 
@@ -442,7 +410,7 @@ impl OpenCADStudio {
     /// has un-applied changes a close would discard.
     pub(super) fn shortcut_editor_dirty(&self) -> bool {
         let rows: FxHashMap<String, String> = self
-            .shortcut_editor_rows
+            .shortcut_editor.shortcut_editor_rows
             .iter()
             .filter_map(|(key, action)| {
                 let key = normalize_key(key);
@@ -450,20 +418,20 @@ impl OpenCADStudio {
                 (!key.is_empty() && !action.is_empty()).then_some((key, action))
             })
             .collect();
-        rows != self.shortcut_bindings
+        rows != self.shortcut_editor.shortcut_bindings
     }
 
     /// A pending add finishes successfully once its draft row (row 0) has
     /// both a key and a command; it then becomes a regular row of the table.
     /// Called after each edit while a draft is pending.
     pub(super) fn finish_pending_add(&mut self) {
-        if !self.shortcut_pending_add {
+        if !self.shortcut_editor.shortcut_pending_add {
             return;
         }
-        if let Some((key, command)) = self.shortcut_editor_rows.first() {
+        if let Some((key, command)) = self.shortcut_editor.shortcut_editor_rows.first() {
             if !key.trim().is_empty() && !command.trim().is_empty() {
-                self.shortcut_pending_add = false;
-                self.shortcut_capture_row = None;
+                self.shortcut_editor.shortcut_pending_add = false;
+                self.shortcut_editor.shortcut_capture_row = None;
             }
         }
     }
@@ -478,8 +446,8 @@ impl OpenCADStudio {
             }
         };
         let count = imported.len();
-        merge_shortcut_rows(&mut self.shortcut_editor_rows, imported);
-        self.shortcut_capture_row = None;
+        merge_shortcut_rows(&mut self.shortcut_editor.shortcut_editor_rows, imported);
+        self.shortcut_editor.shortcut_capture_row = None;
         self.command_line.push_output(
             crate::tf!(
                 "Shortcuts: imported {count} shortcut(s), skipped {skipped} line(s). Apply to keep them."
@@ -490,7 +458,7 @@ impl OpenCADStudio {
 
     pub(super) fn apply_shortcut_editor_rows(&mut self) {
         let bindings: FxHashMap<String, String> = self
-            .shortcut_editor_rows
+            .shortcut_editor.shortcut_editor_rows
             .iter()
             .filter_map(|(key, action)| {
                 let key = normalize_key(key);
@@ -498,8 +466,8 @@ impl OpenCADStudio {
                 (!key.is_empty() && !action.is_empty()).then_some((key, action))
             })
             .collect();
-        self.shortcut_bindings = bindings;
-        sync_space_dispatch_flag(&self.shortcut_bindings);
+        self.shortcut_editor.shortcut_bindings = bindings;
+        sync_space_dispatch_flag(&self.shortcut_editor.shortcut_bindings);
         self.persist_settings_if_changed();
     }
 
@@ -507,7 +475,7 @@ impl OpenCADStudio {
     /// space the first one, keeping a running command going.
     fn next_viewport(&mut self) -> Task<Message> {
         let scene = &self.tabs[self.active_tab].scene;
-        if scene.current_layout == "Model" {
+        if scene.session.current_layout == "Model" {
             return Task::none();
         }
         let viewports: Vec<document::Handle> = scene
@@ -516,7 +484,7 @@ impl OpenCADStudio {
             .map(|vp| vp.handle)
             .collect();
         let next = match scene
-            .active_viewport
+            .session.active_viewport
             .and_then(|h| viewports.iter().position(|v| *v == h))
         {
             Some(index) => viewports.get((index + 1) % viewports.len()),
@@ -526,7 +494,7 @@ impl OpenCADStudio {
             return Task::none();
         };
         self.viewport_switch_keeps_command = true;
-        Task::done(Message::EnterViewport(next))
+        Task::done(Message::Space(SpaceMsg::EnterViewport(next)))
     }
 
     /// The layout tab after (`forward`) or before the current one, in tab
@@ -542,7 +510,7 @@ impl OpenCADStudio {
         let count = names.len();
         let index = names
             .iter()
-            .position(|name| *name == tab.scene.current_layout)?;
+            .position(|name| *name == tab.scene.session.current_layout)?;
         let step = if forward { 1 } else { count - 1 };
         Some(names[(index + step) % count].clone())
     }
@@ -553,15 +521,18 @@ impl OpenCADStudio {
         let builtin = match key {
             "CTRL+TAB" => Some("NEXTDRAWING".to_string()),
             "CTRL+SHIFT+TAB" => Some("PREVDRAWING".to_string()),
+            // Shift+Space lights the next of the objects overlapping under
+            // the cursor; with nothing to cycle it stays a Space.
+            "SHIFT+SPACE" if self.can_cycle_selection() => Some("SELECTIONCYCLE".to_string()),
             _ => None,
         };
-        let builtin = builtin.filter(|_| !self.shortcut_bindings.contains_key(key));
+        let builtin = builtin.filter(|_| !self.shortcut_editor.shortcut_bindings.contains_key(key));
         // Alt+letter opens that menu of the menu bar, unless it is bound.
         if let Some(letter) = key
             .strip_prefix("ALT+")
             .filter(|rest| rest.chars().count() == 1)
         {
-            if !self.shortcut_bindings.contains_key(key) {
+            if !self.shortcut_editor.shortcut_bindings.contains_key(key) {
                 if let Some(task) = letter
                     .chars()
                     .next()
@@ -573,11 +544,11 @@ impl OpenCADStudio {
         }
         let action = builtin
             .as_ref()
-            .or_else(|| self.shortcut_bindings.get(key))
+            .or_else(|| self.shortcut_editor.shortcut_bindings.get(key))
             .or_else(|| {
                 let base = key.rsplit('+').next()?;
                 is_named_key(base)
-                    .then(|| self.shortcut_bindings.get(base))
+                    .then(|| self.shortcut_editor.shortcut_bindings.get(base))
                     .flatten()
             });
         let Some(action) = action.cloned() else {
@@ -598,41 +569,43 @@ impl OpenCADStudio {
                 self.arm_hover_after_navigation(i);
                 return Task::none();
             }
-            "SPACEMOUSETOP" => Message::ViewCubeHome,
-            "SPACEMOUSE" => Message::SpaceMousePreferences,
-            "SPACEMOUSEPAUSE" => Message::SpaceMousePause,
-            "SPACEMOUSEPAN" => {
-                Message::SpaceMouseMode(crate::input::spacemouse::NavigationMode::PanOnly)
+            "SPACEMOUSETOP" => Message::ViewCube(ViewCubeMsg::Home),
+            "SPACEMOUSE" => Message::SpaceMouse(SpaceMouseMsg::Preferences),
+            "SPACEMOUSEPAUSE" => Message::SpaceMouse(SpaceMouseMsg::Pause),
+            "SPACEMOUSEPAN" | "SPACEMOUSEPANZOOM" => {
+                self.prefs.spacemouse.zoom = action == "SPACEMOUSEPANZOOM";
+                Message::SpaceMouse(SpaceMouseMsg::Mode(
+                    crate::input::spacemouse::NavigationMode::TwoD,
+                ))
             }
-            "SPACEMOUSEPANZOOM" => {
-                Message::SpaceMouseMode(crate::input::spacemouse::NavigationMode::PanZoom)
+            "SPACEMOUSEAUTO" | "SPACEMOUSE3D" => Message::SpaceMouse(SpaceMouseMsg::Mode(
+                crate::input::spacemouse::NavigationMode::ThreeD,
+            )),
+            "FINALIZE" => Message::CommandLine(CommandLineMsg::Finalize),
+            "COMMANDSPACE" => Message::CommandLine(CommandLineMsg::Space),
+            "CANCEL" => Message::CommandLine(CommandLineMsg::Escape),
+            "DELETESELECTED" => Message::SelectionEdit(SelectionEditMsg::DeleteSelected),
+            "BACKSPACE" => Message::CommandLine(CommandLineMsg::Backspace),
+            "DYNTAB" => Message::CommandLine(CommandLineMsg::DynTabNext),
+            "DYNTABPREV" => Message::CommandLine(CommandLineMsg::DynTabPrev),
+            "HISTORYPREV" => Message::CommandHistory(CommandHistoryMsg::Prev),
+            "HISTORYNEXT" => Message::CommandHistory(CommandHistoryMsg::Next),
+            "CARETLEFT" => Message::MText(MTextMsg::CaretMove(-1)),
+            "CARETRIGHT" => Message::MText(MTextMsg::CaretMove(1)),
+            "COMMANDHISTORY" => Message::CommandHistory(CommandHistoryMsg::Toggle),
+            "TOGGLEOSNAP" => Message::StatusBar(StatusBarMsg::ToggleSnapEnabled),
+            "TOGGLE3DOSNAP" => Message::StatusBar(StatusBarMsg::ToggleSnap3dEnabled),
+            "TOGGLEDUCS" => Message::StatusBar(StatusBarMsg::ToggleDynamicUcs),
+            "OTRACK" => Message::StatusBar(StatusBarMsg::ToggleOTrack),
+            "DYNINPUT" => Message::StatusBar(StatusBarMsg::ToggleDynInput),
+            "TOGGLESELECTIONCYCLING" => Message::StatusBar(StatusBarMsg::ToggleSelectionCycling),
+            "SELECTIONCYCLE" => {
+                self.cycle_selection_highlight(true);
+                return Task::none();
             }
-            "SPACEMOUSEAUTO" => {
-                Message::SpaceMouseMode(crate::input::spacemouse::NavigationMode::Auto)
-            }
-            "SPACEMOUSE3D" => {
-                Message::SpaceMouseMode(crate::input::spacemouse::NavigationMode::Full3D)
-            }
-            "FINALIZE" => Message::CommandFinalize,
-            "COMMANDSPACE" => Message::CommandSpace,
-            "CANCEL" => Message::CommandEscape,
-            "DELETESELECTED" => Message::DeleteSelected,
-            "BACKSPACE" => Message::CommandBackspace,
-            "DYNTAB" => Message::DynTabNext,
-            "DYNTABPREV" => Message::DynTabPrev,
-            "HISTORYPREV" => Message::CommandHistoryPrev,
-            "HISTORYNEXT" => Message::CommandHistoryNext,
-            "CARETLEFT" => Message::MTextCaretMove(-1),
-            "CARETRIGHT" => Message::MTextCaretMove(1),
-            "COMMANDHISTORY" => Message::CommandHistoryToggle,
-            "TOGGLEOSNAP" => Message::ToggleSnapEnabled,
-            "TOGGLE3DOSNAP" => Message::ToggleSnap3dEnabled,
-            "TOGGLEDUCS" => Message::ToggleDynamicUcs,
-            "OTRACK" => Message::ToggleOTrack,
-            "DYNINPUT" => Message::ToggleDynInput,
-            "TOGGLESELECTIONCYCLING" => Message::ToggleSelectionCycling,
+            "QPTOGGLE" => Message::StatusBar(StatusBarMsg::ToggleQuickProperties),
             "TOGGLEGROUPS" => {
-                let header = &mut self.tabs[self.active_tab].scene.document.header;
+                let header = &mut self.tabs[self.active_tab].scene.session.document.header;
                 header.pick_style ^= 1;
                 let on = header.pick_style & 1 != 0;
                 self.ribbon.group_selection = on;
@@ -644,6 +617,14 @@ impl OpenCADStudio {
             // status-bar field): the pure on/off flip, quad panel updates
             // included, lives in the quad router (docs/quad-menu.md §3.6).
             "QUADTOGGLE" => Message::Quad(crate::ui::popup::quad_menu::QuadMsg::Toggle),
+            // The one-shot snap override menu at the cursor (#337).
+            "SNAPMENU" => {
+                let pos = self.tabs[self.active_tab].scene.selection.borrow().input.last_move_pos;
+                if let Some(p) = pos {
+                    self.snap_ui.snap_override_popup = Some(p);
+                }
+                return Task::none();
+            }
             // Ctrl+R opens the text editor's Find and Replace.
             "NEXTVIEWPORT" if self.mtext_editor.is_some() => Message::Command("_MTED FIND".into()),
             "NEXTVIEWPORT" => return self.next_viewport(),
@@ -658,21 +639,21 @@ impl OpenCADStudio {
                 } else {
                     count - 1
                 };
-                Message::TabSwitch((self.active_tab + step) % count)
+                Message::Tab(TabMsg::Switch((self.active_tab + step) % count))
             }
             // Ctrl+PgDn / Ctrl+PgUp (Cmd on macOS): the next / previous layout tab.
             "NEXTLAYOUT" | "PREVLAYOUT" => match self.neighbour_layout(action == "NEXTLAYOUT") {
-                Some(name) => Message::LayoutSwitch(name),
+                Some(name) => Message::Layout(LayoutMsg::Switch(name)),
                 None => return Task::none(),
             },
-            "SELECTALL" => Message::SelectAllShortcut,
-            "PASTECLIP" => Message::PasteShortcut,
+            "SELECTALL" => Message::SelectionEdit(SelectionEditMsg::SelectAllShortcut),
+            "PASTECLIP" => Message::Clipboard(ClipboardMsg::PasteShortcut),
 
             // The multiline text editor keeps its own history.
-            "UNDO" if self.mtext_editor.is_some() => Message::MTextUndo,
-            "REDO" if self.mtext_editor.is_some() => Message::MTextRedo,
+            "UNDO" if self.mtext_editor.is_some() => Message::MText(MTextMsg::Undo),
+            "REDO" if self.mtext_editor.is_some() => Message::MText(MTextMsg::Redo),
             // In the text editor Ctrl+F inserts a field instead of finding.
-            "FIND" if self.mtext_editor.is_some() => Message::MTextInsertField,
+            "FIND" if self.mtext_editor.is_some() => Message::MText(MTextMsg::InsertField),
             // Ctrl+X cuts the editor's selected text, not drawing objects.
             "CUTCLIP" if self.mtext_editor.is_some() => Message::Command("_MTED CUT".into()),
 
@@ -691,10 +672,10 @@ impl OpenCADStudio {
                     return self.apply_cmd_result(result);
                 }
 
-                Message::Undo
+                Message::History(HistoryMsg::Undo)
             }
 
-            "REDO" => Message::Redo,
+            "REDO" => Message::History(HistoryMsg::Redo),
 
             other => Message::Command(other.to_string()),
         };
@@ -705,6 +686,7 @@ impl OpenCADStudio {
 
 #[cfg(test)]
 mod suggestion_tests {
+    use crate::ui::window::shortcuts::ShortcutMsg;
     use crate::app::{Message, OpenCADStudio};
     use crate::ui::window::shortcuts::{suggestions, ShortcutField};
 
@@ -719,14 +701,14 @@ mod suggestion_tests {
     /// of row `idx`.
     fn editor_with_typed(idx: usize, typed: &str) -> OpenCADStudio {
         let mut app = OpenCADStudio::new_for_test();
-        let _ = app.update(Message::ShortcutsPanelOpen);
-        app.shortcut_editor_rows = (0..ROWS).map(|row| (key(row), "CIRCLE".to_string())).collect();
+        let _ = app.update(Message::ShortcutsPanel(crate::ui::messages::ShortcutsPanelMsg::Open));
+        app.shortcut_editor.shortcut_editor_rows = (0..ROWS).map(|row| (key(row), "CIRCLE".to_string())).collect();
         if !typed.is_empty() {
-            let _ = app.update(Message::ShortcutEditorInput {
+            let _ = app.update(Message::Shortcut(ShortcutMsg::EditorInput {
                 idx,
                 field: ShortcutField::Command,
                 value: typed.to_string(),
-            });
+            }));
         }
         app
     }
@@ -734,6 +716,7 @@ mod suggestion_tests {
     fn offered(app: &OpenCADStudio, typed: &str) -> Vec<String> {
         suggestions(
             typed,
+            app.command_line.command_names,
             &app.command_line.dynamic_commands,
             &app.command_aliases,
         )
@@ -762,6 +745,7 @@ mod suggestion_tests {
         // A name nothing else contains has nothing left to offer.
         let only = crate::ui::command_line::ranked_matches(
             "LINETYPE",
+            app.command_line.command_names,
             &app.command_line.dynamic_commands,
             &app.command_aliases,
         );
@@ -794,8 +778,8 @@ mod suggestion_tests {
         assert_eq!(shown(&typed, "Apply"), Some(apply_before), "Apply moved");
     }
 
-    /// The lowest row the window shows has no room under it: its list still
-    /// shows whole, above the action bar.
+    /// The lowest row the table shows: its list still shows whole, and
+    /// never covers the Apply buttons.
     #[test]
     fn the_lowest_row_shows_its_whole_list() {
         let plain = editor_with_typed(0, "");
@@ -806,13 +790,23 @@ mod suggestion_tests {
             .expect("a row shows");
         assert!(lowest > 5 && lowest < ROWS - 1, "the table scrolls: {lowest}");
 
+        // The list floats over what lies under the table (it may reach the
+        // footer row), but shows whole, inside the window, and never covers
+        // the Apply buttons.
+        let apply_exit = shown(&plain, "Apply & Exit").expect("Apply & Exit shows");
         let typed = editor_with_typed(lowest, "lin");
         for name in &offered(&typed, "lin") {
             let row = shown(&typed, name).unwrap_or_else(|| panic!("{name} does not show"));
             assert!(
-                row.height > 10.0 && row.y + row.height <= apply.y,
-                "{name} {row:?} is cut off or over the action bar {apply:?}"
+                row.height > 10.0 && row.y + row.height <= 900.0,
+                "{name} {row:?} is cut off"
             );
+            for button in [apply, apply_exit] {
+                assert!(
+                    row.intersection(&button).is_none(),
+                    "{name} {row:?} covers an Apply button {button:?}"
+                );
+            }
         }
     }
 
@@ -834,9 +828,9 @@ mod suggestion_tests {
         for message in messages {
             let _ = app.update(message);
         }
-        assert_eq!(app.shortcut_editor_rows[0].1, last);
-        assert_eq!(app.shortcut_editor_rows[1].1, "CIRCLE", "only that row");
-        assert_eq!(app.shortcut_suggest, None);
+        assert_eq!(app.shortcut_editor.shortcut_editor_rows[0].1, last);
+        assert_eq!(app.shortcut_editor.shortcut_editor_rows[1].1, "CIRCLE", "only that row");
+        assert_eq!(app.shortcut_editor.shortcut_suggest, None);
         assert_eq!(shown(&app, "LINE"), None, "the list is closed");
     }
 
@@ -846,19 +840,19 @@ mod suggestion_tests {
     fn the_list_closes_when_its_row_changes() {
         let mut app = editor_with_typed(1, "lin");
         assert!(shown(&app, "LINE").is_some());
-        let _ = app.update(Message::ShortcutEditorRemove(0));
-        assert_eq!(app.shortcut_suggest, None);
+        let _ = app.update(Message::Shortcut(ShortcutMsg::EditorRemove(0)));
+        assert_eq!(app.shortcut_editor.shortcut_suggest, None);
 
         let mut app = editor_with_typed(1, "lin");
         // Rows replaced behind the editor's back (an import, a reset).
-        app.shortcut_editor_rows
+        app.shortcut_editor.shortcut_editor_rows
             .insert(0, ("F4".to_string(), "ARC".to_string()));
         assert_eq!(shown(&app, "LINE"), None, "a moved row shows no list");
 
         let mut app = editor_with_typed(0, "lin");
-        let _ = app.update(Message::ShortcutEditorSuggestionDismiss);
+        let _ = app.update(Message::Shortcut(ShortcutMsg::EditorSuggestionDismiss));
         assert_eq!(shown(&app, "LINE"), None);
-        assert_eq!(app.shortcut_editor_rows[0].1, "LIN", "the typed text stays");
+        assert_eq!(app.shortcut_editor.shortcut_editor_rows[0].1, "LIN", "the typed text stays");
     }
 
     /// Enter in the box leaves the typed text alone: no row of the list is
@@ -881,7 +875,7 @@ mod suggestion_tests {
         for message in messages {
             let _ = app.update(message);
         }
-        assert_eq!(app.shortcut_editor_rows[0].1, "LIN");
+        assert_eq!(app.shortcut_editor.shortcut_editor_rows[0].1, "LIN");
     }
 
     /// The box being typed in keeps its focus when its list opens and
@@ -1042,9 +1036,9 @@ mod tests {
         // Text with a control character anywhere is refused whole.
         assert!(read_shortcut_import(b"F1 HELP\nF2 \x01TEXT\n").is_err());
         let mut app = OpenCADStudio::new_for_test();
-        app.shortcut_editor_rows = pairs(&[("F1", "HELP")]);
+        app.shortcut_editor.shortcut_editor_rows = pairs(&[("F1", "HELP")]);
         app.import_shortcut_rows(&garbage);
-        assert_eq!(app.shortcut_editor_rows, pairs(&[("F1", "HELP")]));
+        assert_eq!(app.shortcut_editor.shortcut_editor_rows, pairs(&[("F1", "HELP")]));
     }
 
     #[test]
@@ -1110,14 +1104,14 @@ mod tests {
     #[test]
     fn import_goes_to_the_editor_rows_not_the_saved_bindings() {
         let mut app = OpenCADStudio::new_for_test();
-        app.shortcut_editor_rows = pairs(&[("F1", "HELP")]);
-        let before = app.shortcut_bindings.clone();
+        app.shortcut_editor.shortcut_editor_rows = pairs(&[("F1", "HELP")]);
+        let before = app.shortcut_editor.shortcut_bindings.clone();
         app.import_shortcut_rows(b"F1 LINE\nF9 CIRCLE\nbad\n");
         assert_eq!(
-            app.shortcut_editor_rows,
+            app.shortcut_editor.shortcut_editor_rows,
             pairs(&[("F1", "LINE"), ("F9", "CIRCLE")])
         );
-        assert_eq!(app.shortcut_bindings, before);
+        assert_eq!(app.shortcut_editor.shortcut_bindings, before);
     }
 
     /// Bare F12 toggles dynamic input and SHIFT+F12 toggles the quad, also
@@ -1137,13 +1131,13 @@ mod tests {
         cfg.shortcuts.known_defaults.clear();
         app.apply_config(cfg);
 
-        let dyn_before = app.dyn_input;
+        let dyn_before = app.prefs.dyn_input;
         let _ = app.run_shortcut("F12");
-        assert_eq!(app.dyn_input, !dyn_before, "bare F12 toggles dynamic input");
-        assert!(!app.quad, "bare F12 must not touch the quad");
+        assert_eq!(app.prefs.dyn_input, !dyn_before, "bare F12 toggles dynamic input");
+        assert!(!app.prefs.quad, "bare F12 must not touch the quad");
 
         let _ = app.run_shortcut("SHIFT+F12");
-        assert!(app.quad, "SHIFT+F12 toggles the quad via QUADTOGGLE");
+        assert!(app.prefs.quad, "SHIFT+F12 toggles the quad via QUADTOGGLE");
     }
 
     /// #3154: a settings file saved before `known_defaults` existed has no
@@ -1155,14 +1149,14 @@ mod tests {
         let mut app = OpenCADStudio::new_for_test();
         app.apply_config(cfg);
         assert_eq!(
-            app.shortcut_bindings["F1"], "LINE",
+            app.shortcut_editor.shortcut_bindings["F1"], "LINE",
             "the user's own row stays"
         );
         for (key, action) in default_bindings()
             .into_iter()
             .filter(|(key, _)| key != "F1")
         {
-            assert_eq!(app.shortcut_bindings.get(&key), Some(&action), "{key}");
+            assert_eq!(app.shortcut_editor.shortcut_bindings.get(&key), Some(&action), "{key}");
         }
     }
 
@@ -1180,7 +1174,7 @@ mod tests {
         let cfg: crate::app::config::AppConfig = serde_json::from_value(saved).unwrap();
         let mut app = OpenCADStudio::new_for_test();
         app.apply_config(cfg);
-        assert!(!app.shortcut_bindings.contains_key(&key));
+        assert!(!app.shortcut_editor.shortcut_bindings.contains_key(&key));
     }
 
     #[test]
@@ -1190,13 +1184,13 @@ mod tests {
         app.automation_op(r#"{"op":"new"}"#);
         let count = app.tabs.len();
         let start = app.active_tab;
-        let _ = app.update(Message::ShortcutPressed("CTRL+TAB".into()));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("CTRL+TAB".into())));
         assert_eq!(app.active_tab, (start + 1) % count);
-        let _ = app.update(Message::ShortcutPressed("CTRL+SHIFT+TAB".into()));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("CTRL+SHIFT+TAB".into())));
         assert_eq!(app.active_tab, start);
         // A configuration saved before the binding existed.
-        app.shortcut_bindings.remove("CTRL+TAB");
-        let _ = app.update(Message::ShortcutPressed("CTRL+TAB".into()));
+        app.shortcut_editor.shortcut_bindings.remove("CTRL+TAB");
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed("CTRL+TAB".into())));
         assert_eq!(app.active_tab, (start + 1) % count);
     }
 
@@ -1207,26 +1201,26 @@ mod tests {
         app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
         while app.tabs[i].scene.layout_names().len() < 4 {
-            let _ = app.update(Message::LayoutCreate);
+            let _ = app.update(Message::Layout(LayoutMsg::Create));
         }
         let paper = app.tabs[i].scene.layout_names()[1..].to_vec();
-        let _ = app.update(Message::LayoutReorder {
+        let _ = app.update(Message::Layout(LayoutMsg::Reorder {
             from: paper[2].clone(),
             to: paper[0].clone(),
             after: false,
-        });
+        }));
         let names = app.tabs[i].scene.layout_names();
         assert_eq!(names[1], paper[2], "the reorder must change the tab order");
-        let _ = app.update(Message::LayoutSwitch("Model".into()));
+        let _ = app.update(Message::Layout(LayoutMsg::Switch("Model".into())));
         (app, names)
     }
 
     fn current_layout(app: &OpenCADStudio) -> &str {
-        &app.tabs[app.active_tab].scene.current_layout
+        &app.tabs[app.active_tab].scene.session.current_layout
     }
 
     fn press(app: &mut OpenCADStudio, key: &str) {
-        let _ = app.update(Message::ShortcutPressed(format!("{ACCEL}+{key}")));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed(format!("{ACCEL}+{key}"))));
     }
 
     /// Ctrl+PgDn and Ctrl+PgUp (Cmd on macOS) move to the next and the
@@ -1298,7 +1292,7 @@ mod tests {
         );
         let reference = app.tabs[i]
             .scene
-            .document
+            .session.document
             .add_entity(document::EntityType::Insert(
                 document::entities::Insert::new("KEYS", document::types::Vector3::ZERO),
             ))
@@ -1319,7 +1313,7 @@ mod tests {
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
         let i = app.active_tab;
-        let style = |app: &OpenCADStudio| app.tabs[i].scene.document.header.pick_style;
+        let style = |app: &OpenCADStudio| app.tabs[i].scene.session.document.header.pick_style;
         let before = style(&app);
         // Also from a configuration saved before the binding existed.
         let mut cfg = crate::app::config::AppConfig::default();
@@ -1327,9 +1321,9 @@ mod tests {
         cfg.shortcuts.known_defaults.clear();
         app.apply_config(cfg);
         let key = format!("{ACCEL}+SHIFT+A");
-        let _ = app.update(Message::ShortcutPressed(key.clone()));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed(key.clone())));
         assert_eq!(style(&app), before ^ 1);
-        let _ = app.update(Message::ShortcutPressed(key));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed(key)));
         assert_eq!(style(&app), before);
         // The Groups panel's Group Selection button, and its light.
         let _ = app.dispatch_command("TOGGLEGROUPS");
@@ -1349,12 +1343,12 @@ mod tests {
         app.automation_op(r#"{"op":"new"}"#);
         app.apply_config(crate::app::config::AppConfig::default());
         let i = app.active_tab;
-        let style = |app: &OpenCADStudio| app.tabs[i].scene.document.header.pick_style;
+        let style = |app: &OpenCADStudio| app.tabs[i].scene.session.document.header.pick_style;
         let before = style(&app);
         let key = format!("{ACCEL}+H");
-        let _ = app.update(Message::ShortcutPressed(key.clone()));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed(key.clone())));
         assert_eq!(style(&app), before ^ 1);
-        let _ = app.update(Message::ShortcutPressed(key));
+        let _ = app.update(Message::Shortcut(ShortcutMsg::Pressed(key)));
         assert_eq!(style(&app), before);
     }
 
@@ -1369,7 +1363,7 @@ mod tests {
             .bindings
             .insert(key.clone(), "FIND".to_string());
         app.apply_config(cfg);
-        assert_eq!(app.shortcut_bindings[&key], "FIND");
+        assert_eq!(app.shortcut_editor.shortcut_bindings[&key], "FIND");
     }
 
     /// Ctrl+R opens the editor's Find and Replace while the multiline text
@@ -1382,7 +1376,7 @@ mod tests {
         app.open_mtext_editor(glam::DVec3::ZERO, None, "hello", 2.5, None);
         let _ = app.run_action("NEXTVIEWPORT");
         assert!(
-            matches!(app.mtext_dialog, Some(MTextDialog::Find(_))),
+            matches!(app.mtext_ui.mtext_dialog, Some(MTextDialog::Find(_))),
             "the Find and Replace dialog opens"
         );
         assert!(app.mtext_editor.is_some(), "the editor stays open");
@@ -1395,6 +1389,6 @@ mod tests {
         let mut app = OpenCADStudio::new_for_test();
         app.automation_op(r#"{"op":"new"}"#);
         let _ = app.run_action("NEXTVIEWPORT");
-        assert!(app.mtext_dialog.is_none());
+        assert!(app.mtext_ui.mtext_dialog.is_none());
     }
 }

@@ -6,11 +6,29 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, follow" />
     <meta name="theme-color" content="#1e1e1e" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src 'self' blob: data: https: http:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
+    />
     <title>Open CAD Studio Web App</title>
-    <link data-trunk rel="icon" href="assets/logo.svg" />
+    <link data-trunk rel="icon" href="assets/app-icon.png" />
     <style>
       html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #1e1e1e; }
-      canvas { display: block; }
+      /* The app reads pan and pinch itself; the browser must not scroll or zoom the page. */
+      canvas { display: block; touch-action: none; }
+      /* Keep the native pointer visible while an IFC reference is committed.
+         The CAD crosshair can only be redrawn between document transactions. */
+      #ifc-placement:not(:empty) {
+        position: fixed; inset: 0; z-index: 9998; cursor: progress;
+        display: grid; place-content: center; color: white; font: 14px system-ui;
+        background: #10192799;
+      }
+      #ifc-placement:not(:empty)::before {
+        content: ""; justify-self: center; margin-bottom: 12px;
+        width: 24px; height: 24px; border: 3px solid #fff4;
+        border-top-color: #3acaff; border-radius: 50%; animation: ocs-spin 1s linear infinite;
+      }
+      #ifc-placement:empty { display: none; }
       #loading {
         position: fixed;
         inset: 0;
@@ -29,6 +47,7 @@
       #loading .title { font-size: 22px; font-weight: 600; letter-spacing: 0.5px; }
       #loading .title span { color: #3399e6; }
       #loading .sub { font-size: 12px; color: #777; }
+      #loading progress { width: 220px; accent-color: #3399e6; }
       #loading .spinner {
         width: 46px;
         height: 46px;
@@ -39,9 +58,11 @@
       }
       @keyframes ocs-spin { to { transform: rotate(360deg); } }
     </style>
-    <link data-trunk rel="rust" data-bin="OpenCADStudio" />
+    <link data-trunk rel="rust" data-bin="OpenCADStudio" data-initializer="web/load-progress.js" />
     <link data-trunk rel="copy-dir" href="web/fonts" />
+    <link data-trunk rel="copy-file" href="web/app-boot.js" />
     <link data-trunk rel="copy-file" href="web/ocs-parse-worker.js" />
+    <link data-trunk rel="copy-file" href="web/ocs-ifc-worker.js" />
     <link data-trunk rel="copy-file" href="web/discussions.json" />
     <link data-trunk rel="copy-file" href="web/videos.json" />
     <link data-trunk rel="copy-file" href="web/locale-labels.json" />
@@ -51,75 +72,15 @@
     <link data-trunk rel="copy-file" href="assets/logo.svg" />
   </head>
   <body>
+    <div role="status" id="ifc-placement"></div>
     <div id="loading">
       <div class="spinner"></div>
       <div class="title">Open <span>CAD</span> Studio</div>
       <div class="sub">Loading…</div>
+      <progress max="100" value="0" aria-label="Loading"></progress>
+      <div class="percent sub">0%</div>
     </div>
     <script src="ocs-control.js" defer></script>
-    <script>
-      // Offline support: register the service worker. It is copied next to
-      // this page by Trunk (see the copy-file link in <head>), so the
-      // relative URL resolves to /app/sw.js and the registration scope is
-      // /app/ — the whole app. Registered immediately (not on load) so the
-      // worker starts capturing this visit's asset requests as early as
-      // possible. sw.js never reloads the page on update: a new worker
-      // waits until every tab on the old version has closed.
-      // A sandboxed iframe without allow-same-origin has an opaque origin:
-      // there even reading navigator.serviceWorker throws (#2257).
-      (() => {
-        if (self.origin === "null" || !("serviceWorker" in navigator) || new URLSearchParams(location.search).get("embed") === "1") return;
-        try {
-          navigator.serviceWorker.register("sw.js").catch(error => {
-            console.warn("service worker registration failed; offline support disabled:", error);
-          });
-        } catch (error) {
-          console.warn("service worker unavailable; offline support disabled:", error);
-        }
-      })();
-    </script>
-    <script>
-      (() => {
-        const splash = document.getElementById("loading");
-        fetch("locale-labels.json").then(response => response.json()).then(labels => {
-          let saved;
-          try {
-            saved = JSON.parse(localStorage.getItem("opencadstudio.settings"))?.settings?.language;
-          } catch {}
-          const preferred = navigator.languages?.length ? navigator.languages : [navigator.language];
-          const requested = typeof saved === "string" && saved !== "system" ? [saved, ...preferred] : preferred;
-          const available = Object.keys(labels);
-          let locale = "en-US";
-          for (const candidate of requested) {
-            try {
-              const language = new Intl.Locale(candidate);
-              const match = available.find(value => value.toLowerCase() === language.baseName.toLowerCase())
-                || (language.language === "zh"
-                  ? (language.maximize().script === "Hant" ? "zh-TW" : "zh-CN")
-                  : available.find(value => value.startsWith(language.language + "-")));
-              if (match) { locale = match; break; }
-            } catch {}
-          }
-          document.title = labels[locale].title;
-          document.documentElement.lang = locale;
-          document.documentElement.dir = locale === "ar-SA" ? "rtl" : "ltr";
-          const caption = splash?.querySelector(".sub");
-          if (caption) caption.textContent = labels[locale].loading;
-        }).catch(() => {});
-        const done = () => {
-          if (!splash) return;
-          splash.classList.add("hide");
-          setTimeout(() => splash.remove(), 450);
-        };
-        if (document.querySelector("canvas")) return done();
-        const observer = new MutationObserver(() => {
-          if (document.querySelector("canvas")) {
-            observer.disconnect();
-            done();
-          }
-        });
-        observer.observe(document.body, { childList: true, subtree: true });
-      })();
-    </script>
+    <script src="app-boot.js" defer></script>
   </body>
 </html>

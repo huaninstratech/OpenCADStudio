@@ -110,6 +110,15 @@ commits that do not change those shapes, which is most of them, leave a
 plugin working. Rebuild against a newer `ocs_plugin_api` when the message
 says so.
 
+Name the fingerprint in each release's `plugin.toml` (`[opencad] wire_schema`)
+and declare `repository`, and an update of the program takes the plugin along:
+
+- The update notice says which installed plugins have a release for the new
+  version and which have none yet, and then puts waiting first.
+- At the first start of the new version, however it was installed, a plugin
+  refused for its wire schema gets its newest matching release and is loaded
+  at once. Only plugins the user approved and has not turned off.
+
 The gates below apply to API v4 to v13 plugins only.
 
 ### Build-time ABI metadata (API v4 to v13)
@@ -271,6 +280,10 @@ api_version = 14
 ribbon_order = 50
 command_prefixes = ["EX_"]
 xdata_apps = []
+# Optional: the Save As format new drawings are first saved in, for a plugin
+# whose work belongs in one format. Options names the plugin that asked; a
+# format the user picks there comes first, and existing drawings keep theirs.
+# default_save_format = "IFCCAD"
 ```
 
 (API v4 to v13 plugins also declare `rustc_version` and `acadrust_source`,
@@ -316,6 +329,12 @@ command works by clicking in the viewport and by feeding coordinates over the
 API to **v2** — the added `HostApi` method changes the contract's vtable, so v1
 binaries are refused at load.
 
+A plugin may also call `start_interactive` outside `dispatch`, say when its
+panel reports a button press (`HostNotification::PanelAction`) or from another
+`on_notification_with_host`. The host then starts the command on the drawing
+the notification is for, unless another command is running or no drawing is open: the plugin's
+command object is dropped and the command line says why.
+
 To reference **existing** geometry (e.g. connect a pipe between two structures),
 set `needs_object_pick() -> true`; the host then calls
 `on_object_pick(handle, pt)` with the clicked entity's handle (read its
@@ -348,11 +367,59 @@ as JSON text, or an `Err` message. See `docs/plugin-template/src/lib.rs`
 - Only plugins whose manifest declares v25 or newer are asked; older ones
   simply offer no tools.
 
+### More ribbon tabs and contextual tabs (API v31)
+
+`ribbon()` is the plugin's main tab. `ribbon_tabs()` returns more, each a
+`RibbonTab { module, contextual }`; the module's `id` must be unique within
+the plugin (the host names the tab `<plugin id>:<tab id>`), and all of them
+sit at the plugin's `ribbon_order`.
+
+A tab with `contextual: Some(ContextualTab { xdata_app, value_prefix })` is
+shown only while the selection holds an entity with an XDATA record of
+`xdata_app` whose string values include one starting with `value_prefix`
+(any record of the app when `None`). When such a tab appears it is brought
+forward; when the selection stops matching, the ribbon returns to the tab
+that was active before. Only plugins declaring v31 or newer are asked.
+
+The main tab's title is the ribbon module's `title()` for plugins declaring
+v34 or newer, as for the extra tabs; older plugins' main tab carries the
+manifest's `name`.
+
+### Translations
+
+The host starts every plugin runner with `OCS_LANGUAGE` set to its UI
+language (`de-DE`, `tr-TR`, ...); `ocs_plugin_api::host_language()` reads
+it. A plugin that ships its own `.ftl` files picks its labels from it when
+it builds its manifest, ribbon and dialogs; from v34 that includes the main
+tab's title, its ribbon module's `title()`. When the user changes the UI
+language, the host starts every loaded plugin again with the new
+`OCS_LANGUAGE` and rebuilds their ribbon tabs; nothing else is needed from
+the plugin. The restart waits while a plugin command or plugin dialog is
+open. Like a restart of OCS, it clears what the plugin held in memory; a
+panel the plugin registers again keeps its place and stays open.
+
 ### XDATA — domain persistence
 
 Store domain data on entities as XDATA (under your `xdata_apps` ids), not in a
 side database, so it round-trips through DWG/DXF. `write_record` also registers
 the APPID. Document your schemas in the plugin's own `PLUGIN.md`.
+
+### Rows in Properties for the selection (API v86)
+
+A plugin can show what it knows about the selected objects without storing it
+in the drawing. The host does not ask, so a click never waits for a plugin:
+
+1. The selection changes: the plugin gets
+   `HostNotification::SelectionChangedDigest { tab_id, revision, count }`.
+2. It looks up its data and calls
+   `host.set_selection_properties(tab_id, revision, sections)` with
+   `PropertySection { title, rows: Vec<PropertyRow { label, value }> }`.
+
+The sections stand at the end of the Properties palette, read-only, until the
+selection changes. A call with an older `revision` returns `false`, so a late
+answer never lands on another object. They stay when a selected object is
+edited: a plugin that shows a value of the geometry sends its rows again. At
+most 200 rows per plugin. Data that belongs to the object goes in its XDATA instead, so it stays with the drawing.
 
 ### Entity class display labels (API v10)
 
@@ -887,7 +954,7 @@ Which surface carries what:
 | NOD XRecords | — | `create/read/update/delete/list_xrecord` + the v13 batches |
 | Bulk data | `batch` (batched **ops**) | `entities_batch`, record batches (batched **data**) |
 | Notifications | `events` (the session journal) | `on_notification` (`DocumentChanged`, `DocumentChangedRegions`, v27 upgrades it to `DocumentChangedDelta`, …) |
-| Viewport automation | `click`, `pointer`, `getpoint`, `user_select`, `view_focus`, `capture` | — (a plugin's grip events are its gestures) |
+| Viewport automation | `click`, `pointer`, `key`, `getpoint`, `user_select`, `view_focus`, `capture` | — (a plugin's grip events are its gestures) |
 | Reference-only designation | — | `set_reference_only` |
 | Parametric chain staging / sampling (v14) | — (`query` reads the staged entities) | `stage_parametric_chain` / `sample_parametric` |
 | Plugin class objects | — (future: a class/instance browser view) | `register_plugin_class` / `stage_plugin_class_instance`; the instance's declared rows read across the wire (`plugin_class_instance_properties`, the python `ocs` surface names it too) |
@@ -914,6 +981,332 @@ Semantic traps worth knowing before writing a consumer on either side:
   plugin, at settle, in its own scope.
 
 ---
+
+## Release 1 — the host-operated operation API (API v47–v52)
+
+Release 1 ("civil editing") replaces ad-hoc plugin/host bargains with one
+registry of **operations**: a plugin runs a host operation through the op
+frames added in API v47 (`PluginRequest::OpInvoke` / `PluginResponse::OpResult`),
+and every later operation is a new registry entry, never a new wire variant.
+The registry lives in the contract crate (`ocs_plugin_api::ops::builtin_ops`);
+the host answers each request under the caps the entry declares.
+
+| Operation | Effect | What it does | Bridge path (MCP) |
+|---|---|---|---|
+| `ops.catalog@1` | Read | The operation registry with each op's caps, the kind-catalog fingerprint and the read-grant maxima | `ocs_read` op `plugin_ops` |
+| `entity.describe@1` | Read | One kind's field catalog: paths, types, units, field references; cached against the catalog fingerprint | `ocs_execute` op `plugin_command` (declared HostOp command) |
+| `entity.get@1` | Read | One object's fields by handle, under a read grant | `plugin_command` |
+| `entity.page@1` | Read | One collection of an object in bounded pages, under a read grant | `plugin_command` |
+| `entity.resolve@1` | Read | Names to handles (no grant needed) | `plugin_command` |
+| `entity.aggregate@1` | Read | One field over a collection (count, min, max, sum, mean), under a read grant | `plugin_command` |
+| `entity.dependents@1` | Read | What an object belongs to (e.g. a point's groups), under a read grant; answers a `dependents_token` | `plugin_command` |
+| `entity.list@1` | Read | The objects of one kind in bounded pages, under a read grant | `plugin_command` |
+| `entity.create@1` | Mutate | Create objects of a served kind; carries its undo settings | `plugin_command` |
+| `entity.update@1` | Mutate | Change objects; the only op that accepts best-effort items | `plugin_command` |
+| `entity.delete@1` | Mutate | Delete objects; all-or-nothing | `plugin_command` |
+| `ops.commands@1` | Read | The calling plugin's own declared commands | `ocs_read` op `plugin_commands` |
+| `entity.read_grant@1` | Control | Open, extend or drop a read grant | `plugin_command` |
+| `entity.stage@1` | Stage | Stage a provisional preview overlay | `plugin_command` |
+| `entity.stage_discard@1` | Stage | Discard a staged overlay | `plugin_command` |
+| `solid.boundary@1` | Read | A solid's faces with their surfaces, the edges round each and the faces each edge joins, under a read grant (API v82) | `plugin_command` |
+
+Frame caps apply to every op (an op may be tighter): 256 items per request,
+64 KiB of JSON per item, 256 KiB per request, 1 MiB per response; reads that
+scan document data declare the shared scan cap of 100,000 rows examined.
+Writes run under the declaring plugin's identity and only for the kinds its
+manifest capability names (`entity.write.cogo_point@1`,
+`entity.write.alignment@1`, `entity.write.point_group@1`,
+`entity.write.tin_surface@1` in this release). The kinds of release 1 are the
+civil records: COGO points, alignments, profiles, point groups and TIN
+surfaces.
+
+### Why the plugin API was changed
+
+Before the operation API, a plugin that worked with civil data kept its own
+copy of the drawing, changed the copy itself, pushed the result back, and drew
+its own panels and tables on a canvas it owned. Every plugin had to get the
+host's rules right by itself: undo grouping, validation, what a change means
+for dependent objects, how much may be read at once. Two plugins could
+disagree with the host and with each other, and the user could not tell which
+of them had made a change.
+
+The host-operated design turns this around: the host holds the drawing and
+stays its single writer. A plugin sends a request; the host checks it against
+its own rules, applies it whole or not at all, lands it as one undo step
+carrying the request's label, and bounds every read with a scan cap and a
+read budget. The user interface is drawn by the host from the plugin's
+declarations, so a plugin writes no drawing code for its controls. The cost
+to a plugin author: only operations that exist can be used — a kind the
+registry does not serve cannot be written in this release — and a bounded
+read needs a read grant held first (see below).
+
+### The relation to the panel scene
+
+A **panel scene** (`ocs_plugin_api::scene::PanelScene`, the panel surface
+API of v29) is the panel a plugin draws itself: an ordered root element list
+in paint order — groups, rectangles, paths, text — every element carrying a
+plugin-assigned `StableId`, with no document reference of its own. The
+plugin composes the scene and publishes, or replaces, it with
+`HostApi::panel_surface_publish(panel_id, scene)`; the host renders it on
+that panel's surface and answers a `SceneRevision`, which rises monotonically
+per panel, or a `SurfaceReject` with a code — for a stale base, the host's
+current revision, which the sample point editor retries above. A change is a
+new scene at a new revision. The host bounds the scene itself (decode budget:
+64 levels of nesting, 10,000 elements, 4,096-byte texts) and checks it
+structurally before drawing. The bundled sample point editor (`civpt`)
+builds its whole panel this way: labels, row rectangles, buttons, its own
+pagination and selection highlight, republished on every change.
+
+Release 1 adds the other side of a panel: controls the host draws and fills
+itself from the drawing — the host-paged table control of v51, whose child
+rows the host pages through the owning plugin's read grant, tree rows, the
+object list, row activation, and the panel fields `cell_errors` and `kpis`
+served through `update_panel_values` — and declared commands that the host
+places in the ribbon and the quad menu.
+
+How the two relate: a publish carries one surface — the scene snapshot, the
+semantic widget tree, or the typed-table surface (`PanelSurface`); within a
+published scene the plugin draws everything itself, because the scene
+element list has no element that embeds a host-served control. The
+host-served controls of release 1 ride their own channels (dialog controls
+and panel updates), not the scene element list, and the code states no way
+to embed one in a scene. So: a scene for what the plugin lays out and draws
+itself; host-served controls for showing and editing drawing data with the
+host's bounds — the read budget, validation, one undo step — where the host
+keeps the view current instead of the plugin republishing. The release 1
+commits changed no line of the scene module; the panel scene API is
+untouched.
+
+### What a plugin can offer a user with release 1
+
+- Read and page through objects of the served kinds under a bounded budget,
+  resolve names to handles, aggregate one field over a collection, and ask
+  what an object belongs to.
+- Create, change and delete civil records as whole, validated, one-undo-step
+  requests (best-effort application for changes on request).
+- Declare a command of its own and (once bound, see below) let the user run
+  it from the ribbon, the quad menu or the command line, with the arguments
+  validated against the command's schema.
+- Show host-drawn tables that page through its data and forms of controls,
+  including the `cell_errors` and `kpis` panel fields.
+- Receive object picks as references and attach custom grips anchored to a
+  reference.
+- Show provisional previews staged through the host and discard them.
+- Keep a validated page cache on the plugin side, served from the cache while
+  the revision and catalog fingerprint still match.
+
+### Why the ribbon and menu bindings were touched
+
+The first part of stage S07 gave a plugin declared commands, but a declared
+command appeared in no menu and no ribbon: nothing in the user interface
+reached it, so a user could not run it. The second part places declared
+commands in the ribbon (a declared tab and group) and in the quad menu, and
+enables a command by the kinds of the current selection (`applies_to`), so
+the host draws and enables the buttons instead of each plugin drawing its own.
+One route serves the ribbon, the quad menu and the command line; a command of
+kind `Command` is handed to the host's command dispatch, a command of kind
+`HostOp` runs its operation under the declaring plugin's identity. A form
+shown by the host is **not** part of release 1.
+
+### Declared commands and bindings
+
+A plugin declares up to 256 commands with the keys `id`, `title`, `kind`
+(`Command`, `HostOp` or — API v54 — `Recipe`), `op` (HostOp only: the
+operation it runs), `input_schema` (HostOp and Recipe: an object schema of
+its arguments), `recipe` (Recipe only: the dialect's plan the host runs,
+see "The recipe dialect (API v54)") and `undo_label`;
+the placement keys `applies_to`, `ribbon` and `quad` say where the host places
+and enables the command.
+An id is at most 128 characters and one visible word; title and undo label at
+most 200 characters; an argument schema at most 10,000 nodes, 32 levels deep
+and 256 pattern characters; every other key is refused with a reason, never
+ignored. The same limits are checked at load and before a run, from one copy
+in the contract crate. The MCP bridge reaches a HostOp command with the
+`ocs_execute` op `plugin_command`: it validates the arguments against the
+declared schema, then runs the operation under the declaring plugin's
+identity, its write capabilities, inside the command's undo step. A command
+of a disabled plugin or one whose process is gone is refused, as the list
+read refuses it.
+
+The placement keys bind a command to the host's user interface. `applies_to`
+names the kinds the command applies to — an absent or empty list is every
+kind; at most 16 kinds, each a kind this host serves, of at most 128
+characters, and no kind named twice. `ribbon` places a button in the plugin's
+own commands tab — `{"tab": …, "group": …, "size": "small"}` with `"size"`
+also `"large"`, the titles at most 200 characters — under the `ui.ribbon@1`
+capability; one plugin declares one commands tab: the first accepted binding
+names it, and a binding naming another tab is dropped with a reason, its
+command staying served by the command line and the bridge. `"quad": true`
+declares a context-menu entry under the `ui.quad@1` capability, offered for
+the kinds of `applies_to`. The host synthesizes the commands tab at load and
+joins the quad entries to its quad feed, every button and entry dispatching
+the scheme `plugincommand:<plugin id>:<command id>` — one route serves the
+ribbon click, the quad pick and typed input alike. The command line
+uppercases a typed verb whole, and the route compares the uppercase forms of
+both ids, the way the parse refuses a repeated id, so an id is the same in
+any letter case, a multi-byte letter included. The host re-enables the
+buttons on every selection change: a command with kinds is enabled exactly
+while the selection carries one of them, and a command without a list stays
+enabled. From that route, a command of kind `Command` — one the plugin
+carries out itself — is handed to the host's command dispatch, while kind
+`HostOp` runs its operation under the declaring plugin's identity.
+
+### Reads: grants, tokens and the page cache
+
+Six reads take the budget (`entity.get@1`, `entity.page@1`,
+`entity.aggregate@1`, `entity.dependents@1`, `entity.list@1`,
+`solid.boundary@1`);
+`entity.resolve@1`, `entity.describe@1`, `ops.catalog@1` and `ops.commands@1`
+do not. `entity.read_grant@1` opens a grant per drawing tab and plugin; a
+request above the maxima (1,000,000 rows, 64 MiB, one hour) is cut to the
+maximum. A read without a budget left is refused with its reason:
+`ReadBudgetExhausted`, no grant held, unknown grant, or expired grant.
+
+`entity.dependents@1` answers a **dependents token** (`dependents_token`,
+prefix `OCST1-`), a cursor of the existing page-cursor codec bound to the
+revision it was computed at; the host keeps no state for it and recomputes the
+closure when it comes back. The closure is known for alignments and profiles
+only in this release, so the token binds whatever closure the lookup returns.
+
+The **page cache** is a plugin-side module of the contract crate, with no new
+frame: an entry is served only while the revision and the catalog fingerprint
+still match, or its stored cursor replays; otherwise it is an ordinary read.
+The host sends no field-level change hints; a plugin finds the changed fields
+itself from the existing notice of changed objects plus one bounded read of
+its cached field paths. Note for authors: the revision of reads and the
+version number of the document delta are different counters.
+
+### Picks, grips and previews (API v52)
+
+An object pick is answered as a reference (`ObjectPickRef`, carried by the
+new `InteractiveEvent::ObjectPickRef` and the `InteractiveCommand` trait
+method at the tail of that trait); the naming of the picked element sits with
+the kind registry, the generic pick code names no kind. A custom grip may
+anchor to a reference (`PluginGrip::reference`, a serde-default trailing
+field an older plugin's bytes decode without). `entity.stage@1` stages a
+bounded provisional preview overlay — the existing preview wires, with an
+optional `expected_rev` — that the host draws and discards at the end of the
+command; `entity.stage_discard@1` discards it earlier. Staging touches no
+document data and lands no undo step; an applied stage answer carries no
+internal field.
+
+### The recipe dialect (API v54)
+
+A plugin may now declare a command whose kind is `Recipe`. It carries no
+operation id; it carries a `recipe` — a plan the host runs on resident data
+while the plugin process takes no part. This description carries what the
+host serves today: the kinds' catalogs name the paths a recipe can write,
+and the alignment kind is read-only in this version — the example is the
+point group's member list, the one collection a recipe's writes land
+through today:
+
+```json
+{ "id": "cvifc.group.members", "title": "Set group members", "kind": "Recipe",
+  "input_schema": { "type": "object", "properties": {
+      "group": { "type": "string" }, "group_rev": { "type": "integer" },
+      "members": { "type": "array", "items": { "type": "integer" } } } },
+  "recipe": { "dialect": "recipe@1", "steps": [
+    { "op": "Set", "kind": "point_group", "ref": "$args.group",
+      "expected_rev": "$args.group_rev", "path": "/civil/point_numbers",
+      "value": "$args.members" } ] },
+  "undo_label": "Set group members", "applies_to": ["point_group"] }
+```
+
+The steps are `Set` (a whole-field set), `SetWhere`, `InsertRows`,
+`RemoveRows`, `Create` and `Delete`. Values are literals, argument
+references (`$args.NAME`), and references to the declared result of an
+earlier step (`$steps.N.ref`, `.kind`, `.rev` — only a `Create` step
+declares one, and a created object addresses no selector). A recipe
+addresses only objects passed in as arguments or produced by an earlier
+step; a literal handle addresses nothing. Caps: 256 steps, 64 KiB of
+recipe source, and a per-step affected-row cap of 10,000 that a declared
+`row_cap` may only lower.
+
+The registration checks the plan at load beside the host's own field
+catalog: the kinds a step names (and, for a delete, the kind of the object
+its reference resolves to at run time), the `entity.write.<kind>@1`
+capabilities the declarations must list, and every path the steps name — a
+host-assigned field, an unknown path, and a field or collection the catalog
+marks read-only are refused at registration and refused again at run time.
+
+The run turns each step into the same registry request a direct op serves
+(`entity.update@1`, `entity.create@1`, `entity.delete@1`), under the
+declaring plugin's identity, inside the one undo step the command's
+`undo_label` names, and rolls the whole recipe back when any step refuses
+or fails — nothing of it is written. Every existing-object step holds to
+the pre-recipe revision: a document that moved since the arguments were
+read refuses the whole run with `Conflict`. Selectors resolve once, at
+that revision, so a later step's own membership does not turn on an
+earlier step's inserted or removed rows.
+
+One recipe run answers one item — `steps`, `applied` and the drawing
+revision, or the refusal with the step that carried it — so a recipe over
+a station range of a 255-element alignment answers within 4 KiB, whatever
+it wrote. The bridge's `plugin_command` reaches a recipe by manifest id
+and command id.
+
+### Known limits of this release
+
+- The alignment kind is read-only and the change op serves whole-field sets
+  of the kinds it serves, so a recipe's row-form step resolves its rows and
+  then serves only through a collection whose write route this version
+  carries (the point group's member list); the rest refuse with the op's own
+  answer, and the rungs that serve row collections widen the same recipes
+  without changing the dialect.
+- Only the civil kinds are served; the delete op refuses a kind it does not
+  serve by name. `alignment.adjust_gradient@1` does not exist: the host has
+  no function for it yet.
+- `entity.update@1` refuses a point group that carries record-level overrides
+  (`locked`, point style, elevation, raw description): the host's setter would
+  silently drop them, so such a group cannot be changed through the plugin
+  API in this version. An item that only reorders a point group's member list
+  (a set) is applied as no change and lands no undo step.
+- The dependents closure is known for alignments and profiles only; a
+  dependents token binds whatever closure the lookup returns.
+- A table of child rows cannot have direct write bindings: the update
+  operation writes whole fields, so a commit on such a table is delivered to
+  the plugin instead of applied by the host.
+- A real plugin process was not exercised in the tests: they use stand-ins
+  for the process, the socket and the drawn user interface.
+- Schemas (record and command) are bounded by structure — nodes, depth,
+  references, patterns — with no size measure in bytes.
+- The read-grant maxima are the host's declared values; a request above them
+  is cut to the maximum, not refused.
+- A rule that closes or discards state at the end of a command must name
+  whose command it is: a LISP batch keeps one undo group across several
+  commands of the same plugin.
+
+---
+
+## Region decoders (API v66)
+
+A plugin can read rasters the host does not: an image whose file has an
+extension the plugin declares is drawn through the plugin, whole and again
+for the part a view or a plot shows, at the pixels it needs, up to the
+file's own (the `ocs_model::media::region_decoder` registry, which the
+built-in TIFF reader also serves).
+
+- **Declare** the extensions under `region_decoders` in the plugin's
+  declarations: `{"region_decoders": [{"name": "ecw", "extensions": ["ecw"]}]}`.
+- **Implement** `BuiltinPlugin::region_info(path)` (size and the file's own
+  georeference, or `None` for a file the plugin does not read) and
+  `BuiltinPlugin::decode_region(path, [x, y, w, h], (out_w, out_h))`
+  (exactly `out_w × out_h` RGBA pixels, top row first).
+- **Where it runs.** The views and the plot ask from their worker threads.
+  The host starts a second instance of the plugin, for decoding alone, the
+  first time a file of a declared extension is asked for: a decode then
+  neither waits for a command of the plugin (its connection refuses calls
+  while one runs) nor holds the connection the user's commands go through.
+  That instance serves no document and its notifications are dropped, so
+  the two methods must not rely on state a command or a panel set up. One
+  that cannot start, or stops, is not started again until the plugins load
+  again.
+- **Pixels** travel through a file the host creates at its full length for
+  each request; the runner maps it and writes the rows
+  (`HostRequest::DecodeRegion { pixels }`), and the host reads it back and
+  removes it.
+- **Lifetime.** The decoders follow the plugins: they are registered when
+  plugins load, reload or restart, and removed with the plugin.
 
 ## Building & distribution
 
@@ -1078,8 +1471,8 @@ Done:
 - [x] Spawn and per-call IPC timeouts so a stuck runner cannot freeze the host.
 - [x] External automation (`--mcp` — local stdio MCP/JSON-RPC server for AI
       clients; `--serve` — headless JSON automation server; both drive OCS
-      from a separate process without the GUI, per `src/cli.rs`/`src/mcp.rs`/
-      `app::serve`). This closes the "drive OCS headless from a process" goal
+      from a separate process without the GUI, per `src/cli.rs`/
+      `crates/ocs_mcp/src/mcp.rs`/`app::serve`). This closes the "drive OCS headless from a process" goal
       of issue #29; this line previously and incorrectly listed it as not yet
       started.
 - [x] Batched record walks + dirty regions + deterministic attach (v13).

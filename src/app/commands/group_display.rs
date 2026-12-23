@@ -3,30 +3,19 @@
 //! extents, 2 that grip and a box round the extents.
 
 use crate::app::OpenCADStudio;
-use std::sync::atomic::{AtomicI16, Ordering};
-
-static MODE: AtomicI16 = AtomicI16::new(2);
-
-pub(crate) fn group_display_mode() -> i16 {
-    MODE.load(Ordering::Relaxed)
-}
-
-pub(crate) fn set_group_display_mode(mode: i16) {
-    MODE.store(mode.clamp(0, 2), Ordering::Relaxed);
-}
 
 impl OpenCADStudio {
     /// `GROUPDISPLAYMODE [value]`: a value outside 0–2 is refused and
     /// asked for again. Grips already shown keep their look until the
     /// selection is next made, as in the reference.
-    pub(super) fn group_display_setvar(&mut self, value: Option<&str>) {
+    pub(crate) fn group_display_setvar(&mut self, value: Option<&str>) {
         let ask = |app: &mut Self| {
             app.command_line
                 .push_output(&crate::ui::command_line::value_prompt(
                     "GROUPDISPLAYMODE",
-                    &group_display_mode(),
+                    &app.prefs.group_display_mode,
                 ));
-            app.pending_setvar = Some("GROUPDISPLAYMODE".to_string());
+            app.pending.pending_setvar = Some("GROUPDISPLAYMODE".to_string());
         };
         let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
             ask(self);
@@ -34,8 +23,8 @@ impl OpenCADStudio {
         };
         match value.parse::<i16>() {
             Ok(mode @ 0..=2) => {
-                if mode != group_display_mode() {
-                    set_group_display_mode(mode);
+                if mode != self.prefs.group_display_mode {
+                    self.prefs.group_display_mode = mode;
                     self.save_config();
                 }
             }
@@ -52,13 +41,13 @@ impl OpenCADStudio {
     /// `MATCHMODE [value]`: the properties MATCHPROP transfers, a profile
     /// value. Any whole number from 0 is kept as given; anything else is
     /// refused and asked for again.
-    pub(super) fn match_mode_setvar(&mut self, value: Option<&str>) {
+    pub(crate) fn match_mode_setvar(&mut self, value: Option<&str>) {
         use crate::entities::match_props::{match_mode, set_match_mode};
         let ask = |app: &mut Self| {
             let (name, current) = ("MATCHMODE", match_mode());
             app.command_line
                 .push_output(&crate::tf!("Enter new value for {name} <{current}>:"));
-            app.pending_setvar = Some("MATCHMODE".to_string());
+            app.pending.pending_setvar = Some("MATCHMODE".to_string());
         };
         let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
             ask(self);
@@ -73,6 +62,7 @@ impl OpenCADStudio {
         match wrapped.ok_or(()) {
             Ok(mode) => {
                 if mode != match_mode() {
+                    self.prefs.match_mode = mode;
                     set_match_mode(mode);
                     self.save_config();
                 }
@@ -88,13 +78,13 @@ impl OpenCADStudio {
     /// `MEASUREMODE [value]`, a profile setting: 1 starts MEASUREGEOM in
     /// quick measure (its Mode answer). Anything but 0 or 1 is refused and
     /// asked for again.
-    pub(super) fn measure_mode_setvar(&mut self, value: Option<&str>) {
+    pub(crate) fn measure_mode_setvar(&mut self, value: Option<&str>) {
         use crate::modules::draw::inquiry::measuregeom::{quick_default, set_quick_default};
         let ask = |app: &mut Self| {
             let (name, current) = ("MEASUREMODE", u8::from(quick_default()));
             app.command_line
                 .push_output(&crate::tf!("Enter new value for {name} <{current}>:"));
-            app.pending_setvar = Some("MEASUREMODE".to_string());
+            app.pending.pending_setvar = Some("MEASUREMODE".to_string());
         };
         let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
             ask(self);
@@ -105,6 +95,7 @@ impl OpenCADStudio {
                 let quick = value == "1";
                 if quick != quick_default() {
                     set_quick_default(quick);
+                    self.prefs.measuregeom_quick = quick;
                     self.save_config();
                 }
             }
@@ -119,13 +110,13 @@ impl OpenCADStudio {
     /// `OFFSETGAPTYPE [value]`, a profile setting: 0 extends, 1 fillets and
     /// 2 chamfers the corners of a polyline offset outward. A value outside
     /// 0–2 is refused and asked for again.
-    pub(super) fn offset_gap_setvar(&mut self, value: Option<&str>) {
+    pub(crate) fn offset_gap_setvar(&mut self, value: Option<&str>) {
         use crate::modules::draw::modify::offset::{gap_type, set_gap_type};
         let ask = |app: &mut Self| {
             let (name, current) = ("OFFSETGAPTYPE", gap_type());
             app.command_line
                 .push_output(&crate::tf!("Enter new value for {name} <{current}>:"));
-            app.pending_setvar = Some("OFFSETGAPTYPE".to_string());
+            app.pending.pending_setvar = Some("OFFSETGAPTYPE".to_string());
         };
         let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
             ask(self);
@@ -134,6 +125,7 @@ impl OpenCADStudio {
         match value.parse::<u8>() {
             Ok(gap @ 0..=2) => {
                 if gap != gap_type() {
+                    self.prefs.offset_gap_type = gap;
                     set_gap_type(gap);
                     self.save_config();
                 }

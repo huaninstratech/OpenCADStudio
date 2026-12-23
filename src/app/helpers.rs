@@ -188,7 +188,10 @@ pub(super) fn drafting_constrain_3d(
 }
 
 /// Constrain `pt` to the nearest polar angle multiple from `base`, measured in
-/// the active UCS plane (identity `xf` = world XY, Z-up).
+/// the active UCS plane (identity `xf` = world XY, Z-up). The point goes
+/// straight onto the ray, as ortho takes it onto its axis: a grid point one
+/// row off a horizontal ray keeps its X, where turning it about `base` would
+/// carry its distance from `base` onto the ray (#4938).
 pub(super) fn polar_constrain(
     pt: glam::DVec3,
     base: glam::DVec3,
@@ -199,18 +202,49 @@ pub(super) fn polar_constrain(
     let b = xf.to_ucs(base);
     let dx = p.x - b.x;
     let dy = p.y - b.y;
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist < 1e-6 {
+    if dx.hypot(dy) < 1e-6 {
         return pt;
     }
     let step = (step_deg as f64).to_radians();
     let angle = dy.atan2(dx);
     let snapped = (angle / step).round() * step;
-    xf.to_wcs(glam::DVec3::new(
-        b.x + dist * snapped.cos(),
-        b.y + dist * snapped.sin(),
-        p.z,
-    ))
+    let (sin, cos) = snapped.sin_cos();
+    let along = dx * cos + dy * sin;
+    xf.to_wcs(glam::DVec3::new(b.x + along * cos, b.y + along * sin, p.z))
+}
+
+/// The dotted polar tracking guide through `base`, shown while `point` sits
+/// on one of its rays: worked in f64 in the active UCS plane, so the guide
+/// runs through the base point at the snapped angle on large-coordinate
+/// drawings too (f32 rounded both, #3963).
+pub(super) fn polar_guide(
+    base: glam::DVec3,
+    point: glam::DVec3,
+    step_deg: f32,
+    xf: &UcsXform,
+) -> Option<crate::scene::WireModel> {
+    let delta = xf.to_ucs(point) - xf.to_ucs(base);
+    let step = (step_deg as f64).to_radians();
+    if step <= 1e-6 || delta.truncate().length() <= 1e-9 {
+        return None;
+    }
+    let angle = delta.y.atan2(delta.x);
+    let snapped = (angle / step).round() * step;
+    if (snapped - angle).abs() >= 1e-6 {
+        return None;
+    }
+    let dir = xf.vec_to_wcs(glam::DVec3::new(snapped.cos(), snapped.sin(), 0.0)) * 1e5;
+    let (from, to) = (base - dir, base + dir);
+    let mut guide = crate::scene::WireModel::solid_f64(
+        "__polar_guide__".into(),
+        vec![from.to_array(), to.to_array()],
+        [0.2, 0.7, 0.9, 0.6],
+        false,
+    );
+    guide.set_dash_pattern(0.8, [0.5, -0.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    guide.aabb = crate::scene::WireModel::UNBOUNDED_AABB;
+    guide.plinegen = true;
+    Some(guide)
 }
 
 /// Return the polar-constrained point while its ray is engaged.
@@ -292,224 +326,13 @@ pub(super) fn axis_lock_apply(pt: glam::DVec3, base: glam::DVec3, dir: glam::DVe
 
 // ── Clipboard / selection helpers ──────────────────────────────────────────
 
-/// Copy/paste anchor: the lower-left corner of the bounding box that encloses
-/// every copied entity. Standard clipboard behaviour puts this corner under the
-/// cursor at paste time, so the whole selection drops down-and-right of the pick.
-///
-/// Unions each entity's own bounding box (O(entities)) rather than averaging
-/// every tessellated wire vertex, which cost O(total geometry) and stalled a
-/// whole-drawing copy. The per-entity `min` corners give the exact enclosing
-/// box's lower-left.
-///
-/// A block reference's own `bounding_box()` is only its insertion point, which
-/// can lie far from what it draws (a block drawn in survey coordinates and
-/// inserted at their negative), so references are measured through their block
-/// definition instead.
-pub(super) fn entities_lower_left_by_bbox(
-    doc: &document::Document,
-    handles: &[document::Handle],
-) -> glam::DVec3 {
-    let mut blocks = rustc_hash::FxHashMap::default();
-    let mut min = glam::DVec3::splat(f64::INFINITY);
-    let mut any = false;
-    for &h in handles {
-        let Some(e) = doc.get_entity(h) else { continue };
-        let bb = match e {
-            document::EntityType::Insert(insert) => insert_bounds(doc, insert, &mut blocks, 0)
-                .unwrap_or_else(|| e.as_entity().bounding_box()),
-            _ => e.as_entity().bounding_box(),
-        };
-        let lo = glam::DVec3::new(bb.min.x, bb.min.y, bb.min.z);
-        if lo.x.is_finite() && lo.y.is_finite() && lo.z.is_finite() {
-            min = min.min(lo);
-            any = true;
-        }
-    }
-    if any {
-        min
-    } else {
-        glam::DVec3::ZERO
-    }
-}
-
-type BlockBounds = rustc_hash::FxHashMap<String, Option<document::types::BoundingBox3D>>;
-
-/// Box enclosing every listed entity, measured through block definitions so a
-/// reference contributes what it draws and not just its insertion point.
-pub(crate) fn entities_bounds(
-    doc: &document::Document,
-    handles: &[document::Handle],
-) -> Option<document::types::BoundingBox3D> {
-    let mut blocks = rustc_hash::FxHashMap::default();
-    let mut out: Option<document::types::BoundingBox3D> = None;
-    for &handle in handles {
-        let Some(entity) = doc.get_entity(handle) else {
-            continue;
-        };
-        let bb = match entity {
-            document::EntityType::Insert(insert) => {
-                insert_bounds(doc, insert, &mut blocks, 0).unwrap_or_default()
-            }
-            _ => {
-                let (lo, hi) = crate::scene::convert::tess::entity_bounds(entity);
-                document::types::BoundingBox3D::new(
-                    document::types::Vector3::new(lo[0], lo[1], lo[2]),
-                    document::types::Vector3::new(hi[0], hi[1], hi[2]),
-                )
-            }
-        };
-        if is_default_box(&bb) {
-            continue;
-        }
-        include(&mut out, bb.min);
-        include(&mut out, bb.max);
-    }
-    out
-}
-
-/// Nesting deeper than this is treated as a cycle.
-const MAX_BLOCK_NESTING: usize = 32;
-
-/// World box of a block reference: its block's box (relative to the block's
-/// base point) carried through the reference's transform for every MINSERT
-/// cell, plus its attributes. `None` when nothing in it can be measured.
-fn insert_bounds(
-    doc: &document::Document,
-    insert: &document::entities::Insert,
-    blocks: &mut BlockBounds,
-    depth: usize,
-) -> Option<document::types::BoundingBox3D> {
-    let mut out = None;
-    if let Some(local) = block_bounds(doc, &insert.block_name, blocks, depth) {
-        // MINSERT cells differ only in their insertion point and the grid is
-        // affine, so the four corner cells span the whole array.
-        let cells = if insert.is_minsert() {
-            let points = insert.array_points();
-            let columns = (insert.column_count as usize).max(1);
-            [
-                0,
-                columns - 1,
-                points.len().saturating_sub(columns),
-                points.len().saturating_sub(1),
-            ]
-            .iter()
-            .filter_map(|&k| points.get(k).copied())
-            .collect::<Vec<_>>()
-        } else {
-            vec![insert.insert_point]
-        };
-        let mut placed = insert.clone();
-        for cell in cells {
-            placed.insert_point = cell;
-            let transform = placed.get_transform();
-            for corner in box_corners(&local) {
-                include(&mut out, transform.apply(corner));
-            }
-        }
-    }
-    for attribute in &insert.attributes {
-        let bb = document::Entity::bounding_box(attribute);
-        if !is_default_box(&bb) {
-            include(&mut out, bb.min);
-            include(&mut out, bb.max);
-        }
-    }
-    out
-}
-
-/// World box of one block reference, measured through its definition.
-pub(crate) fn insert_world_bounds(
-    doc: &document::Document,
-    insert: &document::entities::Insert,
-) -> Option<document::types::BoundingBox3D> {
-    insert_bounds(doc, insert, &mut BlockBounds::default(), 0)
-}
-
-/// Box of the named block definition's contents, relative to its base point.
-pub(crate) fn block_definition_bounds(
-    doc: &document::Document,
-    name: &str,
-) -> Option<document::types::BoundingBox3D> {
-    block_bounds(doc, name, &mut BlockBounds::default(), 0)
-}
-
-/// Box of a block definition's contents, relative to its base point. Attribute
-/// definitions are left out: a reference draws its attributes instead.
-fn block_bounds(
-    doc: &document::Document,
-    name: &str,
-    blocks: &mut BlockBounds,
-    depth: usize,
-) -> Option<document::types::BoundingBox3D> {
-    if let Some(known) = blocks.get(name) {
-        return *known;
-    }
-    if depth >= MAX_BLOCK_NESTING {
-        return None;
-    }
-    // Placeholder while measuring, so a block that contains itself ends.
-    blocks.insert(name.to_string(), None);
-    let record = doc.block_records.get(name)?;
-    // The one place the base-point convention lives (dynamic blocks' BASEPOINT
-    // parameter included).
-    let base = crate::scene::render_graph::block_base_point(doc, name);
-    let mut out = None;
-    for &h in &record.entity_handles {
-        let Some(e) = doc.get_entity(h) else { continue };
-        let bb = match e {
-            document::EntityType::AttributeDefinition(_) => continue,
-            document::EntityType::Insert(nested) => {
-                match insert_bounds(doc, nested, blocks, depth + 1) {
-                    Some(bb) => bb,
-                    None => continue,
-                }
-            }
-            _ => e.as_entity().bounding_box(),
-        };
-        if is_default_box(&bb) {
-            continue;
-        }
-        include(&mut out, bb.min - base);
-        include(&mut out, bb.max - base);
-    }
-    blocks.insert(name.to_string(), out);
-    out
-}
-
-/// The all-zero box is `bounding_box()`'s default for entities that do not
-/// measure themselves: it says nothing about where they are.
-fn is_default_box(bb: &document::types::BoundingBox3D) -> bool {
-    bb.min == document::types::Vector3::ZERO && bb.max == document::types::Vector3::ZERO
-}
-
-fn include(out: &mut Option<document::types::BoundingBox3D>, point: document::types::Vector3) {
-    if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
-        return;
-    }
-    match out {
-        Some(bb) => bb.expand_to_include(point),
-        None => *out = Some(document::types::BoundingBox3D::from_point(point)),
-    }
-}
-
-fn box_corners(bb: &document::types::BoundingBox3D) -> [document::types::Vector3; 8] {
-    let (a, b) = (bb.min, bb.max);
-    let v = document::types::Vector3::new;
-    [
-        v(a.x, a.y, a.z),
-        v(b.x, a.y, a.z),
-        v(a.x, b.y, a.z),
-        v(b.x, b.y, a.z),
-        v(a.x, a.y, b.z),
-        v(b.x, a.y, b.z),
-        v(a.x, b.y, b.z),
-        v(b.x, b.y, b.z),
-    ]
-}
+pub(crate) use crate::scene::bounds::{
+    block_definition_bounds, entities_lower_left_by_bbox, insert_world_bounds,
+};
 
 /// Generate the next available auto group name ("*A1", "*A2", …).
 pub(super) fn next_group_auto_name(scene: &crate::scene::Scene) -> String {
-    let existing: rustc_hash::FxHashSet<String> = scene.groups().map(|g| g.name.clone()).collect();
+    let existing: rustc_hash::FxHashSet<String> = scene.session.groups().map(|g| g.name.clone()).collect();
     for n in 1..=9999 {
         let name = format!("*A{n}");
         if !existing.contains(&name) {
@@ -593,35 +416,15 @@ pub(super) fn title_case_word(value: &str) -> String {
 
 // ── Window icon ────────────────────────────────────────────────────────────
 
-/// The window icon, rasterised from the same file every other build target
-/// draws its icon from.
-///
-/// This used to redraw the mark stroke by stroke in code, with the background
-/// colour written out as a literal. The taskbar therefore kept showing whatever
-/// the logo used to be, however many times the logo itself was redrawn — the
-/// one icon in the application that did not come from `assets/logo.svg`.
-///
-/// Returns 32×32 RGBA. A logo that cannot be rendered leaves the window with
-/// the platform default rather than something invented here, which would put
-/// this back where it started.
+/// The window icon, scaled from the same picture every build target draws
+/// its app icon from (`assets/app-icon.png`). Returns 32×32 RGBA; a picture
+/// that cannot be read leaves the window with the platform default.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn build_window_icon() -> Option<Vec<u8>> {
     const W: u32 = 32;
-    static LOGO: &[u8] = include_bytes!("../../assets/logo.svg");
-
-    let tree = resvg::usvg::Tree::from_data(LOGO, &resvg::usvg::Options::default()).ok()?;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(W, W)?;
-    let size = tree.size();
-    // Fit the artwork to the square without distorting it, whatever aspect the
-    // logo happens to have.
-    let scale = (W as f32 / size.width()).min(W as f32 / size.height());
-    let transform = resvg::tiny_skia::Transform::from_translate(
-        (W as f32 - size.width() * scale) / 2.0,
-        (W as f32 - size.height() * scale) / 2.0,
-    )
-    .pre_scale(scale, scale);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    Some(pixmap.take())
+    static ICON: &[u8] = include_bytes!("../../assets/app-icon.png");
+    let icon = image::load_from_memory(ICON).ok()?;
+    Some(icon.resize_exact(W, W, image::imageops::FilterType::Lanczos3).to_rgba8().into_raw())
 }
 
 #[cfg(test)]
@@ -948,6 +751,20 @@ mod clipboard_base_tests {
         let base = base_of_all(&doc);
         assert!(
             base.distance(glam::DVec3::new(100.0, 120.0, 0.0)) < 1e-6,
+            "base {base:?}"
+        );
+    }
+    /// A region with an empty body measures as the all-zero default box,
+    /// which says nothing about where it is: the base stays on the line
+    /// instead of jumping to the origin.
+    #[test]
+    fn empty_region_does_not_pull_the_base_to_the_origin() {
+        let mut doc = doc("", &line((1000.0, 500.0), (1010.0, 500.0)));
+        doc.add_entity(document::EntityType::Region(document::entities::Region::new()))
+            .unwrap();
+        let base = base_of_all(&doc);
+        assert!(
+            base.distance(glam::DVec3::new(1000.0, 500.0, 0.0)) < 1e-6,
             "base {base:?}"
         );
     }

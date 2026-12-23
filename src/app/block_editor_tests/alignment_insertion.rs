@@ -1,6 +1,7 @@
 use super::*;
 use crate::scene::block_orientation_parameter as orientation;
 use glam::DVec3;
+use crate::ui::command_line::CommandLineMsg;
 
 #[test]
 fn block_alignment_insertion_command_paths_refresh_geometry_preserve_history_and_roundtrip() {
@@ -11,7 +12,7 @@ fn block_alignment_insertion_command_paths_refresh_geometry_preserve_history_and
             let i = app.active_tab;
             let def = app.tabs[i].active_block_edit_session().unwrap().br_handle;
             orientation::create(
-                &mut app.tabs[i].scene.document,
+                &mut app.tabs[i].scene.session.document,
                 def,
                 orientation::Kind::Alignment,
                 Vector3::ZERO,
@@ -23,7 +24,7 @@ fn block_alignment_insertion_command_paths_refresh_geometry_preserve_history_and
             let _ = app.dispatch_command("BCLOSE");
             let target = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .add_entity(EntityType::Line(document::entities::Line::from_points(
                     Vector3::new(200., 0., 0.),
                     Vector3::new(200., 100., 0.),
@@ -31,7 +32,7 @@ fn block_alignment_insertion_command_paths_refresh_geometry_preserve_history_and
                 .unwrap();
             app.tabs[i].scene.bump_geometry();
             app.tabs[i].scene.selection.borrow_mut().view.vp_size = (1000., 800.);
-            app.tabs[i].scene.camera.borrow_mut().fit_to_bounds_f64(
+            app.tabs[i].scene.view_state.camera.borrow_mut().fit_to_bounds_f64(
                 DVec3::new(-10., -10., 0.),
                 DVec3::new(220., 110., 0.),
                 1.25,
@@ -55,10 +56,10 @@ fn block_alignment_insertion_command_paths_refresh_geometry_preserve_history_and
             assert!(!preview.is_empty());
             let depth = app.tabs[i].history.undo_stack.len();
             if stale {
-                app.tabs[i].scene.document.remove_entity(target);
+                app.tabs[i].scene.session.document.remove_entity(target);
                 app.tabs[i].scene.bump_geometry();
             }
-            let before = app.tabs[i].scene.document.clone();
+            let before = app.tabs[i].scene.session.document.clone();
             let _ = app.feed_command(crate::command::StepInput::Point(point));
             if !palette {
                 for _ in 0..3 {
@@ -67,7 +68,7 @@ fn block_alignment_insertion_command_paths_refresh_geometry_preserve_history_and
             }
             let insert = app.tabs[i]
                 .scene
-                .document
+                .session.document
                 .entities()
                 .find_map(|entity| match entity {
                     EntityType::Insert(ins)
@@ -96,9 +97,9 @@ fn block_alignment_insertion_command_paths_refresh_geometry_preserve_history_and
                 insert.insert_point
             );
             assert_eq!(app.tabs[i].history.undo_stack.len(), depth + 1);
-            let authored = app.tabs[i].scene.document.clone();
+            let authored = app.tabs[i].scene.session.document.clone();
             app.undo_steps(1);
-            let undone = &app.tabs[i].scene.document;
+            let undone = &app.tabs[i].scene.session.document;
             assert!(undone.get_entity(insert.common.handle).is_none());
             for entity in before.entities() {
                 assert_eq!(undone.get_entity(entity.common().handle), Some(entity));
@@ -111,10 +112,10 @@ fn block_alignment_insertion_command_paths_refresh_geometry_preserve_history_and
             );
             app.redo_steps(1);
             assert_eq!(
-                app.tabs[i].scene.document.get_entity(insert.common.handle),
+                app.tabs[i].scene.session.document.get_entity(insert.common.handle),
                 authored.get_entity(insert.common.handle)
             );
-            assert!(app.tabs[i].scene.document.objects == authored.objects);
+            assert!(app.tabs[i].scene.session.document.objects == authored.objects);
             for extension in ["dwg", "dxf"] {
                 let bytes =
                     crate::io::save_to_bytes(&authored, extension, authored.version).unwrap();
@@ -136,10 +137,10 @@ fn block_alignment_insertion_command_paths_refresh_geometry_preserve_history_and
                 let _ = app.dispatch_command("-INSERT");
                 feed(&mut app, "EDIT_ME");
             }
-            let before = app.tabs[i].scene.document.clone();
+            let before = app.tabs[i].scene.session.document.clone();
             let depth = app.tabs[i].history.undo_stack.len();
-            let _ = app.update(Message::CommandEscape);
-            assert_eq!(app.tabs[i].scene.document, before);
+            let _ = app.update(Message::CommandLine(CommandLineMsg::Escape));
+            assert_eq!(app.tabs[i].scene.session.document, before);
             assert_eq!(app.tabs[i].history.undo_stack.len(), depth);
         }
     }

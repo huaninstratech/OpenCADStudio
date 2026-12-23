@@ -7,6 +7,8 @@ use crate::t;
 use crate::ui::dock::{DOCK_DIVIDER_W, DOCK_FLOAT_BAR_W, RAIL_ICON};
 use iced::widget::{Space, button, canvas, column, container, mouse_area, row, stack, text};
 use iced::{Background, Border, Color, Element, Fill, Length, Theme};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ui::messages::OsWindowMsg;
 
 /// One row of the edge (+) pallet menu: a built-in panel, or a panel a
 /// plugin registered, identified by its numeric dock id and carrying the
@@ -53,7 +55,7 @@ impl OpenCADStudio {
         let mut layers: Vec<Element<'_, Message>> = vec![workspace];
         // Auto-hiding edges draw over the drawing, below floating panels.
         for side in [DockSide::Left, DockSide::Right] {
-            if !self.dock.edge_auto_hide(side) {
+            if !self.dock_ui.dock.edge_auto_hide(side) {
                 continue;
             }
             if let Some(edge) = self.dock_edge(side, tab) {
@@ -74,7 +76,7 @@ impl OpenCADStudio {
         }
         // A docked edge's grab band, over the drawing beside its group.
         for side in [DockSide::Left, DockSide::Right] {
-            if self.dock.edge_auto_hide(side) || !self.dock_edge_expanded(side) {
+            if self.dock_ui.dock.edge_auto_hide(side) || !self.dock_edge_expanded(side) {
                 continue;
             }
             let Some(gi) = self.dock_shown_group(side) else {
@@ -101,9 +103,9 @@ impl OpenCADStudio {
                 .into(),
             );
         }
-        let movement = self.dock_drag.and_then(|d| d.movement());
-        for f in &self.dock.floating {
-            if !self.dock_panel_visible(f.id) {
+        let movement = self.dock_ui.dock_drag.and_then(|d| d.movement());
+        for f in &self.dock_ui.dock.floating {
+            if !self.dock_panel_visible(f.id) || self.grading_editor_behind(f.id) {
                 continue;
             }
             // A floating pallet being dragged moves itself: it draws where it
@@ -121,47 +123,40 @@ impl OpenCADStudio {
             };
             layers.push(self.floating_panel(f, tab));
         }
-        // An open pallet menu hangs beside its edge's + button, over a
-        // catcher that closes it on any click elsewhere.
-        if let Some(side) = self.dock_edge_menu {
+        // An open pallet menu hangs beside its edge's + button; a click
+        // anywhere else closes it.
+        if let Some(side) = self.dock_ui.dock_edge_menu {
             if !self.dock_visible_groups(side).is_empty() {
                 // Checked = open and docked on this edge.
                 let checked = self.pallet_menu_entries(side, tab);
                 let (_, plus_top) = self.dock_strip_layout(side);
-                let items = dock_edge_menu_items(side, &checked, self.dock.strip_names);
-                let menu_w = crate::ui::kit::menu::width(&items);
+                let items = dock_edge_menu_items(side, &checked, self.dock_ui.dock.strip_names);
+                let (ww, wh) = self.dock_workspace_size();
+                let menu_w = crate::ui::kit::menu::popup_width(&items, wh);
                 let strip = crate::ui::dock::DOCK_STRIP_W;
                 let gap = crate::ui::style::kit_metrics::TOOL_GAP;
                 let x = match side {
                     crate::app::config::DockSide::Left => strip + gap,
                     crate::app::config::DockSide::Right => {
-                        self.dock_workspace_size().0 - strip - menu_w - gap
+                        ww - strip - menu_w - gap
                     }
                 };
-                layers.push(
-                    mouse_area(Space::new().width(Fill).height(Fill))
-                        .on_press(Message::Dock(crate::ui::dock::DockMsg::EdgeMenu(None)))
-                        .on_right_press(Message::Dock(crate::ui::dock::DockMsg::EdgeMenu(None)))
-                        .into(),
-                );
                 let menu_h = crate::ui::kit::menu::height(&items);
                 let y = crate::ui::dock::strip_menu_top(
-                    self.dock_edge_menu_y.unwrap_or(plus_top),
+                    self.dock_ui.dock_edge_menu_y.unwrap_or(plus_top),
                     menu_h,
-                    self.dock_workspace_size().1,
+                    wh,
                 );
-                layers.push(place_at(crate::ui::kit::menu::view(items), x.max(0.0), y));
+                layers.push(crate::ui::kit::menu::popup_at(
+                    items,
+                    iced::Point::new(x.max(0.0), y),
+                    iced::Size::new(ww, wh),
+                    Message::Dock(crate::ui::dock::DockMsg::EdgeMenu(None)),
+                ));
             }
         }
-        // An open floating title-bar menu, over its own click catcher.
+        // An open floating title-bar menu; a click anywhere else closes it.
         if let Some(menu) = self.dock_float_menu_overlay() {
-            let close = Message::Dock(crate::ui::dock::DockMsg::FloatMenu(None));
-            layers.push(
-                mouse_area(Space::new().width(Fill).height(Fill))
-                    .on_press(close.clone())
-                    .on_right_press(close)
-                    .into(),
-            );
             layers.push(menu);
         }
         // While a panel is dragged, preview where it lands, then cover
@@ -186,13 +181,13 @@ impl OpenCADStudio {
             .into();
         use crate::ui::dock::DockDrag;
         let capturing =
-            self.dock_drag.is_some() || self.xref_col_drag.is_some() || self.xref_split_drag;
+            self.dock_ui.dock_drag.is_some() || self.xref_ui.xref_col_drag.is_some() || self.xref_ui.xref_split_drag;
         let mut capture = mouse_area(workspace);
         if capturing {
             capture = capture
                 .on_move(move |p| Message::Dock(crate::ui::dock::DockMsg::DragMove(p)))
                 .on_release(Message::Dock(crate::ui::dock::DockMsg::DragRelease))
-                .interaction(match self.dock_drag {
+                .interaction(match self.dock_ui.dock_drag {
                     Some(DockDrag::FloatSize { edge, .. }) => edge.interaction(),
                     Some(DockDrag::Split { .. }) => iced::mouse::Interaction::ResizingVertically,
                     Some(DockDrag::Move { .. } | DockDrag::QuickProperties) => {
@@ -202,7 +197,13 @@ impl OpenCADStudio {
                     _ => iced::mouse::Interaction::ResizingHorizontally,
                 });
         }
-        capture.into()
+        // Named, so a pallet window's drag can find where the workspace is
+        // in the main window (`workspace_origin`).
+        container(capture)
+            .id(iced::widget::Id::new(super::DOCK_WORKSPACE_ID))
+            .width(Fill)
+            .height(Fill)
+            .into()
     }
 
     /// The edge (+) pallet menu rows for one edge: built-ins first in their
@@ -223,7 +224,7 @@ impl OpenCADStudio {
                     || edit_session
             })
             .map(|p| {
-                let here = self.dock.location(*p).map(|(s, _)| s) == Some(side);
+                let here = self.dock_ui.dock.location(*p).map(|(s, _)| s) == Some(side);
                 (MenuPanel::Builtin(*p), here && self.dock_panel_visible(*p))
             })
             .collect();
@@ -231,7 +232,7 @@ impl OpenCADStudio {
         // menu's toggle needs. `plugin_panel_by_num` is num -> id; one
         // reverse pass hands each row its number.
         let num_by_id: std::collections::HashMap<&str, u32> = self
-            .plugin_panel_by_num
+            .plugins.plugin_panel_by_num
             .iter()
             .map(|(num, id)| (id.as_str(), *num))
             .collect();
@@ -240,7 +241,7 @@ impl OpenCADStudio {
             .iter()
             .filter_map(|(id, state)| {
                 let num = *num_by_id.get(id.as_str())?;
-                let here = self.dock.location(PanelId::Plugin(num)).map(|(s, _)| s) == Some(side);
+                let here = self.dock_ui.dock.location(PanelId::Plugin(num)).map(|(s, _)| s) == Some(side);
                 Some((
                     num,
                     state.def.title.clone(),
@@ -277,7 +278,7 @@ impl OpenCADStudio {
         side: crate::app::config::DockSide,
         tab: &'a DocumentTab,
     ) -> Option<Element<'a, Message>> {
-        if self.dock.edge_auto_hide(side) {
+        if self.dock_ui.dock.edge_auto_hide(side) {
             self.dock_shown_group(side)?;
             return Some(
                 Space::new()
@@ -299,7 +300,7 @@ impl OpenCADStudio {
         let strip = self.dock_icon_strip(side);
         let column_el = self.dock_edge_expanded(side).then(|| {
             let width = self.dock_group_width(side, gi);
-            let group = &self.dock.groups(side)[gi];
+            let group = &self.dock_ui.dock.groups(side)[gi];
             let mut layers: Vec<Element<'_, Message>> = Vec::new();
             let mut prev: Option<usize> = None;
             for (pos, id) in group.panels.iter().enumerate() {
@@ -308,7 +309,7 @@ impl OpenCADStudio {
                 }
                 if let Some(upper) = prev {
                     let active = matches!(
-                        self.dock_drag,
+                        self.dock_ui.dock_drag,
                         Some(crate::ui::dock::DockDrag::Split { side: s, group, upper: u, .. })
                             if s == side && group == gi && u == upper
                     );
@@ -367,13 +368,13 @@ impl OpenCADStudio {
         };
         use crate::ui::style::{chrome, kit_metrics as km};
         let (layout, plus_top) = self.dock_strip_layout(side);
-        let names = self.dock.strip_names;
+        let names = self.dock_ui.dock.strip_names;
         // Only a group actually on screen is marked as open: on an
         // auto-hiding edge nothing is, until a group is revealed.
         let shown = self
             .dock_shown_group(side)
             .filter(|_| self.dock_edge_expanded(side));
-        let movement = self.dock_drag.and_then(|d| d.movement());
+        let movement = self.dock_ui.dock_drag.and_then(|d| d.movement());
         let move_target = movement.and_then(|(_, _, target)| target);
         let dragging = move_target.is_some();
         // While a pallet or group is moved the cursor stays a closed hand,
@@ -402,7 +403,7 @@ impl OpenCADStudio {
         for (n, &gi) in groups.iter().enumerate() {
             let is_open = shown == Some(gi);
             let lit =
-                target_group == Some(gi) || (!dragging && self.dock_grip_lit == Some((side, gi)));
+                target_group == Some(gi) || (!dragging && self.dock_ui.dock_grip_lit == Some((side, gi)));
             let group_dragged =
                 dragging && movement.is_some_and(|(_, group, _)| group == Some((side, gi)));
             let panels = self.dock_group_visible(side, gi);
@@ -462,7 +463,7 @@ impl OpenCADStudio {
                 // so hover reaches the neighbouring group.
                 let pad_top = if k == 0 { STRIP_PAD } else { 0.0 };
                 let pad_bottom = if k + 1 == count { STRIP_PAD } else { 0.0 };
-                let hovered = !dragging && self.dock_icon_hover == Some(id);
+                let hovered = !dragging && self.dock_ui.dock_icon_hover == Some(id);
                 let cell = container(container(content).width(Fill).height(Length::Fixed(cell_h)))
                     .padding(iced::Padding {
                         top: pad_top,
@@ -475,8 +476,13 @@ impl OpenCADStudio {
                         background: hovered.then(|| Background::Color(chrome::hover(theme))),
                         ..Default::default()
                     });
+                // The press starts a drag whose capture layer comes with the
+                // next frame; a release arriving with the press (a scripted
+                // click) would miss it and leave the drag behind, so the
+                // icon hears its own release too.
                 let cell = mouse_area(cell)
                     .on_press(Message::Dock(DockMsg::IconPress(id)))
+                    .on_release(Message::Dock(DockMsg::DragRelease))
                     .on_right_press(Message::Dock(DockMsg::EdgeMenuAtPointer(side)))
                     .on_enter(Message::Dock(DockMsg::Hover(id)))
                     .on_exit(Message::Dock(DockMsg::HoverEnd(id)))
@@ -505,7 +511,7 @@ impl OpenCADStudio {
             .on_exit(Message::Dock(DockMsg::GripHoverEnd(side, gi)));
             // The band takes a press, and shows the open hand, only once it
             // has lit; until then a press goes to the tab under it.
-            let grip_ready = !moving && self.dock_grip_lit == Some((side, gi));
+            let grip_ready = !moving && self.dock_ui.dock_grip_lit == Some((side, gi));
             let band = if moving {
                 band.interaction(iced::mouse::Interaction::Grabbing)
             } else if grip_ready {
@@ -580,10 +586,17 @@ impl OpenCADStudio {
         .width(Length::Fixed(DOCK_STRIP_W - km::line()))
         .height(Length::Fixed(STRIP_PLUS_H))
         .padding(0);
-        // The tabs clip above the +, so overflowing ones never push it away.
-        let tabs = container(column(items))
-            .height(Length::Fixed(plus_top - STRIP_PLUS_GAP))
-            .clip(true);
+        // The tabs end above the +, so overflowing ones never push it away;
+        // they scroll instead, with a thin bar (#4737).
+        let tabs = iced::widget::scrollable(column(items))
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                iced::widget::scrollable::Scrollbar::new()
+                    .width(STRIP_SCROLLBAR_W)
+                    .scroller_width(STRIP_SCROLLBAR_W),
+            ))
+            .on_scroll(move |v| Message::Dock(DockMsg::StripScroll(side, v.absolute_offset().y)))
+            .width(Length::Fixed(DOCK_STRIP_W))
+            .height(Length::Fixed(plus_top - STRIP_PLUS_GAP));
         let strip = column![
             tabs,
             Space::new().height(STRIP_PLUS_GAP),
@@ -625,38 +638,48 @@ impl OpenCADStudio {
         floating: bool,
         tab: &'a DocumentTab,
     ) -> Element<'a, Message> {
+        crate::ui::panel_focus::panel_scope(id, self.panel_content(id, width, floating, tab))
+    }
+
+    fn panel_content<'a>(
+        &'a self,
+        id: crate::ui::dock::PanelId,
+        width: f32,
+        floating: bool,
+        tab: &'a DocumentTab,
+    ) -> Element<'a, Message> {
         let chrome = crate::ui::dock::Chrome {
-            auto_collapse: self.dock.auto_hides(id),
+            auto_collapse: self.dock_ui.dock.auto_hides(id),
             floating,
-            title_hovered: self.dock_title_hover == Some(id),
+            title_hovered: self.dock_ui.dock_title_hover == Some(id),
         };
         match id {
             crate::ui::dock::PanelId::Properties => tab.properties.view(width, chrome),
             crate::ui::dock::PanelId::GraphicAttributes => {
                 crate::ui::window::graphic_attributes::view(
-                    &self.graphic_attributes,
+                    &self.palettes.graphic_attributes,
                     &tab.scene,
                     &tab.properties,
                     width,
                     chrome,
-                    self.dock
+                    self.dock_ui.dock
                         .location(id)
                         .map_or(crate::app::config::DockSide::Right, |(side, _)| side),
                     matches!(
-                        self.color_picker.as_ref().map(|picker| &picker.target),
+                        self.colors.color_picker.as_ref().map(|picker| &picker.target),
                         Some(crate::app::ColorPickTarget::Gradient(_))
                     ),
                 )
             }
             crate::ui::dock::PanelId::AuthoringPalettes => {
                 crate::ui::window::authoring_palettes::view(
-                    self.authoring_palette_tab,
+                    self.palettes.authoring_palette_tab,
                     width,
                     chrome,
                     self.visibility_placement_error(),
                     self.point_parameter_placement_error(),
                     self.parameter_placement_error("FLIP"),
-                    if self.block_editor_preferences.action_bars {
+                    if self.prefs.block_editor.action_bars {
                         Some("Use the Lookup parameter action bar, or set BACTIONBARMODE to 0.")
                     } else {
                         self.lookup_table_error()
@@ -677,7 +700,7 @@ impl OpenCADStudio {
                     Some(session) => (
                         session.br_handle,
                         crate::scene::block_parameters_manager::rows(
-                            &tab.scene.document,
+                            &tab.scene.session.document,
                             session.br_handle,
                         ),
                     ),
@@ -692,21 +715,21 @@ impl OpenCADStudio {
                 )
             }
             crate::ui::dock::PanelId::BlockPalette => {
-                crate::ui::window::block_palette::view(&self.block_palette, width, chrome)
+                crate::ui::window::block_palette::view(&self.block_dialogs.block_palette, width, chrome)
             }
             crate::ui::dock::PanelId::ToolPalettes => crate::ui::window::tool_palettes::view(
-                &self.tool_palettes,
-                &tab.scene.document,
-                &tab.scene.selected,
+                &self.tool_ui.tool_palettes,
+                &tab.scene.session.document,
+                &tab.scene.session.selection_set.selected,
                 width,
                 chrome,
             ),
             crate::ui::dock::PanelId::ExternalReferences => {
-                self.xref_manager
-                    .view(width, chrome, tab.xref_missing, &tab.scene.document)
+                self.xref_ui.xref_manager
+                    .view(width, chrome, tab.xref_missing, &tab.scene.session.document)
             }
             crate::ui::dock::PanelId::Browser => crate::ui::window::browser::view(
-                &tab.scene.document,
+                &tab.scene.session.document,
                 tab.sketch_session
                     .as_ref()
                     .map(|session| session.name.as_str()),
@@ -714,10 +737,10 @@ impl OpenCADStudio {
                 chrome,
             ),
             crate::ui::dock::PanelId::NodeGraph => {
-                tab.graph.panel(width, chrome, self.node_graph_links)
+                tab.graph.panel(width, chrome, self.prefs.node_graph_links)
             }
             crate::ui::dock::PanelId::BricscadVisibility => crate::ui::window::bricscad_visibility::view(
-                &self.bricscad_visibility,
+                &self.palettes.bricscad_visibility,
                 self.bricscad_visibility_model(tab),
                 width,
                 chrome,
@@ -726,62 +749,96 @@ impl OpenCADStudio {
                 crate::ui::window::ifc_tree::view(&tab.scene.ifc_tree, width, chrome)
             }
             crate::ui::dock::PanelId::Count => crate::ui::window::count_palette::view(
-                &self.count_palette,
+                &self.palettes.count_palette,
                 tab.count.as_ref(),
-                &tab.scene.document,
+                &tab.scene.session.document,
                 tab.id,
-                tab.scene.geometry_epoch,
+                tab.scene.epochs.geometry_epoch,
                 width,
                 chrome,
             ),
             crate::ui::dock::PanelId::GeometryCleanup => crate::ui::window::geometry_cleanup::view(
-                &self.geometry_cleanup,
+                &self.palettes.geometry_cleanup,
                 tab.id,
                 width,
                 chrome,
             ),
+            crate::ui::dock::PanelId::SurfaceExplorer => {
+                crate::ui::window::surface_explorer::view(&self.palettes.surface_explorer, tab.id, width, chrome)
+            }
+            crate::ui::dock::PanelId::QuickProfile => {
+                crate::ui::window::quick_profile::view(&self.palettes.quick_profile, tab.id, width, chrome)
+            }
+            crate::ui::dock::PanelId::NamedSelections => {
+                crate::ui::window::named_selections::view(&self.palettes.named_selections, width, chrome)
+            }
             crate::ui::dock::PanelId::PointCloudManager => crate::ui::window::pc_manager::view(
-                &self.pc_manager,
-                &tab.scene.document,
+                &self.palettes.pc_manager,
+                &tab.scene.session.document,
                 &tab.scene.selected_handles_in_order(),
                 width,
                 chrome,
             ),
             crate::ui::dock::PanelId::SheetSetManager => {
-                crate::ui::window::sheet_set::view(&self.sheet_set, width, chrome)
+                crate::ui::window::sheet_set::view(&self.sheet_sets.sheet_set, width, chrome)
+            }
+            crate::ui::dock::PanelId::Files => {
+                crate::ui::window::files_palette::view(&self.palettes.files_palette, width, chrome)
             }
             crate::ui::dock::PanelId::Layers => {
                 let active_vp = tab
                     .scene
-                    .active_viewport
-                    .filter(|_| tab.scene.current_layout != "Model");
+                    .session.active_viewport
+                    .filter(|_| tab.scene.session.current_layout != "Model");
+                let document = &tab.scene.session.document;
+                let plot_styles = (!document.header.plotstyle_mode)
+                    .then(|| crate::app::properties::plot_style_entries(document).unwrap_or(&[]));
                 tab.layers.view_panel(
-                    self.layer_name_col_w,
-                    &self.layer_col_w,
+                    self.layer_manager.layer_name_col_w,
+                    &self.layer_manager.layer_col_w,
                     width,
                     chrome,
                     active_vp,
+                    plot_styles,
                 )
             }
             crate::ui::dock::PanelId::Laywalk => self.layer_walk_view(tab, width, chrome),
             crate::ui::dock::PanelId::QuickCalc => self.quick_calc_view(tab, width, chrome),
+            crate::ui::dock::PanelId::DesignCenter => match self.dialogs.design_center.as_ref() {
+                Some(state) => crate::ui::window::design_center::view(state, width, chrome),
+                None => iced::widget::Space::new().into(),
+            },
             crate::ui::dock::PanelId::Assistant => self.assistant_view(width, chrome),
+            crate::ui::dock::PanelId::CreatePoints => {
+                let groups: Vec<(String, usize)> = crate::app::commands::point_tools::point_groups(&tab.scene.session.document)
+                    .into_iter()
+                    .map(|g| (g.0, g.2.len()))
+                    .collect();
+                crate::ui::points_menu::view(&self.palettes.points_menu, &groups, width, chrome)
+            }
+            crate::ui::dock::PanelId::TraverseEditor => crate::ui::traverse_editor::view(&self.palettes.traverse, width, chrome),
+            crate::ui::dock::PanelId::ParcelLayoutTools => crate::ui::window::parcel_dialogs::view_layout_panel(&self.palettes.parcel_layout, width, chrome),
+            crate::ui::dock::PanelId::ParcelLayoutParameters => crate::ui::window::parcel_dialogs::view_layout_parameters(&self.palettes.parcel_layout, width, chrome),
+            crate::ui::dock::PanelId::GradingTools => self.grading_tools_view(tab, width, chrome),
+            crate::ui::dock::PanelId::GradingVolumeTools => self.grading_volume_view(tab, width, chrome),
+            crate::ui::dock::PanelId::GradingEditor => self.grading_editor_view(tab, width, chrome),
+            crate::ui::dock::PanelId::GradingElevationEditor => self.grading_elevations_view(tab, width, chrome),
             crate::ui::dock::PanelId::CommandHistory => {
                 self.command_line
-                    .history_panel(&self.history_content, width, chrome)
+                    .history_panel(&self.command_line_ui.history_content, width, chrome)
             }
             crate::ui::dock::PanelId::Plugin(num) => {
                 // A plugin body sizes to its content; the pallet's width
                 // makes it fill and reflow with the group (#3649).
                 let body: Element<'a, Message> = if let Some(panel_id) =
-                    self.plugin_panel_by_num.get(&num)
+                    self.plugins.plugin_panel_by_num.get(&num)
                 {
                     if let Some(state) = self.plugin_panels.get(panel_id) {
                         // A panel may own a scene AND a widget surface side
                         // by side (finding F1): the widget view wins the
                         // body when present, then the scene canvas, then
                         // the exact legacy tree.
-                        let widget_ui = self.panel_widget_ui.get(panel_id);
+                        let widget_ui = self.plugin_ui.panel_widget_ui.get(panel_id);
                         if let (Some(owner), Some(table)) = (
                             state.owner_plugin_id.as_deref(),
                             state
@@ -789,7 +846,7 @@ impl OpenCADStudio {
                                 .as_deref()
                                 .and_then(|owner| self.panel_surfaces.table(owner, panel_id)),
                         ) {
-                            let table_ui = self.panel_table_ui.get(panel_id);
+                            let table_ui = self.plugin_ui.panel_table_ui.get(panel_id);
                             crate::ui::window::plugin_tables::table_view(
                                 owner, panel_id, table, table_ui,
                             )
@@ -843,7 +900,7 @@ impl OpenCADStudio {
         tab: &'a DocumentTab,
     ) -> Element<'a, Message> {
         let panel = self.panel_body(id, width, false, tab);
-        if !self.dock.edge_auto_hide(side) {
+        if !self.dock_ui.dock.edge_auto_hide(side) {
             return panel;
         }
         let divider = dock_divider(id, side);
@@ -868,8 +925,24 @@ impl OpenCADStudio {
             bar_left,
             hidden,
         } = self.dock_float_frame(f);
-        let hovered = self.dock_title_hover == Some(f.id);
-        let bar = floating_title_bar(f.id, self.dock.auto_collapse(f.id), bar_left, hovered);
+        let hovered = self.dock_ui.dock_title_hover == Some(f.id);
+        let side = if bar_left {
+            crate::app::config::DockSide::Left
+        } else {
+            crate::app::config::DockSide::Right
+        };
+        let bar = floating_title_bar(
+            f.id,
+            self.dock_ui.dock.auto_collapse(f.id),
+            bar_left,
+            hovered,
+            BarActions {
+                press: Message::Dock(DockMsg::DockGrab(f.id)),
+                menu: Message::Dock(DockMsg::FloatMenu(Some(f.id))),
+                // Double-click docks it against the edge its title bar faces.
+                double_click: Message::Dock(DockMsg::DockTo(f.id, side)),
+            },
+        );
         let content: Element<'_, Message> = if hidden {
             bar
         } else {
@@ -926,7 +999,7 @@ impl OpenCADStudio {
         let (ww, wh) = self.dock_workspace_size();
         // The bar keeps its side; only a drag against an edge moves it.
         let bar_left = f.bar == crate::app::config::DockSide::Left;
-        let hidden = self.dock.auto_collapse(f.id) && self.dock_peek != Some(f.id);
+        let hidden = self.dock_ui.dock.auto_collapse(f.id) && self.dock_ui.dock_peek != Some(f.id);
         // A hidden panel keeps its title bar where it sits when shown.
         let x = if hidden && !bar_left { f.x + f.w } else { f.x };
         let frame = FloatFrame {
@@ -949,8 +1022,8 @@ impl OpenCADStudio {
     fn dock_float_menu_overlay(&self) -> Option<Element<'_, Message>> {
         use crate::app::config::DockSide;
         use crate::ui::dock::DockMsg;
-        let id = self.dock_float_menu?;
-        let f = self.dock.float_rect(id)?;
+        let id = self.dock_ui.dock_float_menu?;
+        let f = self.dock_ui.dock.float_rect(id)?;
         if !self.dock_panel_visible(id) {
             return None;
         }
@@ -958,8 +1031,8 @@ impl OpenCADStudio {
         let frame = self.dock_float_frame(f);
         // Where the right-click happened, in the workspace.
         let at = iced::Point::new(
-            frame.bar_x(f) + self.dock_float_menu_at.x,
-            frame.y + self.dock_float_menu_at.y,
+            frame.bar_x(f) + self.dock_ui.dock_float_menu_at.x,
+            frame.y + self.dock_ui.dock_float_menu_at.y,
         );
         use crate::ui::kit::menu::{self, Item, Mark};
         #[allow(unused_mut)]
@@ -968,7 +1041,7 @@ impl OpenCADStudio {
                 t!("Allow docking"),
                 Message::Dock(DockMsg::FloatDockingToggle(id)),
             )
-            .mark(Mark::Check(f.docking)),
+            .mark(Mark::Check(self.dock_ui.dock.docking(id))),
             Item::Separator,
             Item::new(
                 t!("Dock left"),
@@ -979,25 +1052,96 @@ impl OpenCADStudio {
                 Message::Dock(DockMsg::DockTo(id, DockSide::Right)),
             ),
         ];
-        // Desktop: the pallet can leave the main window, onto another monitor.
+        // Where no drag can take it out of the main window (native Wayland
+        // without `xdg-toplevel-drag-v1`), the menu does.
         #[cfg(not(target_arch = "wasm32"))]
-        items.push(
-            Item::new(
-                t!("Open in its own window"),
-                Message::Dock(DockMsg::Detach(id)),
-            )
-            .icon(crate::ui::icons::DETACH),
-        );
+        if !crate::app::tool_windows::can_drag_dock() && !self.windows.wayland_toplevel_drag {
+            items.push(
+                Item::new(
+                    t!("Open in its own window"),
+                    Message::Dock(DockMsg::Detach(id)),
+                )
+                .icon(crate::ui::icons::DETACH),
+            );
+        }
         // At the pointer, kept inside the workspace.
-        let (menu_w, menu_h) = (menu::width(&items), menu::height(&items));
-        let menu_x = if at.x + menu_w <= ww {
-            at.x
-        } else {
-            at.x - menu_w
-        };
-        let menu_x = menu_x.clamp(0.0, (ww - menu_w).max(0.0));
-        let menu_y = at.y.min(wh - menu_h).max(0.0);
-        Some(place_at(menu::view(items), menu_x, menu_y))
+        Some(menu::popup_at(
+            items,
+            at,
+            iced::Size::new(ww, wh),
+            Message::Dock(DockMsg::FloatMenu(None)),
+        ))
+    }
+
+    /// The title bar of pallet `panel`'s window of its own `window`: the bar
+    /// a floating pallet has, on the left. A press drags the window (back
+    /// into the main window to dock or float there), a double-click floats
+    /// the pallet in the main window and a right-click opens its menu.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn pallet_window_bar(
+        &self,
+        window: iced::window::Id,
+        panel: crate::ui::dock::PanelId,
+    ) -> Element<'static, Message> {
+        use crate::ui::dock::DockMsg;
+        let bar = floating_title_bar(
+            panel,
+            self.dock_ui.dock.auto_collapse(panel),
+            true,
+            self.dock_ui.dock_title_hover == Some(panel),
+            BarActions {
+                press: Message::Dock(DockMsg::WindowBarPress(window)),
+                menu: Message::Dock(DockMsg::WindowMenu(Some(window))),
+                double_click: Message::Dock(DockMsg::WindowBarDoubleClick(window)),
+            },
+        );
+        container(bar)
+            .id(iced::widget::Id::new(super::PALLET_WINDOW_BAR_ID))
+            .height(Fill)
+            .into()
+    }
+
+    /// The open title-bar menu of pallet window `window` (sized `placement`)
+    /// over a catcher that closes it: Allow docking, Dock left, Dock right
+    /// and Float in main window. `None` while it is closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn pallet_window_menu(
+        &self,
+        window: iced::window::Id,
+        panel: crate::ui::dock::PanelId,
+        placement: crate::app::tool_windows::WindowPlacement,
+    ) -> Option<Element<'_, Message>> {
+        use crate::app::config::DockSide;
+        use crate::ui::dock::DockMsg;
+        use crate::ui::kit::menu::{self, Item, Mark};
+        if self.dock_ui.dock_window_menu != Some(window) {
+            return None;
+        }
+        let items = vec![
+            Item::new(
+                t!("Allow docking"),
+                Message::Dock(DockMsg::FloatDockingToggle(panel)),
+            )
+            .mark(Mark::Check(self.dock_ui.dock.docking(panel))),
+            Item::Separator,
+            Item::new(
+                t!("Dock left"),
+                Message::Dock(DockMsg::DockTo(panel, DockSide::Left)),
+            ),
+            Item::new(
+                t!("Dock right"),
+                Message::Dock(DockMsg::DockTo(panel, DockSide::Right)),
+            ),
+            Item::new(t!("Float in main window"), Message::OsWindow(OsWindowMsg::Return(window))),
+        ];
+        // At the pointer (the bar is the window's left edge), kept inside
+        // the window.
+        Some(menu::popup_at(
+            items,
+            self.dock_ui.dock_float_menu_at,
+            iced::Size::new(placement.w, placement.h),
+            Message::Dock(DockMsg::WindowMenu(None)),
+        ))
     }
 
     /// The live drop preview for dragged panel `id`: a tint over the target
@@ -1035,13 +1179,15 @@ impl OpenCADStudio {
         };
         let mut layers: Vec<Element<'_, Message>> = Vec::new();
         let group_drag = self
-            .dock_drag
+            .dock_ui.dock_drag
             .and_then(|d| d.movement())
             .and_then(|(_, g, _)| g);
         let marks_side = match target {
             DropTarget::Edge { side, .. } | DropTarget::Join { side, .. } => Some(side),
             DropTarget::Float { x, y, .. } => {
-                if self.dock.float_rect(id).is_none() {
+                // A pallet's window of its own shows itself where it lands.
+                let own_window = self.dock_ui.dock_drag.is_some_and(|d| d.own_window().is_some());
+                if self.dock_ui.dock.float_rect(id).is_none() && !own_window {
                     let (w, h) = self.dock_float_size(id);
                     layers.push(place_at(dock_ghost(id, w + DOCK_FLOAT_BAR_W, h), x, y));
                 }
@@ -1065,7 +1211,7 @@ impl OpenCADStudio {
         // following the pointer.
         if let Some(side) = marks_side {
             layers.extend(self.dock_strip_drop_marks(side, target));
-            if let Some(p) = self.dock_drag_last {
+            if let Some(p) = self.dock_ui.dock_drag_last {
                 let icons = match group_drag {
                     Some((s, g)) => self.dock_group_visible(s, g),
                     None => vec![id],
@@ -1088,7 +1234,7 @@ impl OpenCADStudio {
         target: crate::ui::dock::DropTarget,
     ) -> Option<(f32, f32, f32)> {
         use crate::ui::dock::DropTarget;
-        let mut after = self.dock.clone();
+        let mut after = self.dock_ui.dock.clone();
         match target {
             DropTarget::Edge { side, index } => {
                 after.dock(id, side, index);
@@ -1131,8 +1277,8 @@ impl OpenCADStudio {
                 };
                 // Icons above the insertion point, counted as the strip shows
                 // them (the dragged icon still sits in its old place).
-                let dragged = self.dock_drag.and_then(|d| d.movement()).map(|(p, _, _)| p);
-                let above = self.dock.groups(side)[group].panels[..index]
+                let dragged = self.dock_ui.dock_drag.and_then(|d| d.movement()).map(|(p, _, _)| p);
+                let above = self.dock_ui.dock.groups(side)[group].panels[..index]
                     .iter()
                     .filter(|p| self.dock_panel_visible(**p) || Some(**p) == dragged)
                     .count();
@@ -1280,14 +1426,24 @@ impl FloatFrame {
     }
 }
 
+/// What a floating title bar's free area sends: a press, a right-click and
+/// a double-click.
+struct BarActions {
+    press: Message,
+    menu: Message,
+    double_click: Message,
+}
+
 /// A floating panel's vertical title bar: close then the hide (auto-collapse)
 /// pin at the top, the panel's icon at the bottom with its title reading
-/// upward above it. Pressing the bar's free area drags the panel.
+/// upward above it. Pressing the bar's free area drags the panel. A pallet in
+/// a window of its own has the same bar.
 fn floating_title_bar(
     id: crate::ui::dock::PanelId,
     auto_collapse: bool,
     on_left: bool,
     hovered: bool,
+    actions: BarActions,
 ) -> Element<'static, Message> {
     use crate::ui::dock::DockMsg;
     use crate::ui::style::{chrome, kit_metrics as km};
@@ -1353,20 +1509,12 @@ fn floating_title_bar(
         row![line, bar].into()
     };
     mouse_area(bar)
-        .on_press(Message::Dock(DockMsg::DockGrab(id)))
-        .on_right_press(Message::Dock(DockMsg::FloatMenu(Some(id))))
+        .on_press(actions.press)
+        .on_right_press(actions.menu)
         .on_enter(Message::Dock(DockMsg::TitleHover(id)))
         .on_move(|p| Message::Dock(DockMsg::FloatBarPointer(p)))
         .on_exit(Message::Dock(DockMsg::TitleHoverEnd(id)))
-        // Double-click docks it against the edge its title bar faces.
-        .on_double_click(Message::Dock(DockMsg::DockTo(
-            id,
-            if on_left {
-                crate::app::config::DockSide::Left
-            } else {
-                crate::app::config::DockSide::Right
-            },
-        )))
+        .on_double_click(actions.double_click)
         .interaction(iced::mouse::Interaction::Grab)
         .into()
 }
@@ -1470,6 +1618,9 @@ fn dock_divider(
 
 /// Opacity of the accent on a lit group grip.
 const GRIP_LIT: f32 = 0.55;
+/// Width of the bar an overflowing icon strip scrolls by: thin beside the
+/// icons, yet wide enough to grab (3 px was hard to hit, #5396).
+const STRIP_SCROLLBAR_W: f32 = 6.0;
 
 /// The pallet menu of an edge's + button and of a right-click on the strip:
 /// one item per pallet with its icon, its name and a check mark when it is

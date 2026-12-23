@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: wiki
@@ -138,6 +138,8 @@ jobs:
     needs: [source, health]
     if: always() && needs.source.result == 'success' && needs.source.outputs.build == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       LABEL: ${{ needs.source.outputs.label }}
     steps:

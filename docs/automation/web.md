@@ -134,16 +134,16 @@ An embedded page shows the viewer (below) unless it adds `&ui=full`.
 ## What the page shows: the editor, the viewer, and phones
 
 The web build has three interfaces, chosen from the page's address and the window's width
-(`src/io/web_chrome.rs`):
+(`crates/ocs_io/src/io/web_chrome.rs`):
 
 - **The editor**: ribbon, docks, command line and status bar, in a window at least 720
-  logical pixels wide.
+  logical pixels wide (`PHONE_MAX_WIDTH`, 960).
 - **The viewer**: the drawing alone. No ribbon, tabs, docks, command line or status bar is
   drawn, and no Start page. The wheel and the middle button move and zoom the drawing, and
   the ViewCube turns it.
 - **The phone**: the drawing over a row of large buttons — open a file, undo, redo, zoom
   out, in and to the extents, and the standard views — with the command line above them. It
-  comes by itself in a window under 720 logical pixels wide.
+  comes by itself in a window under 960 logical pixels wide.
 
 In the viewer and on the phone a lone finger drags the drawing; two fingers still pan and
 pinch, and three orbit. While a command waits for a point, a finger picks it.
@@ -167,6 +167,30 @@ To show one drawing in a page, without any scripting:
 The drawing's address follows the rules of every `?file=` link: `http(s)`, and it must end
 in a drawing name (`.dwg` or `.dxf`). A page on another origin must allow the fetch with
 `Access-Control-Allow-Origin`.
+
+## Handing a drawing to a new tab (`?handoff=1`)
+
+Another web app can open the hosted app in a new tab and pass it one drawing it made in
+memory, with no upload and no copy of the app on its own site:
+
+```js
+const tab = window.open('https://<ocs-web>/?handoff=1');
+window.addEventListener('message', (e) => {
+  if (e.source !== tab || e.data?.source !== 'opencadstudio-embed') return;
+  if (e.data.type === 'ocs:ready') {
+    tab.postMessage(
+      { source: 'opencadstudio-host', type: 'ocs:open', name: 'plan.dxf', buffer },
+      '*', [buffer]);
+  }
+});
+```
+
+The tab sends `ocs:ready` (`version`) to its opener, then accepts only the first
+`ocs:open` (`name`, `buffer`) from that window. The user is asked to confirm the file
+name and the sending origin before it opens; the drawing is editable, saved by the user
+like any other, and not added to the recent files. The tab answers the sender's origin
+with `ocs:accepted` (`name`) or `ocs:error` (`code`: `invalid_open`, `file_too_large`,
+`declined`, `queue_full`). Only `.dwg`/`.dxf` up to 256 MB are taken.
 
 ## Startup dialogs
 

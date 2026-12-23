@@ -7,6 +7,7 @@ use super::mtext_editor::{MTextEditorState, ValueOrigin};
 use super::*;
 use document::tables::TextStyle;
 use glam::DVec3;
+use crate::ui::messages::MTextMsg;
 
 /// A drawing whose current style "Notes" has a fixed height of 2.5, width
 /// 0.8 and a 15° oblique angle, and "Tall" a fixed height of 3.5; the
@@ -16,7 +17,7 @@ fn editing(raw: &str, height: f64) -> OpenCADStudio {
     app.tabs
         .push(crate::app::tab_document::DocumentTab::new_drawing(1));
     app.active_tab = 1;
-    let doc = &mut app.tabs[1].scene.document;
+    let doc = &mut app.tabs[1].scene.session.document;
     let mut notes = TextStyle::new("Notes");
     notes.height = 2.5;
     notes.width_factor = 0.8;
@@ -77,7 +78,7 @@ fn own_values_are_custom_and_partial_ones_mixed() {
 fn reset_to_style_drops_the_whole_text_codes_and_sets_the_style_height() {
     let mut app = editing("\\fArial|b0|i0;\\W1.2;\\Q20;Te{\\Q5;x}t", 5.0);
     for field in ["font", "height", "width", "oblique"] {
-        let _ = app.update(Message::MTextResetToStyle(field));
+        let _ = app.update(Message::MText(MTextMsg::ResetToStyle(field)));
     }
     // The run with its own oblique keeps it.
     assert_eq!(raw(&app), "Te{\\Q5;x}t");
@@ -92,16 +93,16 @@ fn reset_to_style_drops_the_whole_text_codes_and_sets_the_style_height() {
 #[test]
 fn typing_the_style_oblique_writes_no_code_and_zero_writes_one() {
     let mut app = editing("Text", 2.5);
-    let _ = app.update(Message::MTextOblique("0".to_string()));
+    let _ = app.update(Message::MText(MTextMsg::Oblique("0".to_string())));
     assert_eq!(raw(&app), "\\Q0;Text");
-    let _ = app.update(Message::MTextOblique("15".to_string()));
+    let _ = app.update(Message::MText(MTextMsg::Oblique("15".to_string())));
     assert_eq!(raw(&app), "Text");
 }
 
 #[test]
 fn a_new_style_brings_its_height_and_oblique_to_the_fields_that_follow() {
     let mut app = editing("Text", 2.5);
-    let _ = app.update(Message::MTextStyle("Tall".to_string()));
+    let _ = app.update(Message::MText(MTextMsg::Style("Tall".to_string())));
     // With nothing selected the style change is asked about first.
     let _ = app.update(Message::MTextDialog(
         crate::ui::window::mtext_dialogs::MTextDialogMsg::StyleYes,
@@ -115,7 +116,7 @@ fn a_new_style_brings_its_height_and_oblique_to_the_fields_that_follow() {
 
     // A height of the text's own stays when the style changes.
     let mut app = editing("Text", 5.0);
-    let _ = app.update(Message::MTextStyle("Tall".to_string()));
+    let _ = app.update(Message::MText(MTextMsg::Style("Tall".to_string())));
     assert_eq!(ed(&app).height, "5");
 }
 
@@ -142,7 +143,7 @@ fn a_right_click_on_a_custom_field_offers_reset_to_style() {
     assert!(
         messages
             .iter()
-            .any(|m| matches!(m, Message::MTextResetToStyle("oblique"))),
+            .any(|m| matches!(m, Message::MText(MTextMsg::ResetToStyle("oblique")))),
         "{messages:?}"
     );
 }
@@ -151,16 +152,16 @@ fn a_right_click_on_a_custom_field_offers_reset_to_style() {
 fn a_font_picked_for_the_text_leaves_the_style_alone() {
     use crate::ui::font_picker::{FontChoice, FontPickerEvent};
     let mut app = editing("Text", 2.5);
-    let before = app.tabs[1].scene.document.text_styles.get("Notes").cloned();
+    let before = app.tabs[1].scene.session.document.text_styles.get("Notes").cloned();
     for font in [
         FontChoice::Stroke("simplex.shx".to_string()),
         FontChoice::TrueType("Arial".to_string()),
     ] {
-        let _ = app.update(Message::MTextFontPicker(FontPickerEvent::Pick(font)));
+        let _ = app.update(Message::MText(MTextMsg::FontPicker(FontPickerEvent::Pick(font))));
     }
     assert!(raw(&app).contains(r"\f"), "{}", raw(&app));
     assert!(app.mtext_commit());
 
-    let doc = &app.tabs[1].scene.document;
+    let doc = &app.tabs[1].scene.session.document;
     assert_eq!(doc.text_styles.get("Notes").cloned(), before);
 }

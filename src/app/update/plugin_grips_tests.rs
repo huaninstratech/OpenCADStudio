@@ -34,6 +34,10 @@ use ocs_plugin_api::host::{
 
 use crate::app::{Message, OpenCADStudio};
 use crate::plugin::grip_points::{self, PluginGripHover};
+use crate::ui::messages::ViewportMsg;
+use crate::ui::command_line::CommandLineMsg;
+use crate::ui::messages::HistoryMsg;
+use crate::ui::messages::PlatformMsg;
 
 fn app() -> OpenCADStudio {
     let mut app = OpenCADStudio::new_for_test();
@@ -76,7 +80,7 @@ fn entity_grips(app: &mut OpenCADStudio, handle: Handle) -> Vec<ocs_plugin_api::
 
 fn select(app: &mut OpenCADStudio, handle: Handle) {
     let i = tab(app);
-    app.tabs[i].scene.deselect_all();
+    app.tabs[i].scene.session.deselect_all();
     app.tabs[i].scene.select_entity(handle, false);
     app.refresh_selected_grips();
 }
@@ -119,7 +123,7 @@ fn last_undo_label(app: &OpenCADStudio) -> Option<String> {
 fn serialized(app: &OpenCADStudio, handle: Handle) -> Vec<u8> {
     let entity = app.tabs[tab(app)]
         .scene
-        .document
+        .session.document
         .get_entity(handle)
         .expect("entity exists")
         .clone();
@@ -129,7 +133,7 @@ fn serialized(app: &OpenCADStudio, handle: Handle) -> Vec<u8> {
 fn radius_of(app: &OpenCADStudio, handle: Handle) -> f64 {
     match app.tabs[tab(app)]
         .scene
-        .document
+        .session.document
         .get_entity(handle)
         .expect("entity exists")
     {
@@ -151,7 +155,7 @@ fn screen_of(app: &OpenCADStudio, world: [f64; 3]) -> iced::Point {
     };
     app.tabs[i]
         .scene
-        .camera
+        .view_state.camera
         .borrow()
         .project(glam::DVec3::new(world[0], world[1], world[2]), bounds)
         .map(|screen| iced::Point::new(screen.x, screen.y))
@@ -480,7 +484,7 @@ fn grip_drag_composes_one_undo_step_with_byte_exact_restore() {
     assert_eq!(last_undo_label(&app).as_deref(), Some("GRIP"));
     match app.tabs[tab(&app)]
         .scene
-        .document
+        .session.document
         .get_entity(handle)
         .expect("entity exists")
     {
@@ -498,7 +502,7 @@ fn grip_drag_composes_one_undo_step_with_byte_exact_restore() {
     }
 
     // Byte-exact restore on undo.
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(undo_entry_count(&app), before_undo);
     assert_eq!(serialized(&app, handle), before);
 }
@@ -528,11 +532,11 @@ fn grip_drag_refusal_parity() {
     let i = tab(&app);
     let layer_name = app.tabs[i]
         .scene
-        .document
+        .session.document
         .get_entity(locked)
         .map(|entity| entity.common().layer.clone())
         .expect("entity layer");
-    if let Some(layer) = app.tabs[i].scene.document.layers.get_mut(&layer_name) {
+    if let Some(layer) = app.tabs[i].scene.session.document.layers.get_mut(&layer_name) {
         layer.flags.locked = true;
     }
 
@@ -547,7 +551,7 @@ fn grip_drag_refusal_parity() {
     drop(host);
 
     // Unlock, then the unknown-grip/unknown-handle refusals behave normally.
-    if let Some(layer) = app.tabs[i].scene.document.layers.get_mut(&layer_name) {
+    if let Some(layer) = app.tabs[i].scene.session.document.layers.get_mut(&layer_name) {
         layer.flags.locked = false;
     }
     let plain = add(&mut app, arc([100.0, 0.0, 0.0], 5.0, 0.0, 1.0));
@@ -601,14 +605,14 @@ fn custom_grips_declare_read_and_hover() {
     let screen = screen_of(&app, [10.0, 10.0, 0.0]);
     app.update_grip_hover(i, screen);
     assert_eq!(
-        app.plugin_grip_hover,
+        app.plugins.plugin_grip_hover,
         Some(PluginGripHover {
             plugin: TEST_PLUGIN.to_string(),
             grip_id: 7,
         })
     );
     app.update_grip_hover(i, iced::Point::new(screen.x + 500.0, screen.y + 500.0));
-    assert_eq!(app.plugin_grip_hover, None);
+    assert_eq!(app.plugins.plugin_grip_hover, None);
 
     grip_points::remove_in_process_sink(TEST_PLUGIN);
     let _ = state;
@@ -617,7 +621,7 @@ fn custom_grips_declare_read_and_hover() {
 #[test]
 fn custom_grip_bare_click_stays_hot_and_second_click_settles_once() {
     let mut app = app();
-    app.dyn_input = true;
+    app.prefs.dyn_input = true;
     let state = install_sink(TEST_PLUGIN);
     declare(&mut app, TEST_PLUGIN, vec![declared(71, [3.0, 3.0, 0.0])]);
     let i = tab(&app);
@@ -663,7 +667,7 @@ fn custom_grip_bare_click_stays_hot_and_second_click_settles_once() {
 #[test]
 fn a_redundant_origin_move_does_not_cancel_click_move_click() {
     let mut app = app();
-    app.dyn_input = true;
+    app.prefs.dyn_input = true;
     let state = install_sink(TEST_PLUGIN);
     declare(&mut app, TEST_PLUGIN, vec![declared(77, [3.0, 3.0, 0.0])]);
     let i = tab(&app);
@@ -713,8 +717,8 @@ fn custom_grip_second_press_at_uses_event_point_without_a_preceding_move() {
 
     // Deliberately do not send ViewportMove: ViewportLeftPressAt owns the
     // event-time cursor position and must refresh the drag before release.
-    let _ = app.update(Message::ViewportLeftPressAt(end));
-    let _ = app.update(Message::ViewportLeftRelease);
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftPressAt(end)));
+    let _ = app.update(Message::Viewport(ViewportMsg::LeftRelease));
 
     let events = state.events.borrow();
     assert_eq!(
@@ -771,7 +775,7 @@ fn custom_grip_press_drag_release_still_settles() {
 
 #[test]
 fn enter_settles_custom_grip_instead_of_repeating_last_command() {
-    for message in [Message::CommandFinalize, Message::CommandSubmit] {
+    for message in [Message::CommandLine(CommandLineMsg::Finalize), Message::CommandLine(CommandLineMsg::Submit)] {
         let mut app = app();
         let state = install_sink(TEST_PLUGIN);
         let expected = [3.0, 3.0, 0.0];
@@ -811,9 +815,9 @@ fn enter_settles_custom_grip_instead_of_repeating_last_command() {
 
 #[test]
 fn enter_applies_typed_dynamic_distance_and_angle_to_custom_grip() {
-    for message in [Message::CommandFinalize, Message::CommandSubmit] {
+    for message in [Message::CommandLine(CommandLineMsg::Finalize), Message::CommandLine(CommandLineMsg::Submit)] {
         let mut app = app();
-        app.dyn_input = true;
+        app.prefs.dyn_input = true;
         let state = install_sink(TEST_PLUGIN);
         declare(&mut app, TEST_PLUGIN, vec![declared(77, [3.0, 3.0, 0.0])]);
         let i = tab(&app);
@@ -856,9 +860,9 @@ fn enter_applies_typed_dynamic_distance_and_angle_to_custom_grip() {
 
 #[test]
 fn enter_applies_direct_distance_and_reapplies_custom_grip_axis() {
-    for message in [Message::CommandFinalize, Message::CommandSubmit] {
+    for message in [Message::CommandLine(CommandLineMsg::Finalize), Message::CommandLine(CommandLineMsg::Submit)] {
         let mut app = app();
-        app.dyn_input = false;
+        app.prefs.dyn_input = false;
         let state = install_sink(TEST_PLUGIN);
         let mut grip = declared(78, [3.0, 3.0, 0.0]);
         grip.axis = Some([1.0, 0.0, 0.0]);
@@ -942,8 +946,8 @@ fn custom_grip_drag_uses_native_polar_and_grid_constraints() {
     declare(&mut app, TEST_PLUGIN, vec![declared(75, [0.0, 0.0, 0.0])]);
     app.snapper.snap_enabled = false;
     app.snapper.grid_snap_on = false;
-    app.polar_mode = true;
-    app.polar_increment_deg = 45.0;
+    app.prefs.polar = true;
+    app.prefs.polar_increment_deg = 45.0;
     let start = screen_of(&app, [0.0, 0.0, 0.0]);
     let end = canvas_screen_of(&app, [20.0, 0.1, 0.0]);
     let candidate = app
@@ -965,7 +969,7 @@ fn custom_grip_drag_uses_native_polar_and_grid_constraints() {
         moved.point
     );
 
-    app.polar_mode = false;
+    app.prefs.polar = false;
     app.snapper.grid_snap_on = true;
     app.snapper.snap_spacing_x = 1.0;
     app.snapper.snap_spacing_y = 1.0;
@@ -1047,7 +1051,7 @@ fn custom_grip_drag_settles_as_one_plugin_labeled_step() {
     assert_eq!(state.events.borrow()[0].phase, CustomGripPhase::Begin);
     assert_eq!(state.events.borrow()[0].grip_id, 42);
     // The begin answer's preview is already live.
-    assert_eq!(app.tabs[i].scene.preview_wires.len(), 1);
+    assert_eq!(app.tabs[i].scene.previews.preview_wires.len(), 1);
 
     // Move: the plugin's preview REPLACES per event; the host draws no ghost
     // and moves nothing (the anchor arc is untouched mid-drag).
@@ -1057,7 +1061,7 @@ fn custom_grip_drag_settles_as_one_plugin_labeled_step() {
     assert_eq!(events[1].phase, CustomGripPhase::Move);
     assert_eq!(events[1].point, [18.0, 10.0, 0.0]);
     assert_eq!(
-        app.tabs[i].scene.preview_wires.len(),
+        app.tabs[i].scene.previews.preview_wires.len(),
         1,
         "the plugin's preview is the only live feedback"
     );
@@ -1082,13 +1086,59 @@ fn custom_grip_drag_settles_as_one_plugin_labeled_step() {
         "the settled drag totals exactly the plugin's one labeled step"
     );
     assert!((radius_of(&app, anchor) - 5.0).abs() < 1e-12);
-    assert!(app.tabs[i].scene.preview_wires.is_empty());
+    assert!(app.tabs[i].scene.previews.preview_wires.is_empty());
 
     // Undo restores the arc byte-exactly.
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(undo_entry_count(&app), before_undo);
     assert_eq!(serialized(&app, anchor), before);
 
+    grip_points::remove_in_process_sink(TEST_PLUGIN);
+}
+
+/// A plugin in its own process settles over several messages: the step its
+/// `push_undo` opens is still open when its write comes in.
+#[test]
+fn a_settle_spread_over_messages_is_one_plugin_labeled_step() {
+    let mut app = app();
+    let anchor = add(&mut app, arc([0.0, 0.0, 0.0], 5.0, 0.0, 1.0));
+    app.finish_pending_history(tab(&app));
+    let before = serialized(&app, anchor);
+    let before_undo = undo_entry_count(&app);
+    let state = install_sink(TEST_PLUGIN);
+    // No answer yet: the settle stays outstanding, as it does while a
+    // plugin's own process still works on it.
+    *state.panic_on_settle.borrow_mut() = true;
+    declare(&mut app, TEST_PLUGIN, vec![declared(1, [2.0, 2.0, 0.0])]);
+    let i = tab(&app);
+    let screen = screen_of(&app, [2.0, 2.0, 0.0]);
+    let candidate = app.hit_plugin_grip(i, screen).expect("hittable");
+    let _ = app.begin_plugin_grip_drag(i, &candidate);
+    let _ = app.move_plugin_grip_drag(i, glam::DVec3::new(3.0, 3.0, 0.0));
+    let _ = app.settle_plugin_grip_drag();
+    assert!(app.is_plugin_grip_settling());
+
+    crate::app::plugin_host::HostSession::new(&mut app, i).push_undo("PLUGIN: PI radius");
+    let _ = app.update(Message::Plugin(crate::ui::messages::PluginMsg::GripPump));
+    let mut wider = match app.tabs[i].scene.session.document.get_entity(anchor).cloned() {
+        Some(EntityType::Arc(arc)) => arc,
+        other => panic!("not an arc: {other:?}"),
+    };
+    wider.radius = 7.0;
+    assert!(crate::app::plugin_host::HostSession::new(&mut app, i).update_entity(EntityType::Arc(wider)));
+    let _ = app.update(Message::Plugin(crate::ui::messages::PluginMsg::GripPump));
+    app.plugins
+        .plugin_grip_deliveries
+        .push_landed(CustomGripPhase::Settle, CustomGripResponse::default());
+    let _ = app.update(Message::Plugin(crate::ui::messages::PluginMsg::GripPump));
+
+    assert!(app.active_plugin_grip().is_none());
+    assert_eq!(undo_entry_count(&app), before_undo + 1);
+    assert_eq!(last_undo_label(&app).as_deref(), Some("PLUGIN: PI radius"));
+    let _ = app.update(Message::History(HistoryMsg::Undo));
+    assert_eq!(serialized(&app, anchor), before);
+    assert_eq!(undo_entry_count(&app), before_undo);
+    crate::plugin::drain_errors();
     grip_points::remove_in_process_sink(TEST_PLUGIN);
 }
 
@@ -1113,7 +1163,7 @@ fn custom_grip_escape_leaves_the_drawing_byte_identical() {
     drop(events);
     assert_eq!(undo_entry_count(&app), before_undo, "cancel writes nothing");
     assert_eq!(serialized(&app, anchor), before);
-    assert!(app.tabs[i].scene.preview_wires.is_empty());
+    assert!(app.tabs[i].scene.previews.preview_wires.is_empty());
     grip_points::remove_in_process_sink(TEST_PLUGIN);
 }
 
@@ -1199,7 +1249,7 @@ fn custom_grip_point_is_absolute_while_the_anchor_moves() {
     // anchor entity's move delivers no events at all.
     state.events.borrow_mut().clear();
     // Move the anchor entity: the declared point does not follow.
-    let moved = match app.tabs[i].scene.document.get_entity(spline).cloned() {
+    let moved = match app.tabs[i].scene.session.document.get_entity(spline).cloned() {
         Some(EntityType::Spline(spline)) => spline,
         other => panic!("not a spline: {other:?}"),
     };
@@ -1293,7 +1343,7 @@ fn disabled_plugins_grips_are_invisible() {
     let i = tab(&app);
     let screen = screen_of(&app, [1.0, 1.0, 0.0]);
     assert!(app.hit_plugin_grip(i, screen).is_some());
-    app.disabled_plugins.insert(TEST_PLUGIN.to_string());
+    app.plugin_ui.disabled_plugins.insert(TEST_PLUGIN.to_string());
     assert!(
         app.hit_plugin_grip(i, screen).is_none(),
         "disabled plugins' grips disappear"
@@ -1303,7 +1353,7 @@ fn disabled_plugins_grips_are_invisible() {
         read["plugin_grips"].as_array().expect("plugin_grips").len(),
         0
     );
-    app.disabled_plugins.remove(TEST_PLUGIN);
+    app.plugin_ui.disabled_plugins.remove(TEST_PLUGIN);
     grip_points::remove_in_process_sink(TEST_PLUGIN);
 }
 
@@ -1422,7 +1472,7 @@ fn hover_hits_through_two_thousand_declared_grips() {
 fn live_arc(anchor: Handle, radius: f64, app: &OpenCADStudio) -> document::EntityType {
     match app.tabs[tab(app)]
         .scene
-        .document
+        .session.document
         .get_entity(anchor)
         .expect("anchor exists")
     {
@@ -1487,7 +1537,7 @@ fn live_geometry_moves_elements_during_the_drag() {
         (radius_of(&app, anchor) - 6.25).abs() < 1e-9,
         "the move answer's live geometry is applied live"
     );
-    assert_eq!(app.tabs[i].scene.preview_wires.len(), 1);
+    assert_eq!(app.tabs[i].scene.previews.preview_wires.len(), 1);
     assert_eq!(
         undo_entry_count(&app),
         before_undo,
@@ -1500,7 +1550,7 @@ fn live_geometry_moves_elements_during_the_drag() {
     assert!((radius_of(&app, anchor) - 5.0).abs() < 1e-12);
     assert_eq!(undo_entry_count(&app), before_undo + 1);
     assert_eq!(last_undo_label(&app).as_deref(), Some("PLUGIN: PI radius"));
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(serialized(&app, anchor), before, "undo restores byte-exact");
     grip_points::remove_in_process_sink(TEST_PLUGIN);
 }
@@ -1726,7 +1776,7 @@ mod notification_attach {
         for boot in 1..=FRESH_BOOTS {
             let mut app = OpenCADStudio::new_for_test();
             let _ = app.automation_op(r#"{"op":"new"}"#);
-            let baseline_epoch = app.tabs[0].scene.geometry_epoch;
+            let baseline_epoch = app.tabs[0].scene.epochs.geometry_epoch;
             let mut host = crate::app::plugin_host::HostSession::new(&mut app, 0);
             // Spawn THROUGH THE MANAGER (like a real boot): broadcasts and
             // dispatches reach the plugin through the same live machinery the
@@ -1748,7 +1798,7 @@ mod notification_attach {
             ));
             assert!(!handle.is_null());
             drop(host);
-            let target_epoch = app.tabs[0].scene.geometry_epoch;
+            let target_epoch = app.tabs[0].scene.epochs.geometry_epoch;
             assert!(
                 target_epoch > baseline_epoch,
                 "fresh boot {boot}: the plugin write must bump the geometry epoch"
@@ -1760,7 +1810,7 @@ mod notification_attach {
             for _ in 0..40 {
                 // The boundary tick processes the ChannelReady queue (the
                 // reader thread only enqueues; the main thread attaches).
-                let _ = app.update(crate::app::Message::DrainPluginRequests);
+                let _ = app.update(crate::app::Message::Platform(PlatformMsg::DrainPluginRequests));
                 // The probe goes through the process handle directly (the
                 // broadcast under test uses the manager; the probe is test
                 // instrumentation and keeps its load surface minimal).
@@ -1861,7 +1911,7 @@ fn run_quiet_suppresses_the_command_line_echo() {
     // And the command actually ran: a second circle exists.
     let circles = app.tabs[i]
         .scene
-        .document
+        .session.document
         .entities()
         .filter(|entity| matches!(entity, EntityType::Circle(_)))
         .count();
@@ -1919,7 +1969,7 @@ fn constraint_create_bonds_without_echo_in_one_plugin_step() {
     assert_eq!(set.constraints.len(), 1);
 
     // Undo removes the bond byte-exactly, constraint included.
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(serialized(&app, a), before_a);
     assert_eq!(serialized(&app, b), before_b);
     assert!(app.tabs[i]
@@ -2002,7 +2052,7 @@ fn live_geometry_does_not_trigger_the_constraint_solver() {
     // it returns exactly what its settle will commit).
     let state = install_sink(TEST_PLUGIN);
     declare(&mut app, TEST_PLUGIN, vec![declared(1, [5.0, 0.0, 0.0])]);
-    let moved_a = match app.tabs[i].scene.document.get_entity(a).cloned() {
+    let moved_a = match app.tabs[i].scene.session.document.get_entity(a).cloned() {
         Some(EntityType::Line(line)) => {
             let mut moved = line.clone();
             moved.start = document::types::Vector3::new(2.0, 0.0, 0.0);
@@ -2052,12 +2102,12 @@ fn live_geometry_does_not_trigger_the_constraint_solver() {
 
 /// Let the lowered settle deadline pass, then pump: the watchdog strikes.
 fn strike_outstanding_settle(app: &mut OpenCADStudio) {
-    std::thread::sleep(app.plugin_grip_settle_watchdog * 3);
+    std::thread::sleep(app.plugins.plugin_grip_settle_watchdog * 3);
     let _ = app.pump_plugin_grips();
 }
 
 fn strike_count(app: &OpenCADStudio, plugin: &str) -> usize {
-    app.plugin_grip_settle_strikes
+    app.plugins.plugin_grip_settle_strikes
         .get(plugin)
         .map(|at| at.len())
         .unwrap_or(0)
@@ -2070,7 +2120,7 @@ fn strike_count(app: &OpenCADStudio, plugin: &str) -> usize {
 #[test]
 fn first_settle_strike_cancels_the_drag_and_keeps_the_plugin_grips() {
     let mut app = app();
-    app.plugin_grip_settle_watchdog = std::time::Duration::from_millis(10);
+    app.plugins.plugin_grip_settle_watchdog = std::time::Duration::from_millis(10);
     let anchor = add(&mut app, arc([0.0, 0.0, 0.0], 5.0, 0.0, 1.0));
     let before = serialized(&app, anchor);
     let before_undo = undo_entry_count(&app);
@@ -2126,7 +2176,7 @@ fn first_settle_strike_cancels_the_drag_and_keeps_the_plugin_grips() {
 #[test]
 fn third_settle_strike_tears_the_connection_down_and_arms_the_rearm() {
     let mut app = app();
-    app.plugin_grip_settle_watchdog = std::time::Duration::from_millis(10);
+    app.plugins.plugin_grip_settle_watchdog = std::time::Duration::from_millis(10);
     let _anchor = add(&mut app, arc([0.0, 0.0, 0.0], 5.0, 0.0, 1.0));
     let state = install_sink(TEST_PLUGIN);
     declare(&mut app, TEST_PLUGIN, vec![declared(1, [2.0, 2.0, 0.0])]);
@@ -2171,14 +2221,14 @@ fn third_settle_strike_tears_the_connection_down_and_arms_the_rearm() {
     // The re-arm: queued at the teardown, dispatched by the reap tick with
     // the fingerprint dedup cleared (an unchanged selection still reaches
     // the plugin), and the grips remain servable throughout.
-    assert!(app.pending_plugin_grips_rearm.contains(TEST_PLUGIN));
+    assert!(app.pending.pending_plugin_grips_rearm.contains(TEST_PLUGIN));
     assert!(
         app.hit_plugin_grip(i, screen).is_some(),
         "the grips survive"
     );
     let _ = crate::plugin::v4_support::take_test_dispatch_log();
     app.reap_plugin_grips();
-    assert!(app.pending_plugin_grips_rearm.is_empty());
+    assert!(app.pending.pending_plugin_grips_rearm.is_empty());
     let log = crate::plugin::v4_support::take_test_dispatch_log();
     assert!(
         log.iter().any(|entry| entry.contains("SelectionChanged")),
@@ -2482,12 +2532,13 @@ fn descriptor_begin_engages_and_moves_restage_in_place() {
         axis: None,
         xy_plane: false,
         shape: crate::scene::model::object::GripShape::Square,
+        drafting_base: None,
     };
     assert_eq!(candidate.grip_id, 7);
     let _ = app.begin_plugin_grip_drag(i, &candidate);
     assert!(events.borrow().len() == 1, "only the Begin phase crossed");
     assert!(
-        app.plugin_grip_descriptor_drag.is_some(),
+        app.plugins.plugin_grip_descriptor_drag.is_some(),
         "the serviceable declaration engages the descriptor mode"
     );
 
@@ -2535,7 +2586,7 @@ fn descriptor_begin_engages_and_moves_restage_in_place() {
             .is_some());
     }
     for handle in &handles {
-        assert!(app.tabs[i].scene.is_reference_only(*handle));
+        assert!(app.tabs[i].scene.session.is_reference_only(*handle));
     }
 
     // THE SETTLE: the plugin's ONE write window (the record row first, the
@@ -2572,8 +2623,8 @@ fn descriptor_begin_engages_and_moves_restage_in_place() {
     }
     // Two undos round-trip the original display set (the re-stage's step,
     // then the record row's step).
-    let _ = app.update(Message::Undo);
-    let _ = app.update(Message::Undo);
+    let _ = app.update(Message::History(HistoryMsg::Undo));
+    let _ = app.update(Message::History(HistoryMsg::Undo));
     assert_eq!(undo_entry_count(&app), undo_before);
     {
         let host = crate::app::plugin_host::HostSession::new(&mut app, i);
@@ -2693,10 +2744,11 @@ fn descriptor_refusals_keep_the_streaming_path() {
         axis: None,
         xy_plane: false,
         shape: crate::scene::model::object::GripShape::Square,
+        drafting_base: None,
     };
     let _ = app.begin_plugin_grip_drag(i, &candidate);
     assert!(
-        app.plugin_grip_descriptor_drag.is_none(),
+        app.plugins.plugin_grip_descriptor_drag.is_none(),
         "the plan drive refuses the mode"
     );
     let _ = crate::plugin::drain_errors();
@@ -2814,9 +2866,10 @@ fn descriptor_moves_refused_by_the_model_keep_the_last_good_design() {
         axis: None,
         xy_plane: false,
         shape: crate::scene::model::object::GripShape::Square,
+        drafting_base: None,
     };
     let _ = app.begin_plugin_grip_drag(i, &candidate);
-    assert!(app.plugin_grip_descriptor_drag.is_some());
+    assert!(app.plugins.plugin_grip_descriptor_drag.is_some());
     // The illegal move: a backward run (station 90 behind the crest's own
     // start at 100).
     let _ = app.move_plugin_grip_drag(i, glam::DVec3::new(90.0, 30.0, 0.0));
@@ -2868,4 +2921,165 @@ fn descriptor_moves_refused_by_the_model_keep_the_last_good_design() {
         "a write-free settle composes zero steps"
     );
     grip_points::remove_in_process_sink(plugin);
+}
+
+/// API v52 (stage S09 part 2): a reference-anchored grip takes its point
+/// from the object's record — the host computes it at declaration time
+/// through the same decode the bounded reads serve (`/civil/geometry_points`
+/// slot) — and the existing axis and XY-plane constraints apply to the
+/// computed point exactly as to an absolute one.
+#[test]
+fn plugin_grip_reference_anchor_takes_its_point_from_the_record() {
+    use document::classes::civil as c3d;
+    use document::types::Vector2;
+    use ocs_plugin_api::host::{PluginGripDecl, PluginGripRef};
+    let mut app = app();
+    let _state = install_sink(TEST_PLUGIN);
+    let i = tab(&app);
+    let alignment = {
+        let doc = &mut app.tabs[i].scene.session.document;
+        let points = vec![
+            Vector2::new(0.0, 0.0),
+            Vector2::new(40.0, 0.0),
+            Vector2::new(80.0, 10.0),
+        ];
+        c3d::add_alignment(doc, "AL-GRIP", &points, None).expect("the alignment is created")
+    };
+    let expected = {
+        let doc = &app.tabs[i].scene.session.document;
+        let Some(EntityType::Extended(entity)) = doc.get_entity(alignment) else {
+            panic!("the alignment is an entity");
+        };
+        let document::entities::ExtendedEntityData::Arch(data) = &entity.data else {
+            panic!("the alignment keeps an arch record");
+        };
+        let point = data.alignment_geometry_points()[1].point;
+        [point.x, point.y, 0.0]
+    };
+    let mut host = crate::app::plugin_host::HostSession::new(&mut app, i);
+    host.set_plugin_grips_ref(
+        TEST_PLUGIN,
+        vec![PluginGripDecl {
+            grip: PluginGrip {
+                grip_id: 5,
+                anchor: Some(alignment),
+                point: [0.0; 3],
+                axis: Some([0.0, 1.0, 0.0]),
+                xy_plane: true,
+                shape: PluginGripShape::Square,
+            },
+            reference: Some(PluginGripRef {
+                kind: "alignment".to_owned(),
+                handle: alignment,
+                path: "/civil/geometry_points".to_owned(),
+                slot: Some(1),
+            }),
+        }],
+    )
+    .expect("the reference anchor resolves");
+    // The declared set carries the computed point, with the constraints kept.
+    let candidates = app.tabs[i].plugin_grips.query_rect(
+        [expected[0] - 1.0, expected[1] - 1.0],
+        [expected[0] + 1.0, expected[1] + 1.0],
+        &|_| true,
+    );
+    let candidate = candidates
+        .iter()
+        .find(|c| c.grip_id == 5)
+        .expect("the grip sits at the record point");
+    assert!((candidate.point.x - expected[0]).abs() < 1e-9);
+    assert!((candidate.point.y - expected[1]).abs() < 1e-9);
+    assert!(candidate.axis.is_some());
+    assert!(candidate.xy_plane);
+}
+
+/// API v52 (stage S09 part 2): a reference anchor that reads nothing
+/// point-shaped refuses the declaration with a reason naming it; a
+/// declaration without a reference behaves exactly like the v11
+/// declaration; and a multi-byte plugin id declares as any other
+/// (multi-byte text never panics).
+#[test]
+fn plugin_grip_reference_anchor_refusals_name_a_reason() {
+    use document::classes::civil as c3d;
+    use document::types::Vector2;
+    use ocs_plugin_api::host::{PluginGripDecl, PluginGripRef};
+    let anchor = |kind: &str, handle: Handle, path: &str, slot: Option<u32>| PluginGripRef {
+        kind: kind.to_owned(),
+        handle,
+        path: path.to_owned(),
+        slot,
+    };
+    let decl = |grip_id: u64, reference: Option<PluginGripRef>| PluginGripDecl {
+        grip: PluginGrip {
+            grip_id,
+            anchor: None,
+            point: [0.0; 3],
+            axis: None,
+            xy_plane: false,
+            shape: PluginGripShape::Square,
+        },
+        reference,
+    };
+    let mut app = app();
+    let i = tab(&app);
+    let alignment = {
+        let doc = &mut app.tabs[i].scene.session.document;
+        let points = vec![Vector2::new(0.0, 0.0), Vector2::new(40.0, 0.0)];
+        c3d::add_alignment(doc, "AL-GRIP-2", &points, None).expect("the alignment is created")
+    };
+    // A closure cannot return the borrowed session, so a local fn builds it.
+    fn host_of<'a>(
+        app: &'a mut OpenCADStudio,
+        i: usize,
+    ) -> crate::app::plugin_host::HostSession<'a> {
+        crate::app::plugin_host::HostSession::new(app, i)
+    }
+    // An unknown kind is refused with the reason naming it.
+    let err = host_of(&mut app, i)
+        .set_plugin_grips_ref(
+            TEST_PLUGIN,
+            vec![decl(
+                1,
+                Some(anchor("no.such.kind", alignment, "/civil/geometry_points", None)),
+            )],
+        )
+        .unwrap_err();
+    assert!(err.contains("does not serve"), "{err}");
+    // A path outside the kind's catalog is refused with the reason naming it.
+    let err = host_of(&mut app, i)
+        .set_plugin_grips_ref(
+            TEST_PLUGIN,
+            vec![decl(2, Some(anchor("alignment", alignment, "/civil/nope", None)))],
+        )
+        .unwrap_err();
+    assert!(err.contains("is not in the"), "{err}");
+    // A slot outside the decoded list is refused with the reason naming it.
+    let err = host_of(&mut app, i)
+        .set_plugin_grips_ref(
+            TEST_PLUGIN,
+            vec![decl(
+                3,
+                Some(anchor("alignment", alignment, "/civil/geometry_points", Some(99))),
+            )],
+        )
+        .unwrap_err();
+    assert!(err.contains("is outside"), "{err}");
+    // A declaration without a reference declares like the v11 batch.
+    let _state = install_sink(TEST_PLUGIN);
+    host_of(&mut app, i)
+        .set_plugin_grips_ref(TEST_PLUGIN, vec![decl(6, None)])
+        .expect("a reference-less declaration is the v11 batch");
+    // A multi-byte plugin id declares and refuses as any other.
+    const MULTIBYTE: &str = "тест.грипп-プラグイン";
+    let _state = install_sink(MULTIBYTE);
+    let err = host_of(&mut app, i)
+        .set_plugin_grips_ref(
+            MULTIBYTE,
+            vec![decl(
+                4,
+                Some(anchor("no.such.kind", alignment, "/civil/geometry_points", None)),
+            )],
+        )
+        .unwrap_err();
+    assert!(err.contains("does not serve"), "{err}");
 }
