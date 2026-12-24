@@ -415,6 +415,7 @@ impl OpenCADStudio {
                             install_updates_automatically: self
                                 .prefs
                                 .install_updates_automatically,
+                            portable: crate::io::update_check::is_portable(),
                             app_menu_recent: self.prefs.app_menu_recent,
                             start_recent: self.prefs.start_recent,
                             start_recent_centre: self.prefs.start_recent_centre,

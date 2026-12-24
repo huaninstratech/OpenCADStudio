@@ -67,6 +67,9 @@ pub struct AppPrefs {
     pub check_missing_fonts: bool,
     pub check_updates_at_startup: bool,
     pub install_updates_automatically: bool,
+    /// The portable program, which never looks for a newer release by itself:
+    /// its two update switches are left out of the dialog.
+    pub portable: bool,
     /// The application menu lists the recent drawings.
     pub app_menu_recent: bool,
     /// The Start page shows the Recent Documents panel.
@@ -484,32 +487,37 @@ pub fn view_window<'a>(
                     .width(CONTROL_WIDTH),
                 )],
             ),
-            Section::new(
-                crate::t!("Applications"),
-                vec![
-                    Setting::new(
-                        crate::t!("Plugins"),
-                        row_button(
-                            crate::t!("Plugins…"),
-                            Some(Message::Plugin(PluginMsg::ManagerOpen)),
-                        ),
-                    )
-                    .desc(crate::t!("Installed plugins and their sources")),
-                    Setting::new(
-                        crate::t!("Check for updates at startup"),
-                        switch(prefs.check_updates_at_startup).on_toggle(|v0| {
-                            Message::Options(OptionsMsg::CheckUpdatesAtStartupChanged(v0))
-                        }),
+            Section::new(crate::t!("Applications"), {
+                let mut settings = vec![Setting::new(
+                    crate::t!("Plugins"),
+                    row_button(
+                        crate::t!("Plugins…"),
+                        Some(Message::Plugin(PluginMsg::ManagerOpen)),
                     ),
-                    Setting::new(
-                        crate::t!("Install updates automatically"),
-                        switch(prefs.install_updates_automatically).on_toggle(|v0| {
-                            Message::Options(OptionsMsg::InstallUpdatesAutomaticallyChanged(v0))
-                        }),
-                    )
-                    .desc(crate::t!(
-                        "A newer release is put in place and opens at the next start"
-                    )),
+                )
+                .desc(crate::t!("Installed plugins and their sources"))];
+                // The portable program never looks for a newer release by
+                // itself, so there is nothing for the two switches to do.
+                if !prefs.portable {
+                    settings.extend([
+                        Setting::new(
+                            crate::t!("Check for updates at startup"),
+                            switch(prefs.check_updates_at_startup).on_toggle(|v0| {
+                                Message::Options(OptionsMsg::CheckUpdatesAtStartupChanged(v0))
+                            }),
+                        ),
+                        Setting::new(
+                            crate::t!("Install updates automatically"),
+                            switch(prefs.install_updates_automatically).on_toggle(|v0| {
+                                Message::Options(OptionsMsg::InstallUpdatesAutomaticallyChanged(v0))
+                            }),
+                        )
+                        .desc(crate::t!(
+                            "A newer release is put in place and opens at the next start"
+                        )),
+                    ]);
+                }
+                settings.push(
                     Setting::new(
                         crate::t!("Customize User Interface"),
                         row_button(
@@ -520,8 +528,9 @@ pub fn view_window<'a>(
                     .desc(crate::t!(
                         "Ribbon panels, your commands, keyboard shortcuts and command aliases"
                     )),
-                ],
-            ),
+                );
+                settings
+            }),
             Section::new(
                 crate::t!("Plotting"),
                 vec![

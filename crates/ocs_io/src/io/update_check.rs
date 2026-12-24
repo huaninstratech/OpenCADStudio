@@ -102,18 +102,62 @@ fn self_update_target() -> Option<(SelfUpdate, &'static str)> {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
-    // The installer puts the program under Program Files.
-    let installed = ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .any(|dir| exe.starts_with(dir));
-    if installed {
+    if under_program_files(&exe) {
         let suffix = if arm { "-windows-arm64-installer.msi" } else { "-windows-x86_64-installer.msi" };
         Some((SelfUpdate::Installer, suffix))
     } else {
         let suffix = if arm { "-windows-arm64-portable.exe" } else { "-windows-x86_64-portable.exe" };
         Some((SelfUpdate::Replace(exe), suffix))
     }
+}
+
+/// The installer puts the program under Program Files.
+#[cfg(not(target_arch = "wasm32"))]
+fn under_program_files(exe: &std::path::Path) -> bool {
+    in_any_of(
+        exe,
+        ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+            .iter()
+            .filter_map(std::env::var_os),
+    )
+}
+
+/// Whether `exe` lies inside one of `dirs`, part for part. Windows does not
+/// tell two folders apart by the case of their letters: the installed program
+/// may have been started from `c:\program files\…`.
+#[cfg(not(target_arch = "wasm32"))]
+fn in_any_of(exe: &std::path::Path, dirs: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    dirs.into_iter().any(|dir| {
+        let mut parts = exe.components();
+        std::path::Path::new(&dir).components().all(|folder| {
+            parts.next().is_some_and(|part| {
+                #[cfg(windows)]
+                {
+                    part.as_os_str().eq_ignore_ascii_case(folder.as_os_str())
+                }
+                #[cfg(not(windows))]
+                {
+                    part == folder
+                }
+            })
+        })
+    })
+}
+
+/// Whether this is the portable program: on Windows, one that no installer
+/// put in place and runs from wherever it was unpacked. It never looks for a
+/// newer release at start (see `app::boot`); Help › Check for Updates asks on
+/// demand.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_portable() -> bool {
+    cfg!(target_os = "windows")
+        && std::env::current_exe().is_ok_and(|exe| !under_program_files(&exe))
+}
+
+/// The web app is served fresh every time; it is not the portable program.
+#[cfg(target_arch = "wasm32")]
+pub fn is_portable() -> bool {
+    false
 }
 
 /// Whether an update this install takes in is put in place while the program
@@ -558,5 +602,32 @@ mod tests {
         assert!(is_newer("2026.41", "2026.40.1"));
         assert!(!is_newer("0.9.8", "2026.35"));
         assert!(!is_newer("invalid", "2026.35"));
+    }
+
+    #[test]
+    fn program_files_tell_the_installed_program_from_the_portable_one() {
+        let base = std::env::temp_dir();
+        let program_files = base.join("Program Files");
+        let installed = program_files
+            .join("OpenCADStudio")
+            .join("OpenCADStudio.exe");
+        let unpacked = base.join("Tools").join("OpenCADStudio.exe");
+        let folders = [std::ffi::OsString::from(&program_files)];
+        assert!(in_any_of(&installed, folders.clone()));
+        assert!(!in_any_of(&unpacked, folders.clone()));
+        // A folder whose name only begins like a Program Files one is not in it.
+        let look_alike = program_files
+            .with_file_name("Program Files (x86)")
+            .join("app.exe");
+        assert!(!in_any_of(&look_alike, folders.clone()));
+        // Nor is a path that stops before the folder is named completely.
+        let inner = [std::ffi::OsString::from(&installed)];
+        assert!(!in_any_of(&program_files, inner));
+        // Windows does not tell the two apart by the case of the letters.
+        let other_case = base
+            .join("PROGRAM FILES")
+            .join("OpenCADStudio")
+            .join("OpenCADStudio.exe");
+        assert_eq!(in_any_of(&other_case, folders), cfg!(windows));
     }
 }

@@ -105,7 +105,7 @@ Download the package for your computer from the [download page](https://www.open
 Choose one of these signed packages, `x86_64` for Intel and AMD processors or `arm64` for ARM processors:
 
 - `OpenCADStudio-*-windows-x86_64-installer.msi` / `…-windows-arm64-installer.msi` — recommended installer with Start Menu shortcuts, DWG/DXF file associations, and drawing thumbnails.
-- `OpenCADStudio-*-windows-x86_64-portable.exe` / `…-windows-arm64-portable.exe` — standalone application; no installation required.
+- `OpenCADStudio-*-windows-x86_64-portable.exe` / `…-windows-arm64-portable.exe` — standalone application; no installation required. It does not look for updates by itself; Help › Check for Updates asks on demand.
 
 Or install via Windows Package Manager:
 

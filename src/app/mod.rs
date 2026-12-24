@@ -4656,7 +4656,12 @@ impl OpenCADStudio {
         s.windows.main_window = Some(id);
         tool_windows::set_main_window(id);
         let open_main = open_task.map(|_| Message::Noop);
-        let check_update = if crate::config::managed() || !s.prefs.check_updates_at_startup {
+        // The portable program never looks for a newer release by itself:
+        // whatever put it where it runs replaces it.
+        let check_update = if crate::config::managed()
+            || !s.prefs.check_updates_at_startup
+            || crate::io::update_check::is_portable()
+        {
             Task::none()
         } else {
             Task::perform(
