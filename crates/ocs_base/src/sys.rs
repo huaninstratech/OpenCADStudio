@@ -940,7 +940,10 @@ pub fn blocking_file_dialog() -> rfd::FileDialog {
 /// Blocking error box for the headless PDF converter: Explorer launches the
 /// verb with no console, so a failed convert must surface
 /// visually instead of dying silently with a non-zero exit code.
-#[cfg(not(target_arch = "wasm32"))]
+///
+/// Android is out too: `rfd` there is the file picker stand-in
+/// (`rfd_android`), which has no message box.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 pub fn show_error_message_box(title: &str, body: &str) {
     rfd::MessageDialog::new()
         .set_title(title)
@@ -1138,8 +1141,8 @@ impl ConvertProgress {
     pub fn finish(&self) {}
 }
 
-/// Web: no headless converter, nothing to report.
-#[cfg(target_arch = "wasm32")]
+/// Web and Android: no headless converter, nothing to report.
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 pub fn show_error_message_box(_title: &str, _body: &str) {}
 
 /// Web: no filesystem paths, nothing to remember.
