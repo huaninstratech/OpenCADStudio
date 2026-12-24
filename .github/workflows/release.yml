@@ -59,6 +59,10 @@ on:
         description: Commit on top of the tag to build instead of the tag (optional)
         default: ''
         type: string
+      sign:
+        description: Sign the Windows files (turn off for an unsigned build while the signing service is down)
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -319,9 +323,11 @@ jobs:
       contents: write
     # Step-level `if:` cannot read the `secrets` context, so the signing
     # waterfall is driven by these boolean mirrors of the credential secrets.
+    # The `sign` dispatch input forces the whole waterfall off, for an
+    # unsigned build while the signing service is unavailable.
     env:
-      AZURE_SIGNING_CONFIGURED: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME != '' }}
-      PFX_CONFIGURED: ${{ secrets.WINDOWS_PFX_BASE64 != '' }}
+      AZURE_SIGNING_CONFIGURED: ${{ inputs.sign && secrets.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME != '' }}
+      PFX_CONFIGURED: ${{ inputs.sign && secrets.WINDOWS_PFX_BASE64 != '' }}
 
     steps:
       - name: Checkout
