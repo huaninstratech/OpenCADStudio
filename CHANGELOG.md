@@ -8,7 +8,8 @@
 
 | Release | Date | Highlights | Details |
 | :--- | :--- | :--- | :--- |
-| **[Unreleased](changelogs/unreleased.md)** | *2026-12-23 to Present* | — | [changelogs/unreleased.md](changelogs/unreleased.md) |
+| **[Unreleased](changelogs/unreleased.md)** | *2026-12-28 to Present* | — | [changelogs/unreleased.md](changelogs/unreleased.md) |
+| **[v2026.53.7](changelogs/v2026.53.7.md)** | *2026-12-28* | — | [changelogs/v2026.53.7.md](changelogs/v2026.53.7.md) |
 | **[v2026.53.6](changelogs/v2026.53.6.md)** | *2026-12-23* | Faster chaining of hatch boundary edges while preserving join order; DWG references load when duplicate dependency rows carry the same valid fingerprint; Faster repeat refreshes of the External References palette on large drawing sets; Ctrl+PageUp/PageDown from the numeric keypad with NumLock off switch layouts again; MCP commands and scripts are one undo step each, with fixes for templates, paragraph breaks, paper-space blocks and managed-mode files; multileader bounds include their text; XREF attributes keep their text style; plugin panels no longer drop after many scene updates; Plugin API v83 creates alignments with station equations; dynamic block Stretch actions carry other parameters and fire their chained actions; XREF fading reaches hatches and references inside blocks; a minimized ribbon's tool area stays open under a panel slide-out; the ribbon and menu name the orthographic views with their view names; the MTEXT editor pastes a copied line any number of times; menus stay put when a submenu opens; text style lists leave out shape files; recent documents without a preview show their file type; surface edits work on imported surfaces; Elevation Colors adds mountain, depth, mountain-and-depth at a water level, and a blue-to-yellow scheme for color-blind eyes. | [changelogs/v2026.53.6.md](changelogs/v2026.53.6.md) |
 | **[v2026.53.3](changelogs/v2026.53.3.md)** | *2026-11-26* | — | [changelogs/v2026.53.3.md](changelogs/v2026.53.3.md) |
 | **[v2026.52](changelogs/v2026.52.md)** | *2026-12-21* | Drawing views (`VIEWBASE`/`VIEWPROJ`/`VIEWSECTION`/`VIEWDETAIL`), review notes, `SHRINKWRAP`, `CLIPBOUNDARY`, survey symbols/labels/grids, workspaces & custom right-click menu, Grading suite & new surface tools, pipe edits & `LANDXMLIMPORT` alignments, Wayland file drops/pallet tear-out & detached drawing windows, D3D12 image-sheet crash fix, servers asked before contact, faster IFC floor plans, Plugin API v68–v81, 25+ dynamic block stretch fixes, broad LISP compatibility & 10.8× faster runtime, up to a third less sheet memory, 6× faster dense pans, JobXML/FXL/12da moved to a plugin | [changelogs/v2026.52.md](changelogs/v2026.52.md) |
@@ -28,9 +29,13 @@
 
 ---
 
-## [Unreleased] - 2026-12-23
+## [Unreleased] - 2026-12-28
 
 > **Summary:** Nothing yet. See the [full Unreleased notes](changelogs/unreleased.md).
+
+## [v2026.53.7] - 2026-12-28
+
+> **Summary:** Nothing yet. See the [full v2026.53.7 release notes](changelogs/v2026.53.7.md).
 
 ## [v2026.53.6] - 2026-12-23
 
